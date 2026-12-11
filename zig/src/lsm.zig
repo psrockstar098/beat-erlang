@@ -36,6 +36,9 @@ pub const Lsm = struct {
     db: *anyopaque,
     read_options: *anyopaque,
     write_options: *anyopaque,
+    /// Block cache handle (bounded, see open); null when the
+    /// backend has none configured.
+    cache: ?*anyopaque = null,
     allocator: std.mem.Allocator,
 
     pub fn open(allocator: std.mem.Allocator, dir: []const u8) !Lsm {
@@ -47,6 +50,39 @@ pub const Lsm = struct {
         const options = @field(c, prefix ++ "_options_create")();
         defer @field(c, prefix ++ "_options_destroy")(options);
         @field(c, prefix ++ "_options_set_create_if_missing")(options, 1);
+        // Bounded memory (TigerBeetle lesson: every subsystem gets
+        // an explicit budget). RocksDB defaults are sized for a
+        // dedicated database process — 64 MiB write buffer, 8 MiB
+        // block cache, unbounded table cache — and showed up as
+        // hundreds of MB of RSS next to 200k connections. The LSM
+        // here is a write-through mirror of the in-memory map; the
+        // WAL is durability. Small buffers cost some compaction
+        // frequency and buy a hard memory ceiling.
+        @field(c, prefix ++ "_options_set_write_buffer_size")(options, 4 << 20);
+        var cache: ?*anyopaque = null;
+        if (comptime is_rocksdb) {
+            c.rocksdb_options_set_max_write_buffer_number(options, 2);
+            c.rocksdb_options_set_arena_block_size(options, 512 << 10);
+            c.rocksdb_options_set_max_background_jobs(options, 2);
+            c.rocksdb_options_set_max_open_files(options, 64);
+            const block_cache = c.rocksdb_cache_create_lru(1 << 20);
+            if (block_cache != null) {
+                const table_options = c.rocksdb_block_based_options_create();
+                c.rocksdb_block_based_options_set_block_cache(table_options, block_cache);
+                c.rocksdb_block_based_options_set_cache_index_and_filter_blocks(table_options, 1);
+                c.rocksdb_options_set_block_based_table_factory(options, table_options);
+                c.rocksdb_block_based_options_destroy(table_options);
+                cache = @ptrCast(block_cache);
+            }
+        } else {
+            // LevelDB: same budgets through its smaller C API.
+            const leveldb_cache = c.leveldb_create_cache(1 << 20);
+            if (leveldb_cache != null) {
+                c.leveldb_options_set_cache(options, leveldb_cache);
+                cache = @ptrCast(leveldb_cache);
+            }
+            c.leveldb_options_set_max_open_files(options, 64);
+        }
 
         var err: [*c]u8 = null;
         const db = @field(c, prefix ++ "_open")(options, dir_z.ptr, &err);
@@ -54,6 +90,13 @@ pub const Lsm = struct {
             const msg = std.mem.span(err);
             std.debug.print("lsm: open failed: {s}\n", .{msg});
             @field(c, prefix ++ "_free")(err);
+            if (cache) |cache_handle| {
+                if (comptime is_rocksdb) {
+                    c.rocksdb_cache_destroy(@ptrCast(@alignCast(cache_handle)));
+                } else {
+                    c.leveldb_cache_destroy(@ptrCast(@alignCast(cache_handle)));
+                }
+            }
             return error.LsmOpenFailed;
         }
         const read_options = @field(c, prefix ++ "_readoptions_create")();
@@ -63,10 +106,17 @@ pub const Lsm = struct {
         // each SET pay two storage syncs; process-kill durability still
         // comes from the WAL write issued before the reply.
         @field(c, prefix ++ "_writeoptions_set_sync")(write_options, 0);
+        if (comptime is_rocksdb) {
+            // No second WAL: our WAL already made the mutation
+            // durable before the reply; RocksDB's own WAL is pure
+            // CPU + IO duplication on every put.
+            c.rocksdb_writeoptions_disable_WAL(write_options, 1);
+        }
         return .{
             .db = @ptrCast(db.?),
             .read_options = @ptrCast(read_options.?),
             .write_options = @ptrCast(write_options.?),
+            .cache = cache,
             .allocator = allocator,
         };
     }
@@ -76,6 +126,14 @@ pub const Lsm = struct {
         @field(c, prefix ++ "_close")(@ptrCast(@alignCast(self.db)));
         @field(c, prefix ++ "_readoptions_destroy")(@ptrCast(@alignCast(self.read_options)));
         @field(c, prefix ++ "_writeoptions_destroy")(@ptrCast(@alignCast(self.write_options)));
+        if (self.cache) |cache| {
+            if (comptime is_rocksdb) {
+                c.rocksdb_cache_destroy(@ptrCast(@alignCast(cache)));
+            } else {
+                c.leveldb_cache_destroy(@ptrCast(@alignCast(cache)));
+            }
+            self.cache = null;
+        }
     }
 
     pub fn put(self: *Lsm, key: []const u8, value: []const u8) !void {

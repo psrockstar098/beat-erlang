@@ -36,27 +36,128 @@ fn getOrPutOwned(
     return gop.value_ptr;
 }
 
+/// 16-byte small string: up to 15 bytes inline, longer heap-owned.
+/// Members, tags and node ids are short; inlining them removes a
+/// heap allocation (and its slab rounding) per string.
+pub const InlineStr = extern struct {
+    buf: [15]u8 = undefined,
+    len_or_tag: u8 = 0,
+    const heap_tag: u8 = 0xff;
+
+    pub fn init(allocator: std.mem.Allocator, text: []const u8) !InlineStr {
+        var result = InlineStr{};
+        if (text.len <= 15) {
+            @memcpy(result.buf[0..text.len], text);
+            result.len_or_tag = @intCast(text.len);
+            return result;
+        }
+        const owned = try allocator.dupe(u8, text);
+        const ptr = owned.ptr;
+        const len: u32 = @intCast(owned.len);
+        @memcpy(result.buf[0..8], std.mem.asBytes(&ptr));
+        @memcpy(result.buf[8..12], std.mem.asBytes(&len));
+        result.len_or_tag = heap_tag;
+        return result;
+    }
+
+    pub fn slice(self: *const InlineStr) []const u8 {
+        if (self.len_or_tag == heap_tag) {
+            var ptr: [*]u8 = undefined;
+            var len: u32 = undefined;
+            @memcpy(std.mem.asBytes(&ptr), self.buf[0..8]);
+            @memcpy(std.mem.asBytes(&len), self.buf[8..12]);
+            return ptr[0..len];
+        }
+        return self.buf[0..self.len_or_tag];
+    }
+
+    pub fn eql(self: *const InlineStr, text: []const u8) bool {
+        return std.mem.eql(u8, self.slice(), text);
+    }
+
+    pub fn deinit(self: *InlineStr, allocator: std.mem.Allocator) void {
+        if (self.len_or_tag == heap_tag) {
+            allocator.free(@constCast(self.slice()));
+        }
+        self.len_or_tag = 0;
+    }
+};
+
 /// Grow-only counter with one entry per replica.
+///
+/// Compact layout (TigerBeetle lesson: fixed, bounded records, no
+/// per-object hash tables): the first replica entry lives inline in
+/// the struct (node name inlined, no allocation) and only
+/// multi-replica counters spill to a list. The common single-node
+/// counter therefore costs zero allocations and zero hash lookups,
+/// instead of a whole StringHashMap table per counter key.
+/// Replica counts are small (cluster size), so linear scans beat
+/// hashing here.
 pub const GCounter = struct {
-    entries: std.StringHashMap(i64),
+    pub const Entry = struct { node: []const u8, value: i64 };
+    const OwnedEntry = struct { node: []u8, value: i64 };
+
+    first_node: InlineStr = .{},
+    first_value: i64 = 0,
+    has_first: bool = false,
+    rest: std.ArrayList(OwnedEntry) = .empty,
     allocator: std.mem.Allocator,
     cached_total: i64 = 0,
 
     pub fn init(allocator: std.mem.Allocator) GCounter {
-        return .{ .entries = std.StringHashMap(i64).init(allocator), .allocator = allocator };
+        return .{ .allocator = allocator };
     }
 
     pub fn deinit(self: *GCounter) void {
-        var it = self.entries.keyIterator();
-        while (it.next()) |k| self.allocator.free(k.*);
-        self.entries.deinit();
+        self.first_node.deinit(self.allocator);
+        for (self.rest.items) |e| self.allocator.free(e.node);
+        self.rest.deinit(self.allocator);
+    }
+
+    pub fn entryCount(self: *const GCounter) usize {
+        return (if (self.has_first) @as(usize, 1) else 0) + self.rest.items.len;
+    }
+
+    pub fn entryAt(self: *const GCounter, index: usize) ?Entry {
+        if (index == 0) {
+            if (!self.has_first) return null;
+            return .{ .node = self.first_node.slice(), .value = self.first_value };
+        }
+        const rest_index = index - 1;
+        if (rest_index >= self.rest.items.len) return null;
+        const e = self.rest.items[rest_index];
+        return .{ .node = e.node, .value = e.value };
+    }
+
+    fn find(self: *GCounter, node_id: []const u8) ?*i64 {
+        if (self.has_first and self.first_node.eql(node_id)) {
+            return &self.first_value;
+        }
+        for (self.rest.items) |*e| {
+            if (std.mem.eql(u8, e.node, node_id)) return &e.value;
+        }
+        return null;
+    }
+
+    fn getOrCreate(self: *GCounter, node_id: []const u8) !*i64 {
+        if (self.find(node_id)) |value| return value;
+        if (!self.has_first) {
+            self.first_node = try InlineStr.init(self.allocator, node_id);
+            self.first_value = 0;
+            self.has_first = true;
+            return &self.first_value;
+        }
+        try self.rest.ensureUnusedCapacity(self.allocator, 1);
+        const owned = try self.allocator.dupe(u8, node_id);
+        self.rest.appendAssumeCapacity(.{ .node = owned, .value = 0 });
+        return &self.rest.items[self.rest.items.len - 1].value;
     }
 
     /// Increment and return this node's new entry value, so callers
-    /// that need it for the WAL/replication do not hash the node id
-    /// a second time through getEntry.
+    /// that need it for the WAL/replication do not look the node id
+    /// up a second time.
     pub fn increment(self: *GCounter, node_id: []const u8, delta: i64) !i64 {
-        const entry = try getOrPutOwned(i64, &self.entries, self.allocator, node_id, 0);
+        const entry = try self.getOrCreate(node_id);
         entry.* += delta;
         self.cached_total += delta;
         return entry.*;
@@ -66,7 +167,7 @@ pub const GCounter = struct {
     /// what replication and WAL replay use, so a duplicated or replayed
     /// INCR record can never double-count.
     pub fn setEntry(self: *GCounter, node_id: []const u8, value: i64) !void {
-        const entry = try getOrPutOwned(i64, &self.entries, self.allocator, node_id, 0);
+        const entry = try self.getOrCreate(node_id);
         if (value > entry.*) {
             self.cached_total += value - entry.*;
             entry.* = value;
@@ -74,18 +175,22 @@ pub const GCounter = struct {
     }
 
     pub fn getEntry(self: *const GCounter, node_id: []const u8) i64 {
-        return self.entries.get(node_id) orelse 0;
+        if (self.has_first and self.first_node.eql(node_id)) {
+            return self.first_value;
+        }
+        for (self.rest.items) |e| {
+            if (std.mem.eql(u8, e.node, node_id)) return e.value;
+        }
+        return 0;
     }
 
     /// Merge another counter into this one (per-entry max).
     pub fn merge(self: *GCounter, other: *const GCounter) !void {
-        var it = other.entries.iterator();
-        while (it.next()) |entry| {
-            const mine = try getOrPutOwned(i64, &self.entries, self.allocator, entry.key_ptr.*, 0);
-            if (entry.value_ptr.* > mine.*) {
-                self.cached_total += entry.value_ptr.* - mine.*;
-                mine.* = entry.value_ptr.*;
-            }
+        var i: usize = 0;
+        while (other.entryAt(i)) |entry| : (i += 1) {
+            const node = entry.node;
+            const value = entry.value;
+            try self.setEntry(node, value);
         }
     }
 
@@ -97,12 +202,10 @@ pub const GCounter = struct {
     pub fn serialize(self: *const GCounter, allocator: std.mem.Allocator) ![]u8 {
         var aw: std.Io.Writer.Allocating = .init(allocator);
         errdefer aw.deinit();
-        var first = true;
-        var it = self.entries.iterator();
-        while (it.next()) |entry| {
-            if (!first) try aw.writer.writeByte(',');
-            first = false;
-            try aw.writer.print("{s}:{d}", .{ entry.key_ptr.*, entry.value_ptr.* });
+        var i: usize = 0;
+        while (self.entryAt(i)) |entry| : (i += 1) {
+            if (i > 0) try aw.writer.writeByte(',');
+            try aw.writer.print("{s}:{d}", .{ entry.node, entry.value });
         }
         return aw.toOwnedSlice();
     }
@@ -116,78 +219,79 @@ pub const GCounter = struct {
             const colon = std.mem.indexOfScalar(u8, part, ':') orelse continue;
             const node = part[0..colon];
             const value = std.fmt.parseInt(i64, part[colon + 1 ..], 10) catch continue;
-            const entry = try getOrPutOwned(i64, &counter.entries, allocator, node, 0);
-            if (value > entry.*) {
-                counter.cached_total += value - entry.*;
-                entry.* = value;
-            }
+            try counter.setEntry(node, value);
         }
         return counter;
     }
 };
 
 /// Observed-remove set. Tags are strings (normally `node:seq`).
+///
+/// Compact flat layout: adds and tombstones are lists of
+/// (member, tag) pairs with both strings inlined (32 B/pair, zero
+/// allocations for short members/tags). The old layout paid a hash
+/// table per set, a hash table per member, and a heap dupe per
+/// member and per tag. Pair counts per set are bounded by
+/// concurrent adds, so linear scans are cheap; a set with a huge
+/// number of pairs would want an index, which is a deliberate
+/// trade for the common small-set case.
 pub const OrSet = struct {
-    pub const TagSet = struct {
-        tags: std.StringHashMap(void),
-        /// Add tags not tombstoned. Maintained incrementally so
-        /// contains() is O(1), not a scan over every historical tag.
-        live: usize = 0,
+    pub const Pair = struct {
+        member: InlineStr,
+        tag: InlineStr,
     };
 
-    /// member -> add tags plus their live count
-    adds: std.StringHashMap(TagSet),
-    /// member -> set of remove tags (tombstones)
-    removes: std.StringHashMap(std.StringHashMap(void)),
+    adds: std.ArrayList(Pair) = .empty,
+    removes: std.ArrayList(Pair) = .empty,
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator) OrSet {
-        return .{
-            .adds = std.StringHashMap(TagSet).init(allocator),
-            .removes = std.StringHashMap(std.StringHashMap(void)).init(allocator),
-            .allocator = allocator,
-        };
+        return .{ .allocator = allocator };
     }
 
     pub fn deinit(self: *OrSet) void {
-        var ait = self.adds.iterator();
-        while (ait.next()) |entry| {
-            self.allocator.free(entry.key_ptr.*);
-            var tit = entry.value_ptr.tags.keyIterator();
-            while (tit.next()) |t| self.allocator.free(t.*);
-            entry.value_ptr.tags.deinit();
+        for (self.adds.items) |*pair| {
+            pair.member.deinit(self.allocator);
+            pair.tag.deinit(self.allocator);
         }
-        self.adds.deinit();
-        deinitTagMap(self.allocator, &self.removes);
+        self.adds.deinit(self.allocator);
+        for (self.removes.items) |*pair| {
+            pair.member.deinit(self.allocator);
+            pair.tag.deinit(self.allocator);
+        }
+        self.removes.deinit(self.allocator);
     }
 
-    fn deinitTagMap(allocator: std.mem.Allocator, map: *std.StringHashMap(std.StringHashMap(void))) void {
-        var it = map.iterator();
-        while (it.next()) |entry| {
-            allocator.free(entry.key_ptr.*);
-            var tags = entry.value_ptr.*;
-            var tit = tags.keyIterator();
-            while (tit.next()) |t| allocator.free(t.*);
-            tags.deinit();
+    fn pairListContains(
+        pairs: []const Pair,
+        member: []const u8,
+        tag: []const u8,
+    ) bool {
+        for (pairs) |*pair| {
+            if (pair.member.eql(member) and pair.tag.eql(tag)) return true;
         }
-        map.deinit();
+        return false;
+    }
+
+    fn appendPair(
+        self: *OrSet,
+        pairs: *std.ArrayList(Pair),
+        member: []const u8,
+        tag: []const u8,
+    ) !void {
+        try pairs.ensureUnusedCapacity(self.allocator, 1);
+        var pair = Pair{
+            .member = try InlineStr.init(self.allocator, member),
+            .tag = undefined,
+        };
+        errdefer pair.member.deinit(self.allocator);
+        pair.tag = try InlineStr.init(self.allocator, tag);
+        pairs.appendAssumeCapacity(pair);
     }
 
     pub fn add(self: *OrSet, member: []const u8, tag: []const u8) !void {
-        const tag_set = try getOrPutOwned(
-            TagSet,
-            &self.adds,
-            self.allocator,
-            member,
-            .{ .tags = std.StringHashMap(void).init(self.allocator) },
-        );
-        if (tag_set.tags.contains(tag)) return; // already observed
-        _ = try getOrPutOwned(void, &tag_set.tags, self.allocator, tag, {});
-        const tombstoned = if (self.removes.get(member)) |rtags|
-            rtags.contains(tag)
-        else
-            false;
-        if (!tombstoned) tag_set.live += 1;
+        if (pairListContains(self.adds.items, member, tag)) return;
+        try self.appendPair(&self.adds, member, tag);
     }
 
     /// Remove every tag of `member` that this replica has observed.
@@ -199,30 +303,23 @@ pub const OrSet = struct {
             for (removed.items) |t| self.allocator.free(t);
             removed.deinit(self.allocator);
         }
-        if (self.adds.getPtr(member)) |tag_set| {
-            const tags = &tag_set.tags;
-            var tit = tags.keyIterator();
-            while (tit.next()) |t| {
-                const tag = t.*;
-                const owned_tag = try self.allocator.dupe(u8, tag);
-                removed.append(self.allocator, owned_tag) catch |err| {
-                    self.allocator.free(owned_tag);
-                    return err;
-                };
-                const tombstones = try getOrPutOwned(
-                    std.StringHashMap(void),
-                    &self.removes,
-                    self.allocator,
-                    member,
-                    std.StringHashMap(void).init(self.allocator),
-                );
-                _ = try getOrPutOwned(void, tombstones, self.allocator, tag, {});
+        var i: usize = 0;
+        while (i < self.adds.items.len) {
+            const pair = &self.adds.items[i];
+            if (!pair.member.eql(member)) {
+                i += 1;
+                continue;
             }
-            // Clear observed adds; unobserved concurrent adds still win.
-            var it = tags.keyIterator();
-            while (it.next()) |t| self.allocator.free(t.*);
-            tags.clearRetainingCapacity();
-            tag_set.live = 0;
+            const tag = pair.tag.slice();
+            try removed.ensureUnusedCapacity(self.allocator, 1);
+            const owned_tag = try self.allocator.dupe(u8, tag);
+            removed.appendAssumeCapacity(owned_tag);
+            if (!pairListContains(self.removes.items, member, tag)) {
+                try self.appendPair(&self.removes, member, tag);
+            }
+            var doomed = self.adds.swapRemove(i);
+            doomed.member.deinit(self.allocator);
+            doomed.tag.deinit(self.allocator);
         }
         return removed.toOwnedSlice(self.allocator);
     }
@@ -232,88 +329,52 @@ pub const OrSet = struct {
     /// load path added the tombstoned tag then called remove(),
     /// which wiped every live tag the member had.
     pub fn removeTag(self: *OrSet, member: []const u8, tag: []const u8) !void {
-        const tombstones = try getOrPutOwned(
-            std.StringHashMap(void),
-            &self.removes,
-            self.allocator,
-            member,
-            std.StringHashMap(void).init(self.allocator),
-        );
-        if (tombstones.contains(tag)) return;
-        _ = try getOrPutOwned(void, tombstones, self.allocator, tag, {});
-        if (self.adds.getPtr(member)) |tag_set| {
-            if (tag_set.tags.contains(tag) and tag_set.live > 0) {
-                tag_set.live -= 1;
-            }
-        }
+        if (pairListContains(self.removes.items, member, tag)) return;
+        try self.appendPair(&self.removes, member, tag);
     }
 
     pub fn contains(self: *const OrSet, member: []const u8) bool {
-        const tag_set = self.adds.get(member) orelse return false;
-        return tag_set.live > 0;
+        for (self.adds.items) |*pair| {
+            if (!pair.member.eql(member)) continue;
+            if (!pairListContains(
+                self.removes.items,
+                member,
+                pair.tag.slice(),
+            )) return true;
+        }
+        return false;
     }
 
     /// Merge another OR-Set into this one (union of tags, union of tombstones).
     pub fn merge(self: *OrSet, other: *const OrSet) !void {
-        try mergeAddTagMap(self.allocator, &self.adds, &other.adds);
-        try mergeTagMap(self.allocator, &self.removes, &other.removes);
-        // Drop add tags that are now tombstoned, keeping the map small.
-        var it = self.adds.iterator();
-        while (it.next()) |entry| {
-            if (self.removes.get(entry.key_ptr.*)) |rtags| {
-                var tit = entry.value_ptr.tags.keyIterator();
-                var doomed: std.ArrayList([]const u8) = .empty;
-                defer doomed.deinit(self.allocator);
-                while (tit.next()) |t| {
-                    if (rtags.contains(t.*)) try doomed.append(self.allocator, t.*);
-                }
-                for (doomed.items) |tag| {
-                    _ = entry.value_ptr.tags.remove(tag);
-                    self.allocator.free(tag);
-                }
-            }
-            entry.value_ptr.live = entry.value_ptr.tags.count();
-        }
-    }
-
-    fn mergeAddTagMap(
-        allocator: std.mem.Allocator,
-        dst: *std.StringHashMap(TagSet),
-        src: *const std.StringHashMap(TagSet),
-    ) !void {
-        var it = src.iterator();
-        while (it.next()) |entry| {
-            const tag_set = try getOrPutOwned(
-                TagSet,
-                dst,
-                allocator,
-                entry.key_ptr.*,
-                .{ .tags = std.StringHashMap(void).init(allocator) },
-            );
-            var tit = entry.value_ptr.tags.keyIterator();
-            while (tit.next()) |tag| {
-                _ = try getOrPutOwned(void, &tag_set.tags, allocator, tag.*, {});
+        for (other.adds.items) |*pair| {
+            const member = pair.member.slice();
+            const tag = pair.tag.slice();
+            if (!pairListContains(self.adds.items, member, tag)) {
+                try self.appendPair(&self.adds, member, tag);
             }
         }
-    }
-
-    fn mergeTagMap(
-        allocator: std.mem.Allocator,
-        dst: *std.StringHashMap(std.StringHashMap(void)),
-        src: *const std.StringHashMap(std.StringHashMap(void)),
-    ) !void {
-        var it = src.iterator();
-        while (it.next()) |entry| {
-            const tombstones = try getOrPutOwned(
-                std.StringHashMap(void),
-                dst,
-                allocator,
-                entry.key_ptr.*,
-                std.StringHashMap(void).init(allocator),
-            );
-            var tit = entry.value_ptr.keyIterator();
-            while (tit.next()) |tag| {
-                _ = try getOrPutOwned(void, tombstones, allocator, tag.*, {});
+        for (other.removes.items) |*pair| {
+            const member = pair.member.slice();
+            const tag = pair.tag.slice();
+            if (!pairListContains(self.removes.items, member, tag)) {
+                try self.appendPair(&self.removes, member, tag);
+            }
+        }
+        // Drop add pairs that are now tombstoned, keeping lists small.
+        var i: usize = 0;
+        while (i < self.adds.items.len) {
+            const pair = &self.adds.items[i];
+            if (pairListContains(
+                self.removes.items,
+                pair.member.slice(),
+                pair.tag.slice(),
+            )) {
+                var doomed = self.adds.swapRemove(i);
+                doomed.member.deinit(self.allocator);
+                doomed.tag.deinit(self.allocator);
+            } else {
+                i += 1;
             }
         }
     }
@@ -321,10 +382,18 @@ pub const OrSet = struct {
     /// All members currently present.
     pub fn members(self: *const OrSet, allocator: std.mem.Allocator) ![][]u8 {
         var out: std.ArrayList([]u8) = .empty;
-        errdefer out.deinit(allocator);
-        var it = self.adds.keyIterator();
-        while (it.next()) |member| {
-            if (self.contains(member.*)) try out.append(allocator, try allocator.dupe(u8, member.*));
+        errdefer {
+            for (out.items) |m| allocator.free(m);
+            out.deinit(allocator);
+        }
+        for (self.adds.items) |*pair| {
+            const member = pair.member.slice();
+            if (!self.contains(member)) continue;
+            var seen = false;
+            for (out.items) |existing| {
+                if (std.mem.eql(u8, existing, member)) seen = true;
+            }
+            if (!seen) try out.append(allocator, try allocator.dupe(u8, member));
         }
         return out.toOwnedSlice(allocator);
     }

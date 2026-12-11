@@ -540,3 +540,25 @@ client-capped: fd hard limit 4096 on this VM (held 4,091,
 the 50k/100k/200k VM ramp needs CI, where the harness adds a
 `zig-vm` compare entry mapping to `--vm` (bench/ is harness
 territory; not edited here). Binary 23.6 MB vs 5.8 MB raw.
+
+## TigerBeetle lessons pass (branch perf/tigerbeetle-lessons, 2026-12-11)
+
+Profile first (C++ harness, 3,000 conns, 8 s, pipeline 1, local VM):
+idle conns are lean (55 B/conn single, slot 40 B, no idle heap
+buffers); memory is state, not connections — ping 419 B/conn vs
+mixed 4,369 B/conn single / 5,977 multi. State footprint measured
+with a counting allocator: 4,301 B/conn, 60 allocs/conn (25 value
+keys + 1 counter + 1 set x 10 members).
+
+Fixes: compact CRDTs (GCounter first entry inline, zero allocs
+single-node; OrSet flat (member,tag) pairs with inline strings,
+no per-member hash tables); SmallValue 24 -> 16 B (values-map
+entry 40 -> 32 B); bounded RocksDB (4 MiB write buffer, 1 MiB
+block cache, 64 open files, RocksDB WAL disabled — our WAL is
+durability); counting-allocator footprint test with budget.
+
+After (same params): mixed single 2,726 B/conn (-38%), RSS
+30.1 -> 25.2 MB, 41.5k -> 47.4k ops/core; multi 4,369 B/conn
+(-27%), RSS 35.8 -> 30.9 MB, 39.3k -> 43.9k ops/core; 0 errors.
+Unit 43/43, smoke workers=1 and =4, multi-test all pass.
+Next: inline-key value map, static allocation after init.
