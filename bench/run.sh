@@ -59,7 +59,7 @@ attempt_500k() {
   echo "== 500k attempt: $label (elapsed ${elapsed}s) ==" >&2
   local log="$HERE/results/500k-$label.log"
   local out="$HERE/results/500k-$label.json"
-  timeout --signal=TERM --kill-after=30 600 \
+  timeout --signal=TERM --kill-after=30 750 \
     "$BIN" run --ramp 500000 --duration 5 --workload mixed \
       --data-dir "/tmp/beat-bench-500k-$label" --out "$out" "$@" \
       >"$log" 2>&1
@@ -80,8 +80,9 @@ attempt_500k() {
   return 0
 }
 
-attempt_500k zig-multi  --impl zig --workers auto --port 5555 --source-ip-base 1
-attempt_500k zig-vm     --impl zig --vm           --port 5555 --source-ip-base 3
+echo "pre-500k sockstat: $(head -2 /proc/net/sockstat 2>/dev/null | tr '\n' ' ') conntrack_count=$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || echo unknown)" \
+  | tee -a "$HERE/results/500k-attempts.log" >&2
+attempt_500k zig-multi  --impl zig --workers auto --port 5555 --source-ip-base 1attempt_500k zig-vm     --impl zig --vm           --port 5555 --source-ip-base 3
 attempt_500k zig-single --impl zig --workers 1    --port 5555 --source-ip-base 0
 attempt_500k erlang     --impl erlang             --port 5556 --source-ip-base 2
 

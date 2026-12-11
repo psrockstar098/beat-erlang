@@ -43,6 +43,17 @@ txqueuelen 1000→100000 (SYN-burst drops), conntrack hashsize
 logging, and connect progress logging every 25k held so a timeout
 shows exactly how far it got.
 
+Iteration 2 (run 48869312442, success): lo txqueuelen would not
+change (stays 1000), but progress logging paid off — zig-multi
+500k connect reached 375k held in 19.9 s, 400k at 30.1 s, then
+cliff: 425k at 245 s, 450k at 497 s, 600 s cap hit before 500k.
+450k held during connect is proven; no measured ops at 500k yet.
+Suspect: conntrack/TIME_WAIT accumulation — main compare closes
+4×200k connections before the attempt, so by ~400k held the
+1M conntrack cap is plausibly full. Iteration 3: conntrack max
+and TIME_WAIT buckets 1M→4M, attempt cap 600→750 s, pre-attempt
+sockstat/conntrack-count logging.
+
 ## 2026-12-11 — run 48838924699 (commit `879f372`) ✅
 
 All four held 200k, 0 errors at every level. Erlang fixed (AI Studio

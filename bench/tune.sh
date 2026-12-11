@@ -52,7 +52,7 @@ if sudo -n true 2>/dev/null; then
   sudo -n sysctl -w net.ipv4.tcp_max_syn_backlog=65535 >/dev/null 2>&1 || true
   sudo -n sysctl -w net.ipv4.ip_local_port_range="1024 65535" >/dev/null 2>&1 || true
   sudo -n sysctl -w net.ipv4.tcp_tw_reuse=1 >/dev/null 2>&1 || true
-  sudo -n sysctl -w net.ipv4.tcp_max_tw_buckets=1048576 >/dev/null 2>&1 || true
+  sudo -n sysctl -w net.ipv4.tcp_max_tw_buckets=4194304 >/dev/null 2>&1 || true
   # tcp_mem is in pages: raise pressure thresholds to ~1/2/4 GiB so
   # 1M loopback sockets (500k client + 500k server) do not trip
   # TCP memory pressure throttling on a 16 GiB runner.
@@ -61,7 +61,7 @@ if sudo -n true 2>/dev/null; then
   # 1; autotuned buffers waste kernel memory at 500k sockets.
   sudo -n sysctl -w net.ipv4.tcp_rmem="4096 4096 65536" >/dev/null 2>&1 || true
   sudo -n sysctl -w net.ipv4.tcp_wmem="4096 4096 65536" >/dev/null 2>&1 || true
-  sudo -n sysctl -w net.netfilter.nf_conntrack_max=1048576 >/dev/null 2>&1 || true
+  sudo -n sysctl -w net.netfilter.nf_conntrack_max=4194304 >/dev/null 2>&1 || true
   sudo -n sysctl -w vm.max_map_count=1048576 >/dev/null 2>&1 || true
   # Conntrack hash buckets (writable only via sysfs on some kernels).
   echo 262144 | sudo -n tee /sys/module/nf_conntrack/parameters/hashsize >/dev/null 2>&1 || true
