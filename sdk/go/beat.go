@@ -4,6 +4,14 @@
 // One connection per Client; a Client is not safe for concurrent use
 // (use one per goroutine, or a pool of clients). No hidden retries:
 // a failed write may or may not have applied.
+//
+// Hot path: commands are appended into a reused write buffer and sent
+// in one Write; replies are parsed in place from a buffered reader
+// (ReadSlice, no per-reply allocation except a GET value / error
+// message). The per-operation deadline is refreshed at most twice per
+// timeout window instead of a SetDeadline syscall per operation; the
+// effective deadline is therefore between timeout/2 and timeout from
+// the start of an operation.
 package beat
 
 import (
@@ -11,8 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"strconv"
-	"strings"
 	"time"
 )
 
@@ -29,10 +35,12 @@ type ServerError struct{ Message string }
 func (e *ServerError) Error() string { return "beat: server error: " + e.Message }
 
 type Client struct {
-	conn    net.Conn
-	r       *bufio.Reader
-	timeout time.Duration
-	closed  bool
+	conn       net.Conn
+	r          *bufio.Reader
+	wbuf       []byte
+	timeout    time.Duration
+	deadlineAt time.Time
+	closed     bool
 }
 
 // Connect dials host:port. timeout applies to dial and to each
@@ -46,7 +54,12 @@ func Connect(addr string, timeout time.Duration) (*Client, error) {
 	if tcp, ok := conn.(*net.TCPConn); ok {
 		_ = tcp.SetNoDelay(true)
 	}
-	return &Client{conn: conn, r: bufio.NewReaderSize(conn, 8192), timeout: timeout}, nil
+	return &Client{
+		conn:    conn,
+		r:       bufio.NewReaderSize(conn, 8192),
+		wbuf:    make([]byte, 0, 512),
+		timeout: timeout,
+	}, nil
 }
 
 // Close sends QUIT best-effort and closes the connection.
@@ -55,16 +68,22 @@ func (c *Client) Close() error {
 		return nil
 	}
 	c.closed = true
-	c.setDeadline()
+	c.refreshDeadline()
 	_, _ = c.conn.Write([]byte("QUIT\n"))
-	_, _ = c.r.ReadString('\n') // +OK, best effort
+	_, _ = c.r.ReadSlice('\n')
 	return c.conn.Close()
 }
 
-func (c *Client) setDeadline() {
-	if c.timeout > 0 {
-		_ = c.conn.SetDeadline(time.Now().Add(c.timeout))
+func (c *Client) refreshDeadline() {
+	if c.timeout <= 0 {
+		return
 	}
+	now := time.Now()
+	if now.Sub(c.deadlineAt) < c.timeout/2 {
+		return
+	}
+	c.deadlineAt = now
+	_ = c.conn.SetDeadline(now.Add(c.timeout))
 }
 
 func validToken(t string) bool {
@@ -79,82 +98,143 @@ func validToken(t string) bool {
 	return true
 }
 
+type cmdKind byte
+
+const (
+	kindPing cmdKind = iota
+	kindGet
+	kindSet
+	kindDel
+	kindIncr
+	kindAddSet
+	kindHasSet
+)
+
 // Cmd is one pipelined command. Build with Ping/Get/Set/Del/Incr/AddSet/HasSet.
 type Cmd struct {
-	kind  string
+	kind  cmdKind
 	key   string
 	value string
 }
 
-func Ping() Cmd                     { return Cmd{kind: "PING"} }
-func Get(key string) Cmd            { return Cmd{kind: "GET", key: key} }
-func Set(key, value string) Cmd     { return Cmd{kind: "SET", key: key, value: value} }
-func Del(key string) Cmd            { return Cmd{kind: "DEL", key: key} }
-func Incr(key string) Cmd           { return Cmd{kind: "INCR", key: key} }
-func AddSet(key, member string) Cmd { return Cmd{kind: "ADDSET", key: key, value: member} }
-func HasSet(key, member string) Cmd { return Cmd{kind: "HASSET", key: key, value: member} }
+func Ping() Cmd                     { return Cmd{kind: kindPing} }
+func Get(key string) Cmd            { return Cmd{kind: kindGet, key: key} }
+func Set(key, value string) Cmd     { return Cmd{kind: kindSet, key: key, value: value} }
+func Del(key string) Cmd            { return Cmd{kind: kindDel, key: key} }
+func Incr(key string) Cmd           { return Cmd{kind: kindIncr, key: key} }
+func AddSet(key, member string) Cmd { return Cmd{kind: kindAddSet, key: key, value: member} }
+func HasSet(key, member string) Cmd { return Cmd{kind: kindHasSet, key: key, value: member} }
 
-func (cmd Cmd) line() (string, error) {
+func appendCmd(buf []byte, cmd Cmd) ([]byte, error) {
 	switch cmd.kind {
-	case "PING":
-		return "PING\n", nil
-	case "GET", "DEL", "INCR":
+	case kindPing:
+		return append(buf, "PING\n"...), nil
+	case kindGet, kindDel, kindIncr:
 		if !validToken(cmd.key) {
-			return "", ErrInvalidToken
+			return buf, ErrInvalidToken
 		}
-		return cmd.kind + " " + cmd.key + "\n", nil
-	default: // SET, ADDSET, HASSET
+		switch cmd.kind {
+		case kindGet:
+			buf = append(buf, "GET "...)
+		case kindDel:
+			buf = append(buf, "DEL "...)
+		case kindIncr:
+			buf = append(buf, "INCR "...)
+		}
+		buf = append(buf, cmd.key...)
+		return append(buf, '\n'), nil
+	default:
 		if !validToken(cmd.key) || !validToken(cmd.value) {
-			return "", ErrInvalidToken
+			return buf, ErrInvalidToken
 		}
-		return cmd.kind + " " + cmd.key + " " + cmd.value + "\n", nil
+		switch cmd.kind {
+		case kindSet:
+			buf = append(buf, "SET "...)
+		case kindAddSet:
+			buf = append(buf, "ADDSET "...)
+		case kindHasSet:
+			buf = append(buf, "HASSET "...)
+		}
+		buf = append(buf, cmd.key...)
+		buf = append(buf, ' ')
+		buf = append(buf, cmd.value...)
+		return append(buf, '\n'), nil
 	}
 }
 
 // Result is one command's outcome in a pipeline.
 type Result struct {
-	Err   error  // nil, *ServerError, or ErrProtocol
-	Found bool   // GET/DEL/HASSET
-	Value string // GET value when Found
-	Total int64  // INCR total
+	Err   error
+	Found bool
+	Value string
+	Total int64
 }
 
-func parseReply(kind, line string) Result {
-	if strings.HasPrefix(line, "-ERR") {
-		msg := strings.TrimPrefix(line, "-ERR ")
-		return Result{Err: &ServerError{Message: msg}}
+func parseReply(kind cmdKind, line []byte) Result {
+	if n := len(line); n > 0 && line[n-1] == '\r' {
+		line = line[:n-1]
+	}
+	if len(line) >= 4 && string(line[:4]) == "-ERR" {
+		msg := line[4:]
+		if len(msg) > 0 && msg[0] == ' ' {
+			msg = msg[1:]
+		}
+		return Result{Err: &ServerError{Message: string(msg)}}
 	}
 	switch kind {
-	case "PING":
-		if line == "+PONG" {
+	case kindPing:
+		if string(line) == "+PONG" {
 			return Result{}
 		}
-	case "SET", "ADDSET":
-		if line == "+OK" {
+	case kindSet, kindAddSet:
+		if string(line) == "+OK" {
 			return Result{}
 		}
-	case "GET":
-		if line == "$-1" {
+	case kindGet:
+		if string(line) == "$-1" {
 			return Result{Found: false}
 		}
-		if strings.HasPrefix(line, "$") && len(line)-1 <= 256 {
-			return Result{Found: true, Value: line[1:]}
+		if len(line) > 0 && line[0] == '$' && len(line)-1 <= 256 {
+			return Result{Found: true, Value: string(line[1:])}
 		}
-	case "DEL", "HASSET":
-		if line == ":1" {
+	case kindDel, kindHasSet:
+		if string(line) == ":1" {
 			return Result{Found: true}
 		}
-		if line == ":0" {
+		if string(line) == ":0" {
 			return Result{Found: false}
 		}
-	case "INCR":
-		if strings.HasPrefix(line, ":") {
-			if n, err := strconv.ParseInt(line[1:], 10, 64); err == nil {
+	case kindIncr:
+		if len(line) > 1 && line[0] == ':' {
+			if n, ok := parseInt(line[1:]); ok {
 				return Result{Total: n}
 			}
 		}
 	}
-	return Result{Err: fmt.Errorf("%w: %q", ErrProtocol, line)}
+	return Result{Err: fmt.Errorf("%w: %q", ErrProtocol, string(line))}
+}
+
+func parseInt(b []byte) (int64, bool) {
+	var n int64
+	neg := false
+	i := 0
+	if len(b) > 0 && (b[0] == '-' || b[0] == '+') {
+		neg = b[0] == '-'
+		i++
+	}
+	if i == len(b) {
+		return 0, false
+	}
+	for ; i < len(b); i++ {
+		if b[i] < '0' || b[i] > '9' {
+			return 0, false
+		}
+		n = n*10 + int64(b[i]-'0')
+	}
+	if neg {
+		n = -n
+	}
+	return n, true
 }
 
 // Pipeline sends all commands in one write and reads replies in order
@@ -165,37 +245,54 @@ func (c *Client) Pipeline(cmds []Cmd) ([]Result, error) {
 	if c.closed {
 		return nil, ErrClosed
 	}
-	var sb strings.Builder
+	buf := c.wbuf[:0]
+	var err error
 	for _, cmd := range cmds {
-		line, err := cmd.line()
+		buf, err = appendCmd(buf, cmd)
 		if err != nil {
+			c.wbuf = buf
 			return nil, err
 		}
-		sb.WriteString(line)
 	}
-	c.setDeadline()
-	if _, err := c.conn.Write([]byte(sb.String())); err != nil {
+	c.wbuf = buf
+	c.refreshDeadline()
+	if _, err := c.conn.Write(buf); err != nil {
 		c.closed = true
 		return nil, err
 	}
-	results := make([]Result, 0, len(cmds))
-	for _, cmd := range cmds {
-		line, err := c.r.ReadString('\n')
+	results := make([]Result, len(cmds))
+	for i, cmd := range cmds {
+		line, err := c.r.ReadSlice('\n')
 		if err != nil {
 			c.closed = true
-			return results, err
+			return results[:i], err
 		}
-		results = append(results, parseReply(cmd.kind, strings.TrimRight(line, "\r\n")))
+		results[i] = parseReply(cmd.kind, line[:len(line)-1])
 	}
 	return results, nil
 }
 
 func (c *Client) one(cmd Cmd) (Result, error) {
-	res, err := c.Pipeline([]Cmd{cmd})
+	if c.closed {
+		return Result{}, ErrClosed
+	}
+	buf, err := appendCmd(c.wbuf[:0], cmd)
+	c.wbuf = buf
 	if err != nil {
 		return Result{}, err
 	}
-	return res[0], res[0].Err
+	c.refreshDeadline()
+	if _, err := c.conn.Write(buf); err != nil {
+		c.closed = true
+		return Result{}, err
+	}
+	line, err := c.r.ReadSlice('\n')
+	if err != nil {
+		c.closed = true
+		return Result{}, err
+	}
+	res := parseReply(cmd.kind, line[:len(line)-1])
+	return res, res.Err
 }
 
 func (c *Client) Ping() error {

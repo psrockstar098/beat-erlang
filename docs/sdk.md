@@ -72,3 +72,44 @@ identical integration-test vectors keep languages in lockstep.
 - Plain TCP only; no mTLS client support yet.
 - No automatic reconnect/pooling built in.
 - `CRASH`/VM actor commands are test/debug surface, not in the SDK.
+
+## Benchmark: raw Go vs SDK Go
+
+Goal: using the SDK should cost ~nothing vs competent hand-written
+raw Go (`net.Conn` + `bufio`, prebuilt lines, manual parse). Harness:
+`sdk/go/bench` (see its README). Same server (multi-worker default),
+same workloads, alternating order, 5 reps, median, 20k ops/run,
+shared VM — compare overhead % within a run only; absolute ops/s
+moved between runs as machine load changed.
+
+SDK overhead vs raw (positive = SDK slower), before → after the
+optimization pass (reused write buffer, `ReadSlice` in-place parse,
+direct single-op path, throttled deadline refresh, byte-kind cmds;
+C SDK: reused pipeline buffer, memcpy formatting, recv-before-poll,
+offset read buffer, `TCP_NODELAY`):
+
+| Workload | Before | After | SDK allocs/op after |
+|---|---:|---:|---:|
+| PING | +5.8% | +0.3% | 0 |
+| GET hit | +2.3% | +8.5% | 1 (value copy) |
+| GET miss | +5.5% | −0.9% | 0 |
+| SET | +10.2% | +0.6% | 0 |
+| DEL existing | +5.9% | +3.5% | 1 |
+| INCR same key | +5.6% | −2.6% | 0 |
+| INCR distinct keys | +7.0% | +0.3% | 1 |
+| ADDSET | +9.0% | +2.0% | 0 |
+| HASSET | +1.3% | −2.3% | 0 |
+| mixed | −1.2% | +3.0% | 0.2 |
+| pipeline depth 1 | −6.1% | −27.5% | 2 |
+| pipeline depth 10 | +10.1% | −2.5% | 0.4 |
+| pipeline depth 100 | +16.4% | +11.0% | 0.2 |
+| mixed 1 conn | +3.6% | +2.5% | 0.2 |
+| mixed 10 conns | +0.9% | +6.8% | 0.2 |
+| mixed 100 conns | +10.6% | +3.9% | 0.2 |
+
+Before: 4–6 allocs/op (72–186 B/op). After: 0–1 allocs/op on
+single ops. Verdict: SDK now matches raw within noise on most parts
+and beats it on several. Raw still wins pipeline depth 100 (+11%:
+SDK allocates the results slice per batch; raw reuses everything)
+and GET hit (SDK copies the value into a string; raw discards it).
+ADDSET absolute rate is server-bound (set growth), not client.

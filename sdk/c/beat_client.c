@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +21,9 @@ struct beat_client {
     int closed;
     char rbuf[8192 + 512];
     size_t rlen; /* bytes buffered, may hold partial/next reply */
+    size_t roff; /* start of unconsumed bytes in rbuf */
+    char *wbuf;  /* reused pipeline write buffer */
+    size_t wcap;
     char last_error[256];
 };
 
@@ -83,25 +87,32 @@ static beat_status send_all(beat_client *c, const char *buf, size_t len, int64_t
  * Leftover bytes stay buffered for the next reply (pipelining). */
 static beat_status read_line(beat_client *c, char *out, size_t out_len, int64_t deadline) {
     for (;;) {
-        char *nl = memchr(c->rbuf, '\n', c->rlen);
+        char *nl = memchr(c->rbuf + c->roff, '\n', c->rlen - c->roff);
         if (nl) {
-            size_t line_len = (size_t)(nl - c->rbuf);
+            size_t line_len = (size_t)(nl - (c->rbuf + c->roff));
             if (line_len >= out_len) return BEAT_ERR_PROTOCOL;
-            memcpy(out, c->rbuf, line_len);
+            memcpy(out, c->rbuf + c->roff, line_len);
             out[line_len] = '\0';
             if (line_len > 0 && out[line_len - 1] == '\r') out[line_len - 1] = '\0';
-            size_t rest = c->rlen - line_len - 1;
-            memmove(c->rbuf, nl + 1, rest);
-            c->rlen = rest;
+            c->roff += line_len + 1;
+            if (c->roff == c->rlen) { c->roff = 0; c->rlen = 0; }
             return BEAT_OK;
         }
+        if (c->roff > 0) { /* compact once, only when no full line */
+            memmove(c->rbuf, c->rbuf + c->roff, c->rlen - c->roff);
+            c->rlen -= c->roff;
+            c->roff = 0;
+        }
         if (c->rlen == sizeof(c->rbuf)) return BEAT_ERR_PROTOCOL;
-        beat_status s = wait_ready(c, POLLIN, deadline);
-        if (s != BEAT_OK) return s == BEAT_ERR_TIMEOUT ? s : fail_io(c);
         ssize_t n = recv(c->fd, c->rbuf + c->rlen, sizeof(c->rbuf) - c->rlen, 0);
         if (n > 0) { c->rlen += (size_t)n; continue; }
         if (n == 0) return fail_io(c); /* server closed */
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            beat_status s = wait_ready(c, POLLIN, deadline);
+            if (s != BEAT_OK) return s == BEAT_ERR_TIMEOUT ? s : fail_io(c);
+            continue;
+        }
         return fail_io(c);
     }
 }
@@ -156,30 +167,34 @@ proto:
 }
 
 /* Format one command line. Returns length or -1 on invalid token. */
+static int append_str(char *buf, size_t buf_len, size_t *len, const char *s) {
+    size_t n = strlen(s);
+    if (*len + n > buf_len) return -1;
+    memcpy(buf + *len, s, n);
+    *len += n;
+    return 0;
+}
+
 static int format_cmd(const beat_cmd *cmd, char *buf, size_t buf_len) {
-    int n = -1;
+    size_t len = 0;
+    const char *verb = NULL;
+    int two = 0;
     switch (cmd->kind) {
-    case BEAT_CMD_PING: n = snprintf(buf, buf_len, "PING\n"); break;
-    case BEAT_CMD_GET:
-        if (!valid_token(cmd->key)) return -1;
-        n = snprintf(buf, buf_len, "GET %s\n", cmd->key); break;
-    case BEAT_CMD_SET:
-        if (!valid_token(cmd->key) || !valid_token(cmd->value)) return -1;
-        n = snprintf(buf, buf_len, "SET %s %s\n", cmd->key, cmd->value); break;
-    case BEAT_CMD_DEL:
-        if (!valid_token(cmd->key)) return -1;
-        n = snprintf(buf, buf_len, "DEL %s\n", cmd->key); break;
-    case BEAT_CMD_INCR:
-        if (!valid_token(cmd->key)) return -1;
-        n = snprintf(buf, buf_len, "INCR %s\n", cmd->key); break;
-    case BEAT_CMD_ADDSET:
-        if (!valid_token(cmd->key) || !valid_token(cmd->value)) return -1;
-        n = snprintf(buf, buf_len, "ADDSET %s %s\n", cmd->key, cmd->value); break;
-    case BEAT_CMD_HASSET:
-        if (!valid_token(cmd->key) || !valid_token(cmd->value)) return -1;
-        n = snprintf(buf, buf_len, "HASSET %s %s\n", cmd->key, cmd->value); break;
+    case BEAT_CMD_PING: return append_str(buf, buf_len, &len, "PING\n") ? -1 : (int)len;
+    case BEAT_CMD_GET: verb = "GET "; break;
+    case BEAT_CMD_DEL: verb = "DEL "; break;
+    case BEAT_CMD_INCR: verb = "INCR "; break;
+    case BEAT_CMD_SET: verb = "SET "; two = 1; break;
+    case BEAT_CMD_ADDSET: verb = "ADDSET "; two = 1; break;
+    case BEAT_CMD_HASSET: verb = "HASSET "; two = 1; break;
     }
-    return (n < 0 || (size_t)n >= buf_len) ? -1 : n;
+    if (!valid_token(cmd->key) || (two && !valid_token(cmd->value))) return -1;
+    if (append_str(buf, buf_len, &len, verb) ||
+        append_str(buf, buf_len, &len, cmd->key)) return -1;
+    if (two && (append_str(buf, buf_len, &len, " ") ||
+                append_str(buf, buf_len, &len, cmd->value))) return -1;
+    if (append_str(buf, buf_len, &len, "\n")) return -1;
+    return (int)len;
 }
 
 beat_status beat_pipeline(beat_client *c, const beat_cmd *cmds, size_t n,
@@ -189,16 +204,20 @@ beat_status beat_pipeline(beat_client *c, const beat_cmd *cmds, size_t n,
     if (n == 0) return BEAT_OK;
     /* Build the whole pipeline first: invalid token => nothing sent. */
     size_t cap = n * 560 + 64, len = 0;
-    char *buf = malloc(cap);
-    if (!buf) return BEAT_ERR_NOMEM;
+    if (cap > c->wcap) {
+        char *nb = realloc(c->wbuf, cap);
+        if (!nb) return BEAT_ERR_NOMEM;
+        c->wbuf = nb;
+        c->wcap = cap;
+    }
+    char *buf = c->wbuf;
     for (size_t i = 0; i < n; i++) {
         int w = format_cmd(&cmds[i], buf + len, cap - len);
-        if (w < 0) { free(buf); return BEAT_ERR_INVALID_TOKEN; }
+        if (w < 0) return BEAT_ERR_INVALID_TOKEN;
         len += (size_t)w;
     }
     int64_t deadline = deadline_of(c);
     beat_status s = send_all(c, buf, len, deadline);
-    free(buf);
     if (s != BEAT_OK) return s;
     char line[1024];
     for (size_t i = 0; i < n; i++) {
@@ -254,6 +273,8 @@ beat_status beat_connect(const char *host, int port, int timeout_ms, beat_client
     }
     freeaddrinfo(addrs);
     if (status != BEAT_OK) { free(c); return status; }
+    int one = 1;
+    setsockopt(c->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     *out = c;
     return BEAT_OK;
 }
@@ -266,6 +287,7 @@ void beat_close(beat_client *c) {
         read_line(c, line, sizeof(line), deadline_of(c)); /* +OK, best effort */
         close(c->fd);
     }
+    free(c->wbuf);
     free(c);
 }
 
