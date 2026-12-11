@@ -132,6 +132,7 @@ bench/         C++ harness + results/ (README.md = how to run/read)
 docs/concurrency.md    how 200k concurrent connections are achieved
 docs/system-design.md  spec, components, data flow, durability, limits
 docs/vm.md             VM variant detail
+sdk/c, sdk/go          client SDKs (docs/sdk.md = design)
 ```
 
 License: MIT.
