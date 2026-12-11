@@ -8,9 +8,9 @@ code-reading alone.
 - Builds with Zig 0.17.1: `cd zig && zig build -j2`
 - Unit tests **49 passed, 3 skipped** (direct test binary; `zig build test` runner hangs in
   the dev VM sandbox, works in CI)
-- Smoke suites pass: `smoke-test.py` (protocol, crash isolation, SIGKILL
-  durability, replication, mTLS), `multi-test.py` (cross-shard),
-  `vm-test.py` (VM trap/fuel/hot-swap/SIGKILL)
+- Smoke suites pass: `beat-test smoke` (protocol, crash isolation, SIGKILL
+  durability, replication, mTLS), `beat-test multi` (cross-shard),
+  `beat-test vm` (VM trap/fuel/hot-swap/SIGKILL)
 - CI green on main, including the four-way ramp
 
 ## Variants
@@ -54,6 +54,6 @@ All held, 0 errors. Single memory collapsed 960→79 MB at 200k (386 B/conn)
 
 ```sh
 cd zig && zig build -j2
-python3 smoke-test.py && python3 multi-test.py && python3 vm-test.py
+./zig-out/bin/beat-test all
 bash ../bench/run.sh compare   # 50k+ ramp; needs CI-class fd limits
 ```

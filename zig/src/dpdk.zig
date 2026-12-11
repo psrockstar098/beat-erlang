@@ -17,7 +17,7 @@
 //!
 //! Integration point for a real DPDK host: reserve hugepages
 //! (`echo 1024 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages`),
-//! bind the NIC (`dpdk-devbind.py --bind=vfio-pci <pci>`), then
+//! bind the NIC (`dpdk-devbind --bind=vfio-pci <pci>`), then
 //! `Dpdk.init` will succeed and `Dpdk.runPoll` (below, a thin wrapper
 //! over `rte_eth_rx_burst`/`rte_eth_tx_burst`) becomes the packet loop.
 

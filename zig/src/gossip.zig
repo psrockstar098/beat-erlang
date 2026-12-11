@@ -27,7 +27,7 @@
 //!
 //! TCP FALLBACK (this VM blocks UDP): the sandbox this code was built on
 //! returns EPERM for *every* UDP sendto — even to 127.0.0.1, even to the
-//! socket's own port (verified with Python's socket module, 2026-12-11).
+//! socket's own port (verified 2026-12-11).
 //! So `sendTo` tries UDP first and, on failure, opens a short TCP
 //! connection to the peer's gossip port carrying the same datagram
 //! (newline-framed). A TCP listener runs on the same gossip port number

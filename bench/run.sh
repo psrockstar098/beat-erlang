@@ -2,7 +2,7 @@
 # Entry point for the C++ benchmark harness (bench/bench.cpp).
 # Builds bench/bench with g++ if missing or stale, applies
 # best-effort kernel tuning (bench/tune.sh), then runs the bench.
-# No Python, no third-party dependencies.
+# No third-party dependencies.
 #
 # CI 500k attempt (Dominic's goal ladder: 500k -> 1M -> 5M -> 10M):
 # the workflow file hardcodes `compare --ramp 50000,100000,200000`

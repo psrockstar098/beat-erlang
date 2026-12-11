@@ -104,8 +104,8 @@ bash bench/run.sh compare
 ```
 
 Tests: Zig unit 49 passed, 3 skipped, Erlang eunit 11/11, plus smoke suites
-(`zig/smoke-test.py`, `zig/multi-test.py`, `zig/vm-test.py`) and harness
-kill-test/failover. CI runs all of it on every push to main.
+(`zig/tests/integration.zig`: `./zig-out/bin/beat-test smoke|multi|vm|all`)
+and harness kill-test/failover.
 
 ## Honest limits
 

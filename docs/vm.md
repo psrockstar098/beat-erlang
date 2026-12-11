@@ -60,5 +60,5 @@ Same protocol as raw, plus VM-only commands:
 ## Verify
 
 ```sh
-cd zig && zig build && python3 vm-test.py
+cd zig && zig build && ./zig-out/bin/beat-test vm
 ```

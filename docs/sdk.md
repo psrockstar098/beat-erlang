@@ -5,7 +5,7 @@ TigerBeetle client discipline: `sdk/<lang>/`, identical API shape in
 every language, per-language README + example + conformance-style
 integration tests against the real server.
 
-**v1 languages: C and Go.** Rust / JavaScript / Python later, same spec.
+**v1 languages: C and Go.** Other languages later, same spec.
 
 ## Protocol (exact)
 

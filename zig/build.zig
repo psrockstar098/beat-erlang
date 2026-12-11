@@ -151,6 +151,31 @@ pub fn build(b: *std.Build) void {
     linkDeps(exe, have_openssl, lsm_backend, have_ngtcp2, have_dpdk);
     b.installArtifact(exe);
 
+    // Live integration runner (smoke/multi/vm suites against the
+    // real server binary): ./zig-out/bin/beat-test smoke|multi|vm|all
+    const integration_mod = b.createModule(.{
+        .root_source_file = b.path("tests/integration.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    integration_mod.addImport("sys", b.createModule(.{
+        .root_source_file = b.path("src/sys.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    }));
+    const integration = b.addExecutable(.{
+        .name = "beat-test",
+        .root_module = integration_mod,
+    });
+    b.installArtifact(integration);
+    const integration_cmd = b.addRunArtifact(integration);
+    integration_cmd.step.dependOn(b.getInstallStep());
+    integration_cmd.addArg("all");
+    const integration_step = b.step("integration", "Run live integration suites (smoke|multi|vm|all)");
+    integration_step.dependOn(&integration_cmd.step);
+
     const test_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,

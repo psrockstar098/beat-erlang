@@ -106,7 +106,7 @@ collapsed at 100k — that Erlang code was handicapped; see fair-fight below.
 
 ## 2026-12-11 — earlier same day
 
-- C++ harness replaced Python (Python was the ceiling: 10,406 vs 25,130
+- C++ harness replaced the old load generator (it was the ceiling: 10,406 vs 25,130
   ops/s at fixed 1k locally). First C++ CI ramp: multi 127,905 @50k →
   118,549 @200k, 0 errors; Erlang 7,408 @50k, 48,422 errors.
 - Erlang fair-fight audit: the reference had one gen_server for everything

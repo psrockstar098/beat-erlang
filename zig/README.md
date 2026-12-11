@@ -31,7 +31,7 @@ Live smoke test (protocol, CRASH isolation, SIGKILL durability, two-node
 replication, `--no-uring`, mTLS):
 
 ```sh
-cd zig && python3 smoke-test.py
+cd zig && zig build -j2 && ./zig-out/bin/beat-test smoke
 ```
 
 ## Run
@@ -112,7 +112,7 @@ or **planned** (interface + design doc only, no implementation).
 zig/
 ├── build.zig            # probes for RocksDB / LevelDB / OpenSSL / ngtcp2 / DPDK headers
 ├── build.zig.zon        # package beat-erlang-zig 0.1.0, no dependencies
-├── smoke-test.py        # live end-to-end checks (see STATUS.md)
+├── tests/integration.zig # live end-to-end checks: beat-test smoke|multi|vm|all
 ├── STATUS.md            # what is implemented vs planned, exact verify commands,
 │                        # real test counts and outputs, failures encountered
 └── src/

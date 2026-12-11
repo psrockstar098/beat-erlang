@@ -1,9 +1,8 @@
 // beat-erlang benchmark harness — C++17, stdlib + POSIX only.
 //
-// Replaces the Python harness (compare.py / run.py / ramp.py) because the
-// Python load generator was the bottleneck: ramp ops/s measured the
-// client, not the server. Measurement semantics are preserved from the
-// Python harness so results stay comparable:
+// C++ because the previous load generator was the bottleneck: ramp
+// ops/s measured the client, not the server. Measurement semantics
+// are preserved from the previous harness so results stay comparable:
 //
 //   * same deterministic workload (mixed rotation / ping), one request
 //     at a time per connection by default (--pipeline N to change,
@@ -100,7 +99,7 @@ double round_to(double v, int decimals) {
   return std::round(v * f) / f;
 }
 
-// Format like Python str(round(v, d)): shortest decimal, always a
+// Format like str(round(v, d)): shortest decimal, always a
 // fractional part ("57859.0", "23.695", "17.0").
 std::string fmt_py(double v) {
   char buf[64];
@@ -334,7 +333,7 @@ struct Json {
         out += (char)c;
         ++k;
       } else {
-        // Decode UTF-8, emit \uXXXX like Python ensure_ascii.
+        // Decode UTF-8, emit \uXXXX like ensure_ascii.
         uint32_t cp = 0;
         int len = (c >= 0xF0) ? 4 : (c >= 0xE0) ? 3 : 2;
         if (k + len > s.size()) len = 1;
@@ -593,7 +592,7 @@ Json raise_fd_limit() {
   result.set("soft_before", as_py(rl.rlim_cur));
   result.set("soft_after", as_py(rl.rlim_cur));
   result.set("hard", as_py(rl.rlim_max));
-  // Python harness raised soft->hard only when hard was finite. When
+  // previous harness raised soft->hard only when hard was finite. When
   // hard is unlimited, raise soft to a sane cap instead of leaving it
   // at the default (needed for large ramps on tuned hosts).
   rlim_t target = rl.rlim_cur;
@@ -672,7 +671,7 @@ struct ErrorCounts {
   }
 };
 
-// Same classification tables as the Python harness: label failures as
+// Same classification tables as the previous harness: label failures as
 // client, server, or ambiguous instead of blaming the server whenever
 // a target cannot be reached.
 std::pair<std::string, std::string> classify_error(int err_no,
@@ -704,7 +703,7 @@ std::pair<std::string, std::string> classify_error(int err_no,
 
 // ---------------------------------------------------------------- workload
 
-// Deterministic per-worker command sequence, identical to the Python
+// Deterministic per-worker command sequence, identical to the previous
 // harness (no randomness). One command per step.
 std::string workload_command(long worker_id, long step,
                              const std::string& workload) {
@@ -872,7 +871,7 @@ class Server {
   }
 
   // Throws std::runtime_error with the server's stdout on failure,
-  // failing fast if the server exits early (same as Python harness).
+  // failing fast if the server exits early (same as previous harness).
   void start(double timeout_s = 30) {
     mkdir_p(data_dir_);
     int pipefd[2];
@@ -1066,7 +1065,7 @@ void set_nodelay(int fd) {
 }
 
 // Send one command on a fresh connection. Returns reply (trimmed) or
-// empty + ok=false. Latency includes connect, like the Python harness.
+// empty + ok=false. Latency includes connect, like the previous harness.
 bool one_cmd(int port, const std::string& cmd, std::string& reply,
              double& latency_ms, double timeout_s = 5.0) {
   double t0 = now_s();
@@ -1117,7 +1116,7 @@ bool one_cmd(int port, const std::string& cmd, std::string& reply,
 // Tiny reference implementation of the wire protocol, used only to
 // prove the harness measures correctly. NOT a contender. Persists
 // state as JSON in --data-dir on mutation (SET/INCR/ADDSET; DEL does
-// not persist, matching the original Python reference exactly) so
+// not persist, matching the original reference exactly) so
 // kill-test can be exercised. --peers accepted and ignored.
 
 struct DryStore {
@@ -1446,7 +1445,7 @@ struct RampClient {
   }
 
   // Open enough new connections to reach target, in bounded batches.
-  // Mirrors the Python ramp: batch 500, 15 s batch deadline, stop the
+  // Mirrors the original ramp: batch 500, 15 s batch deadline, stop the
   // level on any error, client-side errors stop further attempts.
   Json connect_to(long target, Server& server) {
     ErrorCounts errors;
@@ -1668,7 +1667,7 @@ void measure_worker(std::vector<Conn*> partition, MeasureShared& shared,
     --alive_conns;
   };
 
-  // Initial commands on every connection (unconditional, like Python).
+  // Initial commands on every connection (unconditional).
   for (Conn* conn : partition) {
     for (int k = 0; k < shared.opts.pipeline; ++k) {
       int err = 0;
@@ -1812,7 +1811,7 @@ void measure_worker(std::vector<Conn*> partition, MeasureShared& shared,
           if (shared.opts.pipeline == 1) {
             // One outstanding command per connection; any extra
             // buffered line is protocol drift, not another op
-            // (matches Python). It stays buffered for the next event.
+            // (matches reference). It stays buffered for the next event.
             break;
           }
         }
@@ -2591,7 +2590,7 @@ struct RunOptions {
 };
 
 // Returns {result_json, exit_code}. Throws runtime_error on harness
-// error (server failed to start), like the Python harness exit 1.
+// error (server failed to start), like the previous harness exit 1.
 std::pair<Json, int> run_impl(const BenchConfig& cfg, const RunOptions& o,
                               const Json& fd_limit) {
   const Json* defaults = cfg.defaults();

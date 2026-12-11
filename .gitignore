@@ -21,7 +21,7 @@ bench/results/
 
 # Erlang install scratch
 /tmp/erlang-install/
-# Bench working data (stale workspace-dir runs; compare.py uses /tmp now)
+# Bench working data (stale workspace-dir runs; bench uses /tmp now)
 bench/.bench-data/
 zig/.multi-data/
 __pycache__/
