@@ -32,7 +32,7 @@ pub fn save(store: *Store, path: []const u8) !void {
 
     var vit = store.values.iterator();
     while (vit.next()) |e| {
-        try w.print("K {s} {s}\n", .{ e.key_ptr.*, e.value_ptr.items });
+        try w.print("K {s} {s}\n", .{ e.key_ptr.*, e.value_ptr.slice() });
     }
     var cit = store.counters.iterator();
     while (cit.next()) |e| {
@@ -124,26 +124,34 @@ pub fn load(store: *Store, path: []const u8) !usize {
             applied += 1;
         } else if (std.mem.eql(u8, kind, "C")) {
             const text = it.next() orelse continue;
-            var counter = try @import("crdt.zig").GCounter.deserialize(allocator, text);
-            defer counter.deinit();
+            var counter_src = try @import("crdt.zig").GCounter.deserialize(allocator, text);
+            defer counter_src.deinit();
             store.mutex.lock();
             defer store.mutex.unlock();
-            const gop = try store.counters.getOrPut(key);
-            if (!gop.found_existing) {
-                gop.key_ptr.* = try allocator.dupe(u8, key);
-                gop.value_ptr.* = @import("crdt.zig").GCounter.init(allocator);
-            }
-            try gop.value_ptr.merge(&counter);
+            const counter = try kv_mod.getOrPutOwned(
+                @import("crdt.zig").GCounter,
+                &store.counters,
+                allocator,
+                key,
+                @import("crdt.zig").GCounter.init(allocator),
+            );
+            try counter.merge(&counter_src);
             // Mirror the total into the plain value map so GET works.
             var num_buf: [32]u8 = undefined;
-            const num = try std.fmt.bufPrint(&num_buf, "{d}", .{gop.value_ptr.total()});
-            const vop = try store.values.getOrPut(key);
-            if (!vop.found_existing) {
-                vop.key_ptr.* = try allocator.dupe(u8, key);
-                vop.value_ptr.* = .empty;
+            const num = try std.fmt.bufPrint(&num_buf, "{d}", .{counter.total()});
+            if (store.values.getPtr(key)) |existing| {
+                try existing.set(allocator, num);
+            } else {
+                try store.values.ensureUnusedCapacity(1);
+                const owned_key = try allocator.dupe(u8, key);
+                errdefer allocator.free(owned_key);
+                var owned_value = try kv_mod.SmallValue.init(allocator, num);
+                errdefer owned_value.deinit(allocator);
+                const vop = store.values.getOrPutAssumeCapacity(owned_key);
+                std.debug.assert(!vop.found_existing);
+                vop.key_ptr.* = owned_key;
+                vop.value_ptr.* = owned_value;
             }
-            vop.value_ptr.clearRetainingCapacity();
-            try vop.value_ptr.appendSlice(allocator, num);
             applied += 1;
         } else if (std.mem.eql(u8, kind, "S") or std.mem.eql(u8, kind, "R")) {
             const member = it.next() orelse continue;

@@ -25,8 +25,10 @@ pub fn MpmcQueue(comptime T: type) type {
 
         cells: []Cell,
         mask: usize,
-        enqueue_pos: std.atomic.Value(usize) = .init(0),
-        dequeue_pos: std.atomic.Value(usize) = .init(0),
+        // Cache-line aligned: producers and consumers hammer these
+        // from different cores; sharing a line would ping-pong it.
+        enqueue_pos: std.atomic.Value(usize) align(64) = .init(0),
+        dequeue_pos: std.atomic.Value(usize) align(64) = .init(0),
         allocator: std.mem.Allocator,
 
         pub fn init(allocator: std.mem.Allocator, cap: usize) !Self {
@@ -51,19 +53,24 @@ pub fn MpmcQueue(comptime T: type) type {
         }
 
         /// Non-blocking push. Returns false when the queue is full.
+        /// Position arithmetic is wrapping: after 2^64 operations the
+        /// counters wrap, and checked subtraction/casts would panic
+        /// in safe build modes. The signed difference of two wrapped
+        /// sequence numbers is still correct because live positions
+        /// are always within `capacity` of each other.
         pub fn tryPush(self: *Self, value: T) bool {
             var pos = self.enqueue_pos.load(.monotonic);
             while (true) {
                 const cell = &self.cells[pos & self.mask];
                 const seq = cell.sequence.load(.acquire);
-                const diff: isize = @as(isize, @intCast(seq)) - @as(isize, @intCast(pos));
+                const diff: isize = @bitCast(seq -% pos);
                 if (diff == 0) {
-                    if (self.enqueue_pos.cmpxchgWeak(pos, pos + 1, .monotonic, .monotonic)) |actual| {
+                    if (self.enqueue_pos.cmpxchgWeak(pos, pos +% 1, .monotonic, .monotonic)) |actual| {
                         pos = actual;
                         continue;
                     }
                     cell.data = value;
-                    cell.sequence.store(pos + 1, .release);
+                    cell.sequence.store(pos +% 1, .release);
                     return true;
                 }
                 if (diff < 0) return false; // full
@@ -77,14 +84,14 @@ pub fn MpmcQueue(comptime T: type) type {
             while (true) {
                 const cell = &self.cells[pos & self.mask];
                 const seq = cell.sequence.load(.acquire);
-                const diff: isize = @as(isize, @intCast(seq)) - @as(isize, @intCast(pos + 1));
+                const diff: isize = @bitCast(seq -% (pos +% 1));
                 if (diff == 0) {
-                    if (self.dequeue_pos.cmpxchgWeak(pos, pos + 1, .monotonic, .monotonic)) |actual| {
+                    if (self.dequeue_pos.cmpxchgWeak(pos, pos +% 1, .monotonic, .monotonic)) |actual| {
                         pos = actual;
                         continue;
                     }
                     const value = cell.data;
-                    cell.sequence.store(pos + self.mask + 1, .release);
+                    cell.sequence.store(pos +% self.mask +% 1, .release);
                     return value;
                 }
                 if (diff < 0) return null; // empty
@@ -95,7 +102,7 @@ pub fn MpmcQueue(comptime T: type) type {
         pub fn approxLen(self: *const Self) usize {
             const e = self.enqueue_pos.load(.monotonic);
             const d = self.dequeue_pos.load(.monotonic);
-            return e -| d;
+            return e -% d;
         }
     };
 }
@@ -107,8 +114,14 @@ pub fn SpscRing(comptime T: type) type {
 
         slots: []T,
         mask: usize,
-        head: std.atomic.Value(usize) = .init(0), // consumer reads here
-        tail: std.atomic.Value(usize) = .init(0), // producer writes here
+        // Producer-owned cache line: tail plus the producer's cached
+        // view of head, so tryPush only touches the consumer's line
+        // when the ring actually looks full.
+        tail: std.atomic.Value(usize) align(64) = .init(0),
+        cached_head: usize = 0,
+        // Consumer-owned cache line: head plus cached tail.
+        head: std.atomic.Value(usize) align(64) = .init(0),
+        cached_tail: usize = 0,
         allocator: std.mem.Allocator,
 
         pub fn init(allocator: std.mem.Allocator, cap: usize) !Self {
@@ -124,26 +137,34 @@ pub fn SpscRing(comptime T: type) type {
             self.allocator.free(self.slots);
         }
 
+        /// Wrapping arithmetic throughout: head/tail wrap after
+        /// 2^64 operations and checked subtraction would panic in
+        /// safe build modes; tail -% head stays the true length
+        /// because it is always <= capacity.
         pub fn tryPush(self: *Self, value: T) bool {
             const tail = self.tail.load(.monotonic);
-            const head = self.head.load(.acquire);
-            if (tail - head >= self.slots.len) return false; // full
+            if (tail -% self.cached_head >= self.slots.len) {
+                self.cached_head = self.head.load(.acquire);
+                if (tail -% self.cached_head >= self.slots.len) return false; // full
+            }
             self.slots[tail & self.mask] = value;
-            self.tail.store(tail + 1, .release);
+            self.tail.store(tail +% 1, .release);
             return true;
         }
 
         pub fn tryPop(self: *Self) ?T {
             const head = self.head.load(.monotonic);
-            const tail = self.tail.load(.acquire);
-            if (head == tail) return null; // empty
+            if (head == self.cached_tail) {
+                self.cached_tail = self.tail.load(.acquire);
+                if (head == self.cached_tail) return null; // empty
+            }
             const value = self.slots[head & self.mask];
-            self.head.store(head + 1, .release);
+            self.head.store(head +% 1, .release);
             return value;
         }
 
         pub fn len(self: *const Self) usize {
-            return self.tail.load(.monotonic) - self.head.load(.monotonic);
+            return self.tail.load(.monotonic) -% self.head.load(.monotonic);
         }
     };
 }

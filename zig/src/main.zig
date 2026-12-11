@@ -139,6 +139,12 @@ const SnapshotJob = struct {
 };
 
 pub fn main(init: std.process.Init) !void {
+    // Hundreds of thousands of connections need the fd ceiling
+    // raised before accept starts failing with EMFILE.
+    const fd_limit = sys_mod.raiseNoFileLimit();
+    if (fd_limit > 0) {
+        std.debug.print("beat-zig: RLIMIT_NOFILE soft limit {d}\n", .{fd_limit});
+    }
     // Server hot paths use the SMP allocator. The previous GPA/debug
     // allocator was part of the old per-request overhead.
     const allocator = std.heap.smp_allocator;

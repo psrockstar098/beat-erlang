@@ -186,6 +186,16 @@ pub fn indexOfNewline(data: []const u8) ?usize {
             return i + offset;
         }
     }
+    // 16-byte pass for the common 16..31-byte protocol line, which
+    // the wide-vector loop above cannot cover on AVX2/AVX512 hosts.
+    if (lane_count > 16 and i + 16 <= data.len) {
+        const chunk16: @Vector(16, u8) = data[i..][0..16].*;
+        const needles16: @Vector(16, u8) = @splat('\n');
+        if (std.simd.firstTrue(chunk16 == needles16)) |offset| {
+            return i + offset;
+        }
+        i += 16;
+    }
     while (i < data.len) : (i += 1) {
         if (data[i] == '\n') return i;
     }

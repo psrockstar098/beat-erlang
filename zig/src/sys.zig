@@ -192,6 +192,21 @@ pub fn sleepNs(ns: u64) void {
     _ = linux.nanosleep(&ts, null);
 }
 
+/// Raise RLIMIT_NOFILE soft limit to the hard limit. Hundreds of
+/// thousands of connections need the fd ceiling raised before
+/// accept starts failing with EMFILE; the hard limit is whatever
+/// the host allows an unprivileged process. Best-effort: returns
+/// the resulting soft limit, or 0 if the syscalls fail.
+pub fn raiseNoFileLimit() u64 {
+    var rl: linux.rlimit = undefined;
+    if (linux.errno(linux.getrlimit(.NOFILE, &rl)) != .SUCCESS) return 0;
+    if (rl.cur < rl.max) {
+        rl.cur = rl.max;
+        if (linux.errno(linux.setrlimit(.NOFILE, &rl)) != .SUCCESS) return 0;
+    }
+    return rl.cur;
+}
+
 /// Zero-terminated duplicate (Allocator.dupeZ was removed in Zig 0.17).
 pub fn dupeZ(allocator: std.mem.Allocator, text: []const u8) ![:0]u8 {
     const buf = try allocator.alloc(u8, text.len + 1);

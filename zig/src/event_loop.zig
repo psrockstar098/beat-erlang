@@ -4,14 +4,29 @@
 //! sandbox VM blocks `io_uring_setup` with EPERM). It replaces the old
 //! thread-per-connection path with one nonblocking event loop:
 //!
-//! * no thread or 16 KiB read/write buffers per connection;
-//! * connection objects and their input/output buffers are pooled and
-//!   reused, so steady-state request handling does not allocate per op;
-//! * ready connections are served round-robin with a per-connection
-//!   command budget, so one pipelining client cannot monopolize the loop;
+//! * connections are 32-byte slots in a chunked table that never
+//!   moves; queues and epoll carry (slot id, generation) references,
+//!   so a stale reference to a closed-and-recycled connection is
+//!   detected and skipped instead of dereferencing reused state
+//!   (the old *Conn queues could corrupt the connection list that
+//!   way when a round cap left unvisited entries behind);
+//! * idle connections hold no heap buffers: recv goes into one
+//!   shared 32 KiB scratch buffer and complete lines execute in
+//!   place; only a partial line or leftover pipeline is stashed in
+//!   a pooled buffer, and drained output buffers return to the pool;
+//! * ready connections are served round-robin from a ring buffer
+//!   with a per-connection command budget, so one pipelining client
+//!   cannot monopolize the loop;
 //! * replies are held until the WAL group-commit buffer has been
-//!   written to the kernel (see wal.zig for the 2 ms fdatasync window);
-//! * output backpressure pauses reads instead of buffering without bound.
+//!   written to the kernel (see wal.zig; fdatasync is a background
+//!   thread's job, so the loop never waits on it and never needs
+//!   1 ms idle wakeups for it);
+//! * output backpressure pauses reads instead of buffering without
+//!   bound; a half-closed peer (shutdown WR) still gets its pending
+//!   replies flushed, and RDHUP interest is dropped whenever reads
+//!   are paused/closing so a half-close cannot spin the loop at
+//!   100% CPU; accept pauses on EMFILE instead of busy-looping on
+//!   the level-triggered listen socket.
 //!
 //! A connection is a small state machine here rather than an OS thread.
 //! `CRASH` destroys only that connection state; the loop and every other
@@ -25,89 +40,87 @@ const simd_mod = @import("simd.zig");
 
 const Store = kv_mod.Store;
 
-// Batch limits sized so sweeping 20k-100k ready connections takes
-// a handful of loop rounds, not dozens (each round pays epoll_wait
-// + WAL flush + send pass). The per-connection cap of 32 is the
-// fairness guard: one pipelining client still cannot monopolize.
+// Batch limits: rounds are sized so the WAL flush + send pass runs
+// often enough to keep p99 down at 20k-100k connections, while one
+// round still sweeps thousands of connections. The per-connection
+// cap of 32 is the fairness guard.
 const max_events = 4096;
-const max_accepts_per_round = 512;
-const max_conn_visits_per_round = 8192;
+const max_accepts_per_round = 4096;
+const max_conn_visits_per_round = 4096;
 const max_commands_per_conn_round = 32;
-const max_commands_per_round = 32768;
+const max_commands_per_round = 16384;
 const max_send_per_conn_round = 64 * 1024;
 const max_line_len = 8192;
 const read_pause_bytes = 1024 * 1024;
 const read_resume_bytes = 256 * 1024;
-const max_pooled_conns = 8192;
+const scratch_len = 32 * 1024;
 /// Idle connections hold no heap I/O buffers: drained in/out buffers
 /// go back to this bounded pool and are re-obtained on next use, so
 /// RSS scales with active connections, not held ones. Oversized
 /// buffers (backpressure) are freed instead of pooled.
-const max_pooled_bufs = 1024;
+const max_pooled_bufs = 4096;
 const max_pooled_buf_bytes = 128 * 1024;
 
-const Conn = struct {
-    fd: sys.fd_t = -1,
-    in_buf: std.ArrayList(u8) = .empty,
-    /// Consumed prefix of in_buf. Lines are executed in place and
-    /// the offset advances; the buffer is compacted only when the
-    /// offset grows large, instead of memmoving the remainder after
-    /// every command.
-    in_off: usize = 0,
-    out_buf: std.ArrayList(u8) = .empty,
-    out_off: usize = 0,
-    /// Epoll interest mask currently registered with the kernel.
-    /// updateInterest skips the epoll_ctl syscall when the desired
-    /// mask is unchanged (the common case: a reply that sends in
-    /// full leaves interest at IN|RDHUP).
-    interest: u32 = 0,
-    /// Index into EpollServer.conns for O(1) swap-removal.
-    list_idx: usize = 0,
+const chunk_slots = 4096;
+const no_buf: u32 = std.math.maxInt(u32);
+const listen_ref: u64 = std.math.maxInt(u64);
+
+const Flags = packed struct(u8) {
     close_after_send: bool = false,
     read_paused: bool = false,
+    peer_eof: bool = false,
     queued: bool = false,
     dirty: bool = false,
-    dead: bool = false,
-    /// Intrusive list for conns whose dead-list append failed (OOM):
-    /// kept alive (dead=true, fd closed) until deinit so ready/dirty
-    /// queues never dereference recycled/freed memory.
-    orphan_next: ?*Conn = null,
-
-    fn reset(self: *Conn, fd: sys.fd_t) void {
-        self.fd = fd;
-        self.in_buf.clearRetainingCapacity();
-        self.in_off = 0;
-        self.out_buf.clearRetainingCapacity();
-        self.out_off = 0;
-        self.interest = 0;
-        self.close_after_send = false;
-        self.read_paused = false;
-        self.queued = false;
-        self.dirty = false;
-        self.dead = false;
-    }
-
-    fn pendingOut(self: *const Conn) usize {
-        return self.out_buf.items.len - self.out_off;
-    }
+    _pad: u3 = 0,
 };
+
+/// One connection. 32 bytes; chunks of these are allocated once and
+/// never moved or copied, so slot ids are stable for the life of
+/// the server. `gen` increments on every reuse: a queued reference
+/// carrying an old generation is stale and must be skipped.
+const Slot = struct {
+    fd: sys.fd_t = -1,
+    gen: u32 = 0,
+    in_off: u32 = 0,
+    out_off: u32 = 0,
+    in_idx: u32 = no_buf,
+    out_idx: u32 = no_buf,
+    interest: u32 = 0,
+    flags: Flags = .{},
+};
+
+fn makeRef(id: u32, gen: u32) u64 {
+    return (@as(u64, gen) << 32) | id;
+}
+fn refId(ref: u64) u32 {
+    return @truncate(ref);
+}
+fn refGen(ref: u64) u32 {
+    return @truncate(ref >> 32);
+}
 
 pub const EpollServer = struct {
     allocator: std.mem.Allocator,
     store: *Store,
     epoll_fd: sys.fd_t,
     listen_fd: sys.fd_t,
-    /// Live connections. Only iterated at deinit and swap-removed
-    /// on close, so an array beats a hash map here: no hashing on
-    /// accept/close and less memory per connection.
-    conns: std.ArrayList(*Conn) = .empty,
-    pool: std.ArrayList(*Conn) = .empty,
-    ready: std.ArrayList(*Conn) = .empty,
+    chunks: std.ArrayList(*[chunk_slots]Slot) = .empty,
+    slot_count: u32 = 0,
+    free_ids: std.ArrayList(u32) = .empty,
+    /// Ready queue: power-of-two ring of connection references.
+    ready: []u64,
     ready_head: usize = 0,
-    dirty: std.ArrayList(*Conn) = .empty,
-    dead: std.ArrayList(*Conn) = .empty,
-    orphans: ?*Conn = null,
-    buf_pool: std.ArrayList(std.ArrayList(u8)) = .empty,
+    ready_tail: usize = 0,
+    dirty: std.ArrayList(u64) = .empty,
+    /// Buffer pool: slots hold a drained buffer or null; free_bufs
+    /// is the stack of reusable indices.
+    bufs: std.ArrayList(?std.ArrayList(u8)) = .empty,
+    free_bufs: std.ArrayList(u32) = .empty,
+    pooled_bufs: usize = 0,
+    accepts_paused: bool = false,
+    /// Shared recv scratch: complete lines execute directly from
+    /// here; only leftovers are copied into a pooled buffer.
+    scratch_in: []u8,
     /// Heap-allocated: 4096 epoll events do not belong on the stack.
     events: []sys.EpollEvent,
     crashes: std.atomic.Value(u64) = .init(0),
@@ -125,17 +138,24 @@ pub const EpollServer = struct {
             posix.SO.REUSEADDR,
             &std.mem.toBytes(@as(c_int, 1)),
         );
+        // TCP_NODELAY on the listen socket is inherited by accepted
+        // sockets on Linux: one setsockopt here instead of per accept.
+        sys.setTcpNoDelay(listen_fd);
         const addr = sys.ipv4Any(port);
         try sys.bind(listen_fd, @ptrCast(&addr), @sizeOf(sys.SockaddrIn));
-        try sys.listen(listen_fd, 4096);
+        try sys.listen(listen_fd, 65535);
 
         const epoll_fd = try sys.epollCreate();
         errdefer sys.close(epoll_fd);
         const events = try allocator.alloc(sys.EpollEvent, max_events);
         errdefer allocator.free(events);
+        const scratch_in = try allocator.alloc(u8, scratch_len);
+        errdefer allocator.free(scratch_in);
+        const ready = try allocator.alloc(u64, 1024);
+        errdefer allocator.free(ready);
         var event = sys.EpollEvent{
             .events = sys.EPOLL.IN,
-            .data = .{ .ptr = 0 },
+            .data = .{ .ptr = listen_ref },
         };
         try sys.epollCtl(epoll_fd, sys.EPOLL.CTL_ADD, listen_fd, &event);
 
@@ -144,43 +164,29 @@ pub const EpollServer = struct {
             .store = store,
             .epoll_fd = epoll_fd,
             .listen_fd = listen_fd,
+            .ready = ready,
+            .scratch_in = scratch_in,
             .events = events,
         };
     }
 
     pub fn deinit(self: *EpollServer) void {
-        for (self.conns.items) |conn| {
-            sys.close(conn.fd);
-            conn.in_buf.deinit(self.allocator);
-            conn.out_buf.deinit(self.allocator);
-            self.allocator.destroy(conn);
+        for (self.chunks.items) |chunk| {
+            for (chunk) |*slot| {
+                if (slot.fd >= 0) sys.close(slot.fd);
+            }
+            self.allocator.destroy(chunk);
         }
-        self.conns.deinit(self.allocator);
-        for (self.pool.items) |conn| {
-            conn.in_buf.deinit(self.allocator);
-            conn.out_buf.deinit(self.allocator);
-            self.allocator.destroy(conn);
-        }
-        self.pool.deinit(self.allocator);
-        self.ready.deinit(self.allocator);
+        self.chunks.deinit(self.allocator);
+        self.free_ids.deinit(self.allocator);
+        self.allocator.free(self.ready);
         self.dirty.deinit(self.allocator);
-        // Conns still on the dead list (run() exited via error before
-        // recycleDead) and OOM orphans are in neither conns nor pool.
-        for (self.dead.items) |conn| {
-            conn.in_buf.deinit(self.allocator);
-            conn.out_buf.deinit(self.allocator);
-            self.allocator.destroy(conn);
+        for (self.bufs.items) |*maybe_buf| {
+            if (maybe_buf.*) |*buf| buf.deinit(self.allocator);
         }
-        self.dead.deinit(self.allocator);
-        var orphan = self.orphans;
-        while (orphan) |conn| {
-            orphan = conn.orphan_next;
-            conn.in_buf.deinit(self.allocator);
-            conn.out_buf.deinit(self.allocator);
-            self.allocator.destroy(conn);
-        }
-        for (self.buf_pool.items) |*buf| buf.deinit(self.allocator);
-        self.buf_pool.deinit(self.allocator);
+        self.bufs.deinit(self.allocator);
+        self.free_bufs.deinit(self.allocator);
+        self.allocator.free(self.scratch_in);
         self.allocator.free(self.events);
         sys.close(self.listen_fd);
         sys.close(self.epoll_fd);
@@ -190,152 +196,158 @@ pub const EpollServer = struct {
         return self.crashes.load(.monotonic);
     }
 
-    fn obtainConn(self: *EpollServer, fd: sys.fd_t) !*Conn {
-        const conn = if (self.pool.pop()) |pooled| pooled else blk: {
-            const fresh = try self.allocator.create(Conn);
-            fresh.* = .{}; // create() does not apply field defaults
-            break :blk fresh;
-        };
-        std.valgrind.memcheck.makeMemDefined(conn.in_buf.allocatedSlice());
-        std.valgrind.memcheck.makeMemDefined(conn.out_buf.allocatedSlice());
-        conn.reset(fd);
-        return conn;
+    fn slotPtr(self: *EpollServer, id: u32) *Slot {
+        return &self.chunks.items[id / chunk_slots][id % chunk_slots];
     }
 
-    /// Take a drained buffer from the pool (or an empty one). Pooled
-    /// buffers were marked undefined on release; mark defined again
-    /// so memcheck catches use-after-recycle, not legitimate reuse.
-    fn obtainBuf(self: *EpollServer) std.ArrayList(u8) {
-        var buf = self.buf_pool.pop() orelse return .empty;
-        std.valgrind.memcheck.makeMemDefined(buf.allocatedSlice());
-        return buf;
+    /// A reference is live only if the slot still holds the same
+    /// generation and an open fd. Anything else is a stale queue
+    /// entry from a previous incarnation of the slot.
+    fn validRef(self: *EpollServer, ref: u64) ?u32 {
+        const id = refId(ref);
+        if (id >= self.slot_count) return null;
+        const slot = self.slotPtr(id);
+        if (slot.gen != refGen(ref) or slot.fd < 0) return null;
+        return id;
     }
 
-    /// Return a drained buffer to the bounded pool. The caller must
-    /// have consumed/reset it; contents are discarded.
-    fn releaseBuf(self: *EpollServer, buf: *std.ArrayList(u8)) void {
-        if (buf.capacity == 0) return;
-        if (buf.capacity > max_pooled_buf_bytes or
-            self.buf_pool.items.len >= max_pooled_bufs)
+    fn pendingOut(self: *EpollServer, slot: *const Slot) usize {
+        if (slot.out_idx == no_buf) return 0;
+        const buf = self.bufs.items[slot.out_idx].?;
+        return buf.items.len - slot.out_off;
+    }
+
+    // -- buffer pool -------------------------------------------------------
+
+    /// Obtain a pooled buffer index. Valgrind annotations (no-ops
+    /// unless running under valgrind): pooled buffers are marked
+    /// undefined on release and defined again on obtain, so a
+    /// use-after-recycle read is caught by memcheck instead of
+    /// silently reading stale data. Always paired.
+    fn obtainBuf(self: *EpollServer) !u32 {
+        if (self.free_bufs.pop()) |idx| {
+            if (self.bufs.items[idx]) |*buf| {
+                std.valgrind.memcheck.makeMemDefined(buf.allocatedSlice());
+                self.pooled_bufs -= 1;
+            } else {
+                self.bufs.items[idx] = .empty;
+            }
+            return idx;
+        }
+        // Best-effort pre-reserve so releaseBuf's free-list append
+        // cannot fail (it degrades to freeing the buffer, never a
+        // leak, if it ever does).
+        self.free_bufs.ensureTotalCapacity(
+            self.allocator,
+            self.bufs.items.len + 1,
+        ) catch {};
+        try self.bufs.append(self.allocator, .empty);
+        return @intCast(self.bufs.items.len - 1);
+    }
+
+    fn releaseBuf(self: *EpollServer, idx: u32) void {
+        const buf = &self.bufs.items[idx].?;
+        if (buf.capacity == 0 or buf.capacity > max_pooled_buf_bytes or
+            self.pooled_bufs >= max_pooled_bufs)
         {
             buf.deinit(self.allocator);
-            buf.* = .empty;
-            return;
-        }
-        buf.clearRetainingCapacity();
-        std.valgrind.memcheck.makeMemUndefined(buf.allocatedSlice());
-        self.buf_pool.append(self.allocator, buf.*) catch {
-            buf.deinit(self.allocator);
-        };
-        buf.* = .empty;
-    }
-
-    fn ensureInBuf(self: *EpollServer, conn: *Conn) void {
-        if (conn.in_buf.capacity == 0) conn.in_buf = self.obtainBuf();
-    }
-
-    fn ensureOutBuf(self: *EpollServer, conn: *Conn) void {
-        if (conn.out_buf.capacity == 0) conn.out_buf = self.obtainBuf();
-    }
-
-    fn recycleConn(self: *EpollServer, conn: *Conn) void {
-        // Valgrind annotations (no-ops unless running under
-        // valgrind): pooled buffers become undefined on recycle and
-        // defined again on obtain, so a use-after-recycle read is
-        // caught by memcheck instead of silently reading stale data.
-        conn.fd = -1;
-        // Buffers go to the shared pool, not with the pooled conn:
-        // 8192 pooled conns retaining buffers would defeat the pool.
-        self.releaseBuf(&conn.in_buf);
-        conn.in_off = 0;
-        self.releaseBuf(&conn.out_buf);
-        conn.out_off = 0;
-        conn.interest = 0;
-        conn.close_after_send = false;
-        conn.read_paused = false;
-        conn.queued = false;
-        conn.dirty = false;
-        conn.dead = false;
-        if (self.pool.items.len < max_pooled_conns) {
-            self.pool.append(self.allocator, conn) catch {
-                conn.in_buf.deinit(self.allocator);
-                conn.out_buf.deinit(self.allocator);
-                self.allocator.destroy(conn);
-            };
+            self.bufs.items[idx] = null;
         } else {
-            conn.in_buf.deinit(self.allocator);
-            conn.out_buf.deinit(self.allocator);
-            self.allocator.destroy(conn);
+            buf.clearRetainingCapacity();
+            std.valgrind.memcheck.makeMemUndefined(buf.allocatedSlice());
+            self.pooled_bufs += 1;
         }
-    }
-
-    fn markDead(self: *EpollServer, conn: *Conn) void {
-        if (conn.dead) return;
-        conn.dead = true;
-        // Swap-remove from the live list in O(1).
-        const last = self.conns.pop().?;
-        if (last != conn) {
-            self.conns.items[conn.list_idx] = last;
-            last.list_idx = conn.list_idx;
-        }
-        sys.epollCtl(self.epoll_fd, sys.EPOLL.CTL_DEL, conn.fd, null) catch {};
-        sys.close(conn.fd);
-        conn.fd = -1;
-        self.dead.append(self.allocator, conn) catch {
-            // OOM: do NOT recycle here. conn may still sit in the
-            // ready/dirty queues for this round; recycling would set
-            // dead=false (or free it) under those queues. Park it on
-            // the orphan list, dead=true, until deinit.
-            conn.orphan_next = self.orphans;
-            self.orphans = conn;
+        self.free_bufs.append(self.allocator, idx) catch {
+            // Cannot track the slot for reuse: free the buffer so
+            // nothing leaks; the null slot is simply abandoned.
+            if (self.bufs.items[idx]) |*b| {
+                b.deinit(self.allocator);
+                self.bufs.items[idx] = null;
+                self.pooled_bufs -= 1;
+            }
         };
     }
 
-    fn recycleDead(self: *EpollServer) void {
-        for (self.dead.items) |conn| self.recycleConn(conn);
-        self.dead.clearRetainingCapacity();
+    fn ensureOutBuf(self: *EpollServer, slot: *Slot) !void {
+        if (slot.out_idx == no_buf) slot.out_idx = try self.obtainBuf();
     }
 
-    fn queueReady(self: *EpollServer, conn: *Conn) void {
-        if (conn.dead or conn.queued) return;
-        conn.queued = true;
-        self.ready.append(self.allocator, conn) catch {
-            conn.queued = false;
-            self.markDead(conn);
+    // -- connection lifecycle ----------------------------------------------
+
+    fn allocSlot(self: *EpollServer, fd: sys.fd_t) !u32 {
+        const id = if (self.free_ids.pop()) |free_id| free_id else blk: {
+            if (self.slot_count / chunk_slots >= self.chunks.items.len) {
+                const chunk = try self.allocator.create([chunk_slots]Slot);
+                for (chunk) |*slot| slot.* = .{};
+                self.chunks.append(self.allocator, chunk) catch |err| {
+                    self.allocator.destroy(chunk);
+                    return err;
+                };
+            }
+            const new_id = self.slot_count;
+            self.slot_count += 1;
+            break :blk new_id;
         };
+        const slot = self.slotPtr(id);
+        slot.gen +%= 1;
+        if (slot.gen == 0) slot.gen = 1;
+        slot.fd = fd;
+        slot.in_off = 0;
+        slot.out_off = 0;
+        slot.in_idx = no_buf;
+        slot.out_idx = no_buf;
+        slot.interest = 0;
+        slot.flags = .{};
+        return id;
     }
 
-    fn markDirty(self: *EpollServer, conn: *Conn) void {
-        if (conn.dead or conn.dirty or conn.pendingOut() == 0) return;
-        conn.dirty = true;
-        self.dirty.append(self.allocator, conn) catch {
-            conn.dirty = false;
-            self.markDead(conn);
-        };
-    }
-
-    fn updateInterest(self: *EpollServer, conn: *Conn) void {
-        if (conn.dead) return;
-        var events: u32 = sys.EPOLL.RDHUP;
-        if (!conn.read_paused and !conn.close_after_send) {
-            events |= sys.EPOLL.IN;
+    fn markDead(self: *EpollServer, id: u32) void {
+        const slot = self.slotPtr(id);
+        if (slot.fd < 0) return;
+        sys.epollCtl(self.epoll_fd, sys.EPOLL.CTL_DEL, slot.fd, null) catch {};
+        sys.close(slot.fd);
+        slot.fd = -1;
+        if (slot.in_idx != no_buf) {
+            self.releaseBuf(slot.in_idx);
+            slot.in_idx = no_buf;
         }
-        if (conn.pendingOut() > 0) events |= sys.EPOLL.OUT;
-        if (events == conn.interest) return;
+        if (slot.out_idx != no_buf) {
+            self.releaseBuf(slot.out_idx);
+            slot.out_idx = no_buf;
+        }
+        slot.in_off = 0;
+        slot.out_off = 0;
+        slot.interest = 0;
+        slot.flags = .{};
+        // OOM here only loses slot reuse (the chunk is freed at
+        // deinit); queued references to this slot are already
+        // invalidated by fd < 0 and the next generation bump.
+        self.free_ids.append(self.allocator, id) catch {};
+        // A closed socket may have freed the fd accept was waiting
+        // for (EMFILE pause).
+        if (self.accepts_paused) self.resumeAccepts();
+    }
+
+    fn pauseAccepts(self: *EpollServer) void {
+        if (self.accepts_paused) return;
+        self.accepts_paused = true;
         var event = sys.EpollEvent{
-            .events = events,
-            .data = .{ .ptr = @intFromPtr(conn) },
+            .events = 0,
+            .data = .{ .ptr = listen_ref },
         };
-        sys.epollCtl(
-            self.epoll_fd,
-            sys.EPOLL.CTL_MOD,
-            conn.fd,
-            &event,
-        ) catch {
-            self.markDead(conn);
-            return;
+        sys.epollCtl(self.epoll_fd, sys.EPOLL.CTL_MOD, self.listen_fd, &event) catch {};
+        std.debug.print("epoll: accept paused (fd quota); resuming on close\n", .{});
+    }
+
+    fn resumeAccepts(self: *EpollServer) void {
+        self.accepts_paused = false;
+        var event = sys.EpollEvent{
+            .events = sys.EPOLL.IN,
+            .data = .{ .ptr = listen_ref },
         };
-        conn.interest = events;
+        sys.epollCtl(self.epoll_fd, sys.EPOLL.CTL_MOD, self.listen_fd, &event) catch {
+            self.accepts_paused = true;
+        };
     }
 
     fn acceptReady(self: *EpollServer) void {
@@ -346,184 +358,347 @@ pub const EpollServer = struct {
                 posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC,
             ) catch |err| {
                 if (err == error.WouldBlock) return;
+                if (err == error.ProcessFdQuotaExceeded or
+                    err == error.SystemFdQuotaExceeded)
+                {
+                    // Level-triggered listen socket would wake
+                    // epoll_wait every iteration and spin at 100%
+                    // CPU printing errors. Pause until a close.
+                    self.pauseAccepts();
+                    return;
+                }
                 std.debug.print("epoll: accept failed: {}\n", .{err});
                 return;
             };
-            sys.setTcpNoDelay(fd);
-            const conn = self.obtainConn(fd) catch {
+            const id = self.allocSlot(fd) catch {
                 sys.close(fd);
-                continue;
+                return;
             };
-            conn.list_idx = self.conns.items.len;
-            self.conns.append(self.allocator, conn) catch {
-                sys.close(fd);
-                self.recycleConn(conn);
-                continue;
-            };
+            const slot = self.slotPtr(id);
             var event = sys.EpollEvent{
                 .events = sys.EPOLL.IN | sys.EPOLL.RDHUP,
-                .data = .{ .ptr = @intFromPtr(conn) },
+                .data = .{ .ptr = makeRef(id, slot.gen) },
             };
             sys.epollCtl(self.epoll_fd, sys.EPOLL.CTL_ADD, fd, &event) catch {
-                self.markDead(conn);
+                self.markDead(id);
                 continue;
             };
-            conn.interest = event.events;
+            slot.interest = event.events;
         }
     }
 
-    /// Process at most the fairness budget for one connection. Returns
-    /// the number of commands executed. If work remains, the caller
-    /// requeues the connection at the tail of the ready queue.
-    fn processConn(self: *EpollServer, conn: *Conn) usize {
+    // -- queues --------------------------------------------------------------
+
+    fn queueReady(self: *EpollServer, id: u32) void {
+        const slot = self.slotPtr(id);
+        if (slot.fd < 0 or slot.flags.queued) return;
+        if (self.ready_tail - self.ready_head == self.ready.len) {
+            // Grow the ring (power of two), linearizing entries.
+            const new_ring = self.allocator.alloc(u64, self.ready.len * 2) catch {
+                self.markDead(id);
+                return;
+            };
+            const mask = self.ready.len - 1;
+            var i: usize = 0;
+            while (self.ready_head + i < self.ready_tail) : (i += 1) {
+                new_ring[i] = self.ready[(self.ready_head + i) & mask];
+            }
+            self.allocator.free(self.ready);
+            self.ready = new_ring;
+            self.ready_tail = i;
+            self.ready_head = 0;
+        }
+        slot.flags.queued = true;
+        self.ready[self.ready_tail & (self.ready.len - 1)] = makeRef(id, slot.gen);
+        self.ready_tail += 1;
+    }
+
+    fn markDirty(self: *EpollServer, id: u32) void {
+        const slot = self.slotPtr(id);
+        if (slot.fd < 0 or slot.flags.dirty or self.pendingOut(slot) == 0) return;
+        slot.flags.dirty = true;
+        self.dirty.append(self.allocator, makeRef(id, slot.gen)) catch {
+            slot.flags.dirty = false;
+            self.markDead(id);
+        };
+    }
+
+    fn updateInterest(self: *EpollServer, id: u32) void {
+        const slot = self.slotPtr(id);
+        if (slot.fd < 0) return;
+        var events: u32 = 0;
+        // RDHUP is registered only while we are actually reading.
+        // With reads paused or closing, a half-closed peer would
+        // otherwise wake epoll_wait every loop and spin the CPU.
+        if (!slot.flags.read_paused and !slot.flags.close_after_send and
+            !slot.flags.peer_eof)
+        {
+            events |= sys.EPOLL.IN | sys.EPOLL.RDHUP;
+        }
+        if (self.pendingOut(slot) > 0) events |= sys.EPOLL.OUT;
+        if (events == slot.interest) return;
+        var event = sys.EpollEvent{
+            .events = events,
+            .data = .{ .ptr = makeRef(id, slot.gen) },
+        };
+        sys.epollCtl(
+            self.epoll_fd,
+            sys.EPOLL.CTL_MOD,
+            slot.fd,
+            &event,
+        ) catch {
+            self.markDead(id);
+            return;
+        };
+        slot.interest = events;
+    }
+
+    // -- request processing --------------------------------------------------
+
+    const ExecOutcome = enum { ok, quit, dead };
+
+    /// Execute one line, appending the reply to the slot's out
+    /// buffer. The line slice must not alias the out buffer (it
+    /// points into scratch or the in buffer).
+    fn execLine(self: *EpollServer, id: u32, line: []const u8) ExecOutcome {
+        const slot = self.slotPtr(id);
+        self.ensureOutBuf(slot) catch {
+            self.markDead(id);
+            return .dead;
+        };
+        const out_buf = &self.bufs.items[slot.out_idx].?;
+        const result = self.store.executeInto(line, out_buf) catch |err| {
+            if (err == error.ActorCrashed) {
+                _ = self.crashes.fetchAdd(1, .monotonic);
+                std.debug.print(
+                    "epoll: connection actor crashed (fd {d}); server continues\n",
+                    .{slot.fd},
+                );
+                self.markDead(id);
+                return .dead;
+            }
+            out_buf.appendSlice(self.allocator, "-ERR internal error\n") catch {
+                self.markDead(id);
+                return .dead;
+            };
+            self.markDirty(id);
+            return .ok;
+        };
+        self.markDirty(id);
+        return if (result == .quit) .quit else .ok;
+    }
+
+    fn lineTooLong(self: *EpollServer, id: u32) void {
+        const slot = self.slotPtr(id);
+        self.ensureOutBuf(slot) catch {
+            self.markDead(id);
+            return;
+        };
+        const out_buf = &self.bufs.items[slot.out_idx].?;
+        out_buf.appendSlice(self.allocator, "-ERR line too long\n") catch {
+            self.markDead(id);
+            return;
+        };
+        if (slot.in_idx != no_buf) {
+            self.releaseBuf(slot.in_idx);
+            slot.in_idx = no_buf;
+            slot.in_off = 0;
+        }
+        slot.flags.close_after_send = true;
+        self.markDirty(id);
+    }
+
+    /// Peer sent EOF (recv 0 / HUP). Pending replies are still
+    /// flushed before closing — a client that shutdown(WR) after
+    /// its request expects the answer. Interest drops to OUT-only
+    /// so the half-close cannot spin the loop.
+    fn peerEof(self: *EpollServer, id: u32) void {
+        const slot = self.slotPtr(id);
+        slot.flags.peer_eof = true;
+        if (self.pendingOut(slot) > 0) {
+            slot.flags.close_after_send = true;
+            self.markDirty(id);
+            self.updateInterest(id);
+        } else {
+            self.markDead(id);
+        }
+    }
+
+    /// Process at most the fairness budget for one connection.
+    /// Returns the number of commands executed.
+    fn processConn(self: *EpollServer, id: u32) usize {
         var commands: usize = 0;
         // Level-triggered epoll re-notifies while data remains, so
         // one recv per visit is enough unless it filled the whole
-        // spare capacity (more may already be queued). The old loop
-        // recv'd again after every command and always collected a
-        // WouldBlock, because the client waits for the reply: one
-        // wasted syscall per request.
+        // buffer (more may already be queued).
         var may_recv = true;
         while (commands < max_commands_per_conn_round) {
-            if (conn.dead or conn.close_after_send) break;
+            const slot = self.slotPtr(id);
+            if (slot.fd < 0 or slot.flags.close_after_send or
+                slot.flags.peer_eof) break;
 
-            const buffered = conn.in_buf.items[conn.in_off..];
-            if (simd_mod.indexOfNewline(buffered)) |nl| {
-                const line = buffered[0..nl];
-                self.ensureOutBuf(conn);
-                const result = blk: { break :blk self.store.executeInto(line, &conn.out_buf) catch |err| {
-                    if (err == error.ActorCrashed) {
-                        _ = self.crashes.fetchAdd(1, .monotonic);
-                        std.debug.print(
-                            "epoll: connection actor crashed (fd {d}); server continues\n",
-                            .{conn.fd},
-                        );
-                        self.markDead(conn);
-                        return commands;
+            if (slot.in_idx != no_buf) {
+                // Buffered path: partial line / leftover pipeline.
+                const in_buf = &self.bufs.items[slot.in_idx].?;
+                const buffered = in_buf.items[slot.in_off..];
+                if (simd_mod.indexOfNewline(buffered)) |nl| {
+                    if (nl > max_line_len) {
+                        self.lineTooLong(id);
+                        break;
                     }
-                    conn.out_buf.appendSlice(
-                        self.allocator,
-                        "-ERR internal error\n",
-                    ) catch {
-                        self.markDead(conn);
-                        return commands;
-                    };
-                    break :blk kv_mod.Store.ExecuteResult.replied;
-                };
-                };
-                // Advance the consumption offset; compact only when
-                // the dead prefix is large or the buffer drained.
-                conn.in_off += nl + 1;
-                if (conn.in_off == conn.in_buf.items.len) {
-                    // Drained: idle conns hold no heap buffer. The
-                    // recv path re-obtains from the pool if more
-                    // pipelined data is already queued.
-                    self.releaseBuf(&conn.in_buf);
-                    conn.in_off = 0;
-                } else if (conn.in_off >= 4096) {
-                    const rest = conn.in_buf.items[conn.in_off..];
-                    std.mem.copyForwards(u8, conn.in_buf.items[0..rest.len], rest);
-                    conn.in_buf.shrinkRetainingCapacity(rest.len);
-                    conn.in_off = 0;
+                    const outcome = self.execLine(id, buffered[0..nl]);
+                    if (outcome == .dead or slot.fd < 0) return commands;
+                    // Re-fetch: execLine may have grown the buffer
+                    // pool array, moving the ArrayList structs.
+                    const in_buf2 = &self.bufs.items[slot.in_idx].?;
+                    // Advance the consumption offset; compact only
+                    // when the dead prefix is large or drained.
+                    slot.in_off += @intCast(nl + 1);
+                    if (slot.in_off == in_buf2.items.len) {
+                        self.releaseBuf(slot.in_idx);
+                        slot.in_idx = no_buf;
+                        slot.in_off = 0;
+                    } else if (slot.in_off >= 4096) {
+                        const rest = in_buf2.items[slot.in_off..];
+                        std.mem.copyForwards(u8, in_buf2.items[0..rest.len], rest);
+                        in_buf2.shrinkRetainingCapacity(rest.len);
+                        slot.in_off = 0;
+                    }
+                    commands += 1;
+                    if (outcome == .quit) {
+                        slot.flags.close_after_send = true;
+                        break;
+                    }
+                    continue;
                 }
-                commands += 1;
-                self.markDirty(conn);
-                if (result == .quit) {
-                    // No updateInterest: sendDirty sends +BYE and
-                    // markDead does CTL_DEL; on WouldBlock sendDirty
-                    // calls updateInterest itself. A MOD here would
-                    // be a wasted syscall per QUIT.
-                    conn.close_after_send = true;
+                if (buffered.len > max_line_len) {
+                    self.lineTooLong(id);
                     break;
                 }
+                if (slot.flags.read_paused or !may_recv) break;
+                in_buf.ensureUnusedCapacity(self.allocator, 256) catch {
+                    self.markDead(id);
+                    return commands;
+                };
+                const spare = in_buf.allocatedSlice()[in_buf.items.len..];
+                const n = sys.recv(slot.fd, spare, 0) catch |err| {
+                    if (err == error.WouldBlock) break;
+                    self.markDead(id);
+                    return commands;
+                };
+                if (n == 0) {
+                    self.peerEof(id);
+                    break;
+                }
+                in_buf.items.len += n;
+                may_recv = n == spare.len;
                 continue;
             }
 
-            if (buffered.len > max_line_len) {
-                self.ensureOutBuf(conn);
-                conn.out_buf.appendSlice(
-                    self.allocator,
-                    "-ERR line too long\n",
-                ) catch {
-                    self.markDead(conn);
-                    return commands;
-                };
-                self.releaseBuf(&conn.in_buf);
-                conn.in_off = 0;
-                conn.close_after_send = true;
-                self.markDirty(conn);
-                break;
-            }
-
-            if (conn.read_paused or !may_recv) break;
-            // Recv directly into the buffer's spare capacity: no
-            // scratch copy. Drained buffers were released to the
-            // pool, so re-obtain one before recv.
-            self.ensureInBuf(conn);
-            conn.in_buf.ensureUnusedCapacity(self.allocator, 256) catch {
-                self.markDead(conn);
-                return commands;
-            };
-            const spare = conn.in_buf.allocatedSlice()[conn.in_buf.items.len..];
-            const n = sys.recv(conn.fd, spare, 0) catch |err| {
+            // Scratch path: no partial line buffered. Recv into the
+            // shared scratch and execute complete lines in place.
+            if (slot.flags.read_paused or !may_recv) break;
+            const n = sys.recv(slot.fd, self.scratch_in, 0) catch |err| {
                 if (err == error.WouldBlock) break;
-                self.markDead(conn);
+                self.markDead(id);
                 return commands;
             };
             if (n == 0) {
-                self.markDead(conn);
-                return commands;
+                self.peerEof(id);
+                break;
             }
-            conn.in_buf.items.len += n;
-            may_recv = n == spare.len;
-            // Loop to extract complete lines.
+            may_recv = n == self.scratch_in.len;
+            var data = self.scratch_in[0..n];
+            var quit = false;
+            while (commands < max_commands_per_conn_round) {
+                const nl = simd_mod.indexOfNewline(data) orelse break;
+                if (nl > max_line_len) {
+                    self.lineTooLong(id);
+                    return commands;
+                }
+                const outcome = self.execLine(id, data[0..nl]);
+                if (outcome == .dead or slot.fd < 0) return commands;
+                data = data[nl + 1 ..];
+                commands += 1;
+                if (outcome == .quit) {
+                    quit = true;
+                    break;
+                }
+            }
+            if (quit) {
+                slot.flags.close_after_send = true;
+                break;
+            }
+            if (data.len > 0) {
+                // Partial line or budget-exhausted leftover: stash
+                // in a pooled buffer; the buffered path (or the
+                // fairness requeue) picks it up from there.
+                if (simd_mod.indexOfNewline(data) == null and
+                    data.len > max_line_len)
+                {
+                    self.lineTooLong(id);
+                    break;
+                }
+                const idx = self.obtainBuf() catch {
+                    self.markDead(id);
+                    return commands;
+                };
+                const buf = &self.bufs.items[idx].?;
+                buf.appendSlice(self.allocator, data) catch {
+                    self.releaseBuf(idx);
+                    self.markDead(id);
+                    return commands;
+                };
+                slot.in_idx = idx;
+                slot.in_off = 0;
+            }
         }
 
-        if (!conn.dead and conn.pendingOut() > read_pause_bytes and
-            !conn.read_paused)
+        const slot = self.slotPtr(id);
+        if (slot.fd >= 0 and self.pendingOut(slot) > read_pause_bytes and
+            !slot.flags.read_paused)
         {
-            conn.read_paused = true;
-            self.updateInterest(conn);
+            slot.flags.read_paused = true;
+            self.updateInterest(id);
         }
         return commands;
     }
 
-    fn hasBufferedLine(conn: *const Conn) bool {
-        return simd_mod.indexOfNewline(conn.in_buf.items[conn.in_off..]) != null;
+    fn hasBufferedLine(self: *EpollServer, slot: *const Slot) bool {
+        if (slot.in_idx == no_buf) return false;
+        const buf = self.bufs.items[slot.in_idx].?;
+        return simd_mod.indexOfNewline(buf.items[slot.in_off..]) != null;
     }
 
     fn processReady(self: *EpollServer) !void {
         var visits: usize = 0;
         var commands: usize = 0;
-        while (self.ready_head < self.ready.items.len and
+        while (self.ready_head < self.ready_tail and
             visits < max_conn_visits_per_round and
             commands < max_commands_per_round)
         {
-            const conn = self.ready.items[self.ready_head];
+            const ref = self.ready[self.ready_head & (self.ready.len - 1)];
             self.ready_head += 1;
-            conn.queued = false;
-            if (conn.dead) continue;
+            // Stale references (slot closed/recycled since queueing)
+            // are skipped; the queued flag belongs to the current
+            // incarnation and must not be cleared for them.
+            const id = self.validRef(ref) orelse continue;
+            const slot = self.slotPtr(id);
+            slot.flags.queued = false;
+            if (slot.flags.close_after_send or slot.flags.peer_eof) continue;
             visits += 1;
-            commands += self.processConn(conn);
-            // Fairness: a connection with more complete lines goes to
-            // the tail, behind every other ready connection.
-            if (!conn.dead and !conn.close_after_send and hasBufferedLine(conn)) {
-                self.queueReady(conn);
+            commands += self.processConn(id);
+            // Fairness: a connection with more complete lines goes
+            // to the tail, behind every other ready connection.
+            if (slot.fd >= 0 and !slot.flags.close_after_send and
+                !slot.flags.peer_eof and self.hasBufferedLine(slot))
+            {
+                self.queueReady(id);
             }
         }
-
-        if (self.ready_head == self.ready.items.len) {
-            self.ready.clearRetainingCapacity();
+        if (self.ready_head == self.ready_tail) {
             self.ready_head = 0;
-        } else if (self.ready_head > 4096) {
-            const remaining = self.ready.items[self.ready_head..];
-            std.mem.copyForwards(
-                *Conn,
-                self.ready.items[0..remaining.len],
-                remaining,
-            );
-            self.ready.shrinkRetainingCapacity(remaining.len);
-            self.ready_head = 0;
+            self.ready_tail = 0;
         }
 
         // Durability barrier for this batch: WAL records reach the
@@ -534,51 +709,58 @@ pub const EpollServer = struct {
     fn sendDirty(self: *EpollServer) void {
         var i: usize = 0;
         while (i < self.dirty.items.len) : (i += 1) {
-            const conn = self.dirty.items[i];
-            conn.dirty = false;
-            if (conn.dead) continue;
+            const id = self.validRef(self.dirty.items[i]) orelse continue;
+            const slot = self.slotPtr(id);
+            slot.flags.dirty = false;
 
             var sent_total: usize = 0;
-            while (conn.pendingOut() > 0 and
+            while (self.pendingOut(slot) > 0 and
                 sent_total < max_send_per_conn_round)
             {
-                const pending = conn.out_buf.items[conn.out_off..];
+                const out_buf = &self.bufs.items[slot.out_idx].?;
+                const pending = out_buf.items[slot.out_off..];
                 const chunk = pending[0..@min(
                     pending.len,
                     max_send_per_conn_round - sent_total,
                 )];
-                const sent = sys.send(conn.fd, chunk, sys.MSG.NOSIGNAL) catch |err| {
+                const sent = sys.send(slot.fd, chunk, sys.MSG.NOSIGNAL) catch |err| {
                     if (err == error.WouldBlock) break;
-                    self.markDead(conn);
+                    self.markDead(id);
                     break;
                 };
                 if (sent == 0) break;
-                conn.out_off += sent;
+                slot.out_off += @intCast(sent);
                 sent_total += sent;
             }
-            if (conn.dead) continue;
+            if (slot.fd < 0) continue;
 
-            if (conn.pendingOut() == 0) {
-                conn.out_off = 0;
-                if (conn.close_after_send) {
-                    self.markDead(conn);
+            if (self.pendingOut(slot) == 0) {
+                slot.out_off = 0;
+                if (slot.flags.close_after_send) {
+                    self.markDead(id);
                     continue;
                 }
                 // Drained: return the buffer to the pool so an idle
                 // connection retains no heap I/O memory.
-                self.releaseBuf(&conn.out_buf);
-            } else if (conn.out_off > 64 * 1024) {
-                const rest = conn.out_buf.items[conn.out_off..];
-                std.mem.copyForwards(u8, conn.out_buf.items[0..rest.len], rest);
-                conn.out_buf.shrinkRetainingCapacity(rest.len);
-                conn.out_off = 0;
+                if (slot.out_idx != no_buf) {
+                    self.releaseBuf(slot.out_idx);
+                    slot.out_idx = no_buf;
+                }
+            } else if (slot.out_off > 64 * 1024) {
+                const out_buf = &self.bufs.items[slot.out_idx].?;
+                const rest = out_buf.items[slot.out_off..];
+                std.mem.copyForwards(u8, out_buf.items[0..rest.len], rest);
+                out_buf.shrinkRetainingCapacity(rest.len);
+                slot.out_off = 0;
             }
 
-            if (conn.read_paused and conn.pendingOut() < read_resume_bytes) {
-                conn.read_paused = false;
-                self.queueReady(conn);
+            if (slot.flags.read_paused and
+                self.pendingOut(slot) < read_resume_bytes)
+            {
+                slot.flags.read_paused = false;
+                self.queueReady(id);
             }
-            self.updateInterest(conn);
+            self.updateInterest(id);
         }
         self.dirty.clearRetainingCapacity();
     }
@@ -588,34 +770,33 @@ pub const EpollServer = struct {
         std.debug.print("net: epoll event-loop path active\n", .{});
 
         while (true) {
-            const timeout_ms: i32 = if (self.ready_head < self.ready.items.len)
+            // No 1 ms WAL-sync wakeups: fdatasync is the WAL
+            // background thread's job now.
+            const timeout_ms: i32 = if (self.ready_head < self.ready_tail)
                 0
-            else if (self.store.walHasUnsynced())
-                1
             else
                 1000;
             const n = try sys.epollWait(self.epoll_fd, self.events, timeout_ms);
             for (self.events[0..n]) |event| {
-                if (event.data.ptr == 0) {
-                    self.acceptReady();
+                if (event.data.ptr == listen_ref) {
+                    if (!self.accepts_paused) self.acceptReady();
                     continue;
                 }
-                const conn: *Conn = @ptrFromInt(event.data.ptr);
-                if (conn.dead) continue;
+                const id = self.validRef(event.data.ptr) orelse continue;
                 if (event.events & sys.EPOLL.OUT != 0) {
-                    self.markDirty(conn);
+                    self.markDirty(id);
                 }
                 if (event.events & (sys.EPOLL.IN | sys.EPOLL.RDHUP) != 0) {
-                    self.queueReady(conn);
-                } else if (event.events & (sys.EPOLL.ERR | sys.EPOLL.HUP) != 0) {
-                    self.markDead(conn);
+                    self.queueReady(id);
+                } else if (event.events & sys.EPOLL.ERR != 0) {
+                    self.markDead(id);
+                } else if (event.events & sys.EPOLL.HUP != 0) {
+                    self.peerEof(id);
                 }
             }
 
             try self.processReady();
             self.sendDirty();
-            try self.store.syncWalIfDue();
-            self.recycleDead();
         }
     }
 };
@@ -628,4 +809,8 @@ pub fn serve(
     var server = try EpollServer.init(allocator, store, port);
     defer server.deinit();
     try server.run(port);
+}
+
+test "event_loop: slot is 32 bytes" {
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(Slot));
 }

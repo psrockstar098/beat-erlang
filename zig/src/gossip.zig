@@ -451,7 +451,7 @@ pub const Gossip = struct {
         while (vit.next()) |e| {
             // Skip counter mirrors: counters are sent as INCR below.
             if (store.counters.contains(e.key_ptr.*)) continue;
-            const msg = std.fmt.bufPrint(&buf, "OP SET {s} {s}", .{ e.key_ptr.*, e.value_ptr.items }) catch continue;
+            const msg = std.fmt.bufPrint(&buf, "OP SET {s} {s}", .{ e.key_ptr.*, e.value_ptr.slice() }) catch continue;
             self.sendToAddr(to, msg);
         }
         var cit = store.counters.iterator();

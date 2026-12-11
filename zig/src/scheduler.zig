@@ -84,8 +84,20 @@ pub const Scheduler = struct {
     }
 
     pub fn start(self: *Scheduler) !void {
-        self.running.store(true, .release);
         self.threads = try self.allocator.alloc(std.Thread, self.workers.len);
+        errdefer {
+            self.allocator.free(self.threads);
+            self.threads = &.{};
+        }
+        self.running.store(true, .release);
+        var spawned: usize = 0;
+        errdefer {
+            // A later spawn failed: stop and join the workers that
+            // did start (each frees its own Ctx) instead of leaking
+            // threads/contexts and leaving `running` set.
+            self.running.store(false, .release);
+            for (self.threads[0..spawned]) |t| t.join();
+        }
         for (self.workers, 0..) |*w, i| {
             const Ctx = struct {
                 sched: *Scheduler,
@@ -94,7 +106,11 @@ pub const Scheduler = struct {
             const ctx = try self.allocator.create(Ctx);
             ctx.* = .{ .sched = self, .index = i };
             _ = w;
-            self.threads[i] = try std.Thread.spawn(.{}, workerLoop, .{ctx});
+            self.threads[i] = std.Thread.spawn(.{}, workerLoop, .{ctx}) catch |err| {
+                self.allocator.destroy(ctx);
+                return err;
+            };
+            spawned += 1;
         }
     }
 

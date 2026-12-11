@@ -13,6 +13,29 @@
 const std = @import("std");
 const testing = std.testing;
 
+/// OOM-safe get-or-insert for owned-string-key maps: reserve
+/// capacity and duplicate the key before inserting, so a failed
+/// allocation never leaves an uninitialized slot in the map.
+/// (Same helper as kv.getOrPutOwned; duplicated here because kv
+/// imports crdt, not the other way around.)
+fn getOrPutOwned(
+    comptime V: type,
+    map: *std.StringHashMap(V),
+    allocator: std.mem.Allocator,
+    key: []const u8,
+    init_value: V,
+) !*V {
+    if (map.getPtr(key)) |existing| return existing;
+    try map.ensureUnusedCapacity(1);
+    const owned_key = try allocator.dupe(u8, key);
+    errdefer allocator.free(owned_key);
+    const gop = map.getOrPutAssumeCapacity(owned_key);
+    std.debug.assert(!gop.found_existing);
+    gop.key_ptr.* = owned_key;
+    gop.value_ptr.* = init_value;
+    return gop.value_ptr;
+}
+
 /// Grow-only counter with one entry per replica.
 pub const GCounter = struct {
     entries: std.StringHashMap(i64),
@@ -33,28 +56,20 @@ pub const GCounter = struct {
     /// that need it for the WAL/replication do not hash the node id
     /// a second time through getEntry.
     pub fn increment(self: *GCounter, node_id: []const u8, delta: i64) !i64 {
-        const gop = try self.entries.getOrPut(node_id);
-        if (!gop.found_existing) {
-            gop.key_ptr.* = try self.allocator.dupe(u8, node_id);
-            gop.value_ptr.* = 0;
-        }
-        gop.value_ptr.* += delta;
+        const entry = try getOrPutOwned(i64, &self.entries, self.allocator, node_id, 0);
+        entry.* += delta;
         self.cached_total += delta;
-        return gop.value_ptr.*;
+        return entry.*;
     }
 
     /// Idempotent set: the entry becomes max(current, value). This is
     /// what replication and WAL replay use, so a duplicated or replayed
     /// INCR record can never double-count.
     pub fn setEntry(self: *GCounter, node_id: []const u8, value: i64) !void {
-        const gop = try self.entries.getOrPut(node_id);
-        if (!gop.found_existing) {
-            gop.key_ptr.* = try self.allocator.dupe(u8, node_id);
-            gop.value_ptr.* = value;
-            self.cached_total += value;
-        } else if (value > gop.value_ptr.*) {
-            self.cached_total += value - gop.value_ptr.*;
-            gop.value_ptr.* = value;
+        const entry = try getOrPutOwned(i64, &self.entries, self.allocator, node_id, 0);
+        if (value > entry.*) {
+            self.cached_total += value - entry.*;
+            entry.* = value;
         }
     }
 
@@ -66,14 +81,10 @@ pub const GCounter = struct {
     pub fn merge(self: *GCounter, other: *const GCounter) !void {
         var it = other.entries.iterator();
         while (it.next()) |entry| {
-            const gop = try self.entries.getOrPut(entry.key_ptr.*);
-            if (!gop.found_existing) {
-                gop.key_ptr.* = try self.allocator.dupe(u8, entry.key_ptr.*);
-                gop.value_ptr.* = entry.value_ptr.*;
-                self.cached_total += entry.value_ptr.*;
-            } else if (entry.value_ptr.* > gop.value_ptr.*) {
-                self.cached_total += entry.value_ptr.* - gop.value_ptr.*;
-                gop.value_ptr.* = entry.value_ptr.*;
+            const mine = try getOrPutOwned(i64, &self.entries, self.allocator, entry.key_ptr.*, 0);
+            if (entry.value_ptr.* > mine.*) {
+                self.cached_total += entry.value_ptr.* - mine.*;
+                mine.* = entry.value_ptr.*;
             }
         }
     }
@@ -105,14 +116,10 @@ pub const GCounter = struct {
             const colon = std.mem.indexOfScalar(u8, part, ':') orelse continue;
             const node = part[0..colon];
             const value = std.fmt.parseInt(i64, part[colon + 1 ..], 10) catch continue;
-            const gop = try counter.entries.getOrPut(node);
-            if (!gop.found_existing) {
-                gop.key_ptr.* = try allocator.dupe(u8, node);
-                gop.value_ptr.* = value;
-                counter.cached_total += value;
-            } else if (value > gop.value_ptr.*) {
-                counter.cached_total += value - gop.value_ptr.*;
-                gop.value_ptr.* = value;
+            const entry = try getOrPutOwned(i64, &counter.entries, allocator, node, 0);
+            if (value > entry.*) {
+                counter.cached_total += value - entry.*;
+                entry.* = value;
             }
         }
         return counter;
@@ -167,20 +174,20 @@ pub const OrSet = struct {
     }
 
     pub fn add(self: *OrSet, member: []const u8, tag: []const u8) !void {
-        const gop = try self.adds.getOrPut(member);
-        if (!gop.found_existing) {
-            gop.key_ptr.* = try self.allocator.dupe(u8, member);
-            gop.value_ptr.* = .{
-                .tags = std.StringHashMap(void).init(self.allocator),
-            };
-        }
-        if (gop.value_ptr.tags.contains(tag)) return; // already observed
-        try gop.value_ptr.tags.put(try self.allocator.dupe(u8, tag), {});
+        const tag_set = try getOrPutOwned(
+            TagSet,
+            &self.adds,
+            self.allocator,
+            member,
+            .{ .tags = std.StringHashMap(void).init(self.allocator) },
+        );
+        if (tag_set.tags.contains(tag)) return; // already observed
+        _ = try getOrPutOwned(void, &tag_set.tags, self.allocator, tag, {});
         const tombstoned = if (self.removes.get(member)) |rtags|
             rtags.contains(tag)
         else
             false;
-        if (!tombstoned) gop.value_ptr.live += 1;
+        if (!tombstoned) tag_set.live += 1;
     }
 
     /// Remove every tag of `member` that this replica has observed.
@@ -188,19 +195,28 @@ pub const OrSet = struct {
     /// the exact tombstones.
     pub fn remove(self: *OrSet, member: []const u8) ![][]u8 {
         var removed: std.ArrayList([]u8) = .empty;
-        errdefer removed.deinit(self.allocator);
+        errdefer {
+            for (removed.items) |t| self.allocator.free(t);
+            removed.deinit(self.allocator);
+        }
         if (self.adds.getPtr(member)) |tag_set| {
             const tags = &tag_set.tags;
             var tit = tags.keyIterator();
             while (tit.next()) |t| {
                 const tag = t.*;
-                try removed.append(self.allocator, try self.allocator.dupe(u8, tag));
-                const rgop = try self.removes.getOrPut(member);
-                if (!rgop.found_existing) {
-                    rgop.key_ptr.* = try self.allocator.dupe(u8, member);
-                    rgop.value_ptr.* = std.StringHashMap(void).init(self.allocator);
-                }
-                try rgop.value_ptr.*.put(try self.allocator.dupe(u8, tag), {});
+                const owned_tag = try self.allocator.dupe(u8, tag);
+                removed.append(self.allocator, owned_tag) catch |err| {
+                    self.allocator.free(owned_tag);
+                    return err;
+                };
+                const tombstones = try getOrPutOwned(
+                    std.StringHashMap(void),
+                    &self.removes,
+                    self.allocator,
+                    member,
+                    std.StringHashMap(void).init(self.allocator),
+                );
+                _ = try getOrPutOwned(void, tombstones, self.allocator, tag, {});
             }
             // Clear observed adds; unobserved concurrent adds still win.
             var it = tags.keyIterator();
@@ -246,21 +262,16 @@ pub const OrSet = struct {
     ) !void {
         var it = src.iterator();
         while (it.next()) |entry| {
-            const gop = try dst.getOrPut(entry.key_ptr.*);
-            if (!gop.found_existing) {
-                gop.key_ptr.* = try allocator.dupe(u8, entry.key_ptr.*);
-                gop.value_ptr.* = .{
-                    .tags = std.StringHashMap(void).init(allocator),
-                };
-            }
+            const tag_set = try getOrPutOwned(
+                TagSet,
+                dst,
+                allocator,
+                entry.key_ptr.*,
+                .{ .tags = std.StringHashMap(void).init(allocator) },
+            );
             var tit = entry.value_ptr.tags.keyIterator();
             while (tit.next()) |tag| {
-                if (!gop.value_ptr.tags.contains(tag.*)) {
-                    try gop.value_ptr.tags.put(
-                        try allocator.dupe(u8, tag.*),
-                        {},
-                    );
-                }
+                _ = try getOrPutOwned(void, &tag_set.tags, allocator, tag.*, {});
             }
         }
     }
@@ -272,16 +283,16 @@ pub const OrSet = struct {
     ) !void {
         var it = src.iterator();
         while (it.next()) |entry| {
-            const gop = try dst.getOrPut(entry.key_ptr.*);
-            if (!gop.found_existing) {
-                gop.key_ptr.* = try allocator.dupe(u8, entry.key_ptr.*);
-                gop.value_ptr.* = std.StringHashMap(void).init(allocator);
-            }
+            const tombstones = try getOrPutOwned(
+                std.StringHashMap(void),
+                dst,
+                allocator,
+                entry.key_ptr.*,
+                std.StringHashMap(void).init(allocator),
+            );
             var tit = entry.value_ptr.keyIterator();
             while (tit.next()) |tag| {
-                if (!gop.value_ptr.contains(tag.*)) {
-                    try gop.value_ptr.put(try allocator.dupe(u8, tag.*), {});
-                }
+                _ = try getOrPutOwned(void, tombstones, allocator, tag.*, {});
             }
         }
     }
