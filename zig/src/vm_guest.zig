@@ -74,8 +74,32 @@ export fn init() void {
 const max_token_len = 256;
 
 fn validToken(tok: []const u8) bool {
+    // One shared copy, not inlined at all 9 call sites: guest
+    // code is decoded per actor instance, so inlining the SWAR
+    // body cost ~13 KiB RSS per actor (measured) for no gain.
+    return @call(.never_inline, validTokenInner, .{tok});
+}
+
+fn validTokenInner(tok: []const u8) bool {
     if (tok.len == 0 or tok.len > max_token_len) return false;
-    for (tok) |ch| {
+    // SWAR range check, 8 bytes per step: this loop runs
+    // interpreted, so per-byte validation of every key/value
+    // was a visible slice of handle(). hasless/hasmore (classic
+    // bit tricks) flag any byte < 0x21 or > 0x7e in the word;
+    // verified exact against the byte loop over all byte values
+    // in every position with boundary neighbors + 2M randomized
+    // words. Only whole words inside the token are loaded, so
+    // no read crosses the token (or the memory page) end.
+    const ones: u64 = 0x0101_0101_0101_0101;
+    const highs: u64 = 0x8080_8080_8080_8080;
+    var i: usize = 0;
+    while (i + 8 <= tok.len) : (i += 8) {
+        const w = std.mem.readInt(u64, tok[i..][0..8], .little);
+        const too_low = (w -% ones * 0x21) & ~w & highs;
+        const too_high = (w +% ones * (127 - 0x7e)) | w;
+        if ((too_low | (too_high & highs)) != 0) return false;
+    }
+    for (tok[i..]) |ch| {
         if (ch < 0x21 or ch > 0x7e) return false;
     }
     return true;

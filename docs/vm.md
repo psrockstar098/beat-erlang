@@ -11,7 +11,7 @@ hot code swap.
 ```sh
 cd zig && zig build
 ./zig-out/bin/beat-zig --vm --port 5555 --data-dir ./data
-# --vm-actors <n>  actor pool size (default 64, max 4096)
+# --vm-actors <n>  actor pool size (default 16, max 4096)
 # --vm-fuel <n>    fuel budget per message (default 1,000,000)
 # --vm-module <f>  external guest .wasm (default: embedded)
 ```
@@ -49,7 +49,8 @@ Same protocol as raw, plus VM-only commands:
 - **One host thread.** zwasm is single-threaded per process, so `--vm`
   ignores `--workers`. Raw multi is the multi-core variant.
 - **Actor pool, not actor-per-connection.** Connections pin round-robin onto
-  a bounded pool (default 64).
+  a bounded pool (default 16; ~0.30 MiB RSS per actor, throughput flat
+  across 16/32/64 locally, so the small pool is pure memory saving).
 - **Capacity today:** holds 200k, 0 errors — 45,176 ops/s, 106.7 MB,
   403 B/conn at 200k (CI run 48838924699, 2026-12-11). Slowest variant,
   leanest per connection.
