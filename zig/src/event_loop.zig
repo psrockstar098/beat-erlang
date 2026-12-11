@@ -1,7 +1,7 @@
 //! Optimized epoll TCP server.
 //!
-//! This is the measured fallback when io_uring is unavailable (the
-//! sandbox VM blocks `io_uring_setup` with EPERM). It replaces the old
+//! This is the default measured path (io_uring is opt-in via
+//! `--uring` only; see main.zig). It replaces the old
 //! thread-per-connection path with one nonblocking event loop:
 //!
 //! * connections are 32-byte slots in a chunked table that never
@@ -28,12 +28,13 @@
 //!   100% CPU; a connection with no remaining interest is removed
 //!   from epoll entirely (EPOLLHUP/ERR are reported even for a
 //!   zero-interest registration, so MOD-to-0 would spin on HUP
-//!   while cross-core replies are still in flight) and re-added
+//!   while replies are still pending) and re-added
 //!   when interest returns, at which point level-triggered
 //!   HUP/RDHUP/IN state is reported again; accept pauses on EMFILE
 //!   instead of busy-looping on the level-triggered listen socket,
-//!   and otherwise runs every loop iteration (plus whenever a
-//!   processReady batch fills) so a long batch cannot starve it.
+//!   and otherwise runs whenever the listen socket is signaled
+//!   (listen_pending), so a long batch cannot starve it and idle
+//!   rounds pay no guaranteed-EAGAIN accept4.
 //!
 //! A connection is a small state machine here rather than an OS thread.
 //! `CRASH` destroys only that connection state; the loop and every other
@@ -41,22 +42,28 @@
 //!
 //! Multi-core mode (`serveMulti`, --workers N>1): N reactor threads,
 //! each with its own SO_REUSEPORT listen socket (kernel balances
-//! accepts), epoll instance, slot table, and one owned store shard
-//! (shard i belongs to reactor i; a key's owner is
-//! hash(key) % workers). A key command whose owner is another
-//! reactor is dispatched over a cache-line-aligned SPSC ring and
-//! the owner is woken via eventfd (batched on a flag transition).
-//! The owner executes it, writes the WAL batch to the kernel, and
-//! only then pushes the reply back over the response ring — so no
-//! reply is ever sent before its mutation is SIGKILL-durable, in
-//! either mode. Per-connection FIFO is preserved with sequence
-//! numbers: every command on a connection with cross-core work in
-//! flight takes the next sequence slot, local replies included,
-//! and replies drain to the socket strictly in sequence order
-//! (bounded in-flight window; a full window pauses that
-//! connection's reads until replies drain). Single-core mode
-//! (cluster == null) is the original path unchanged: no rings, no
-//! sequence slots, no extra syscalls.
+//! accepts), epoll instance, and slot table; the store has one
+//! shard per reactor (a key's shard is hash(key) % workers).
+//! Since pass 5 every command executes directly on the
+//! connection's own reactor under the key's shard mutex, reads
+//! and writes alike — there is no SPSC/eventfd hop to an owner
+//! reactor and no reparse there. Correctness: (a) per-connection
+//! FIFO — only that reactor ever processes the connection, in
+//! wire order, appending each reply before parsing the next line,
+//! so nothing can overtake and in-flight is always 0 on this
+//! path; (b) per-key linearizability — every shard operation
+//! holds the shard mutex across its whole read-modify-write;
+//! (c) WAL order = apply order — the shard mutex is held across
+//! WAL append and in-memory commit, and there is no per-reactor
+//! WAL staging anywhere, so nothing staged can be overtaken.
+//! Replies still wait for the round's flushWalForReplies barrier
+//! before sending, so no reply is ever sent before its mutation
+//! is SIGKILL-durable, in either mode. Accepted cost: a hot
+//! shard's mutex can bounce between reactors and block a reactor
+//! briefly. The old SPSC ring/eventfd dispatch machinery is
+//! retained idle (rings shrunk to cap 64, nothing dispatches)
+//! for revert/future dispatch. Single-core mode (cluster == null)
+//! is the same direct path with one shard.
 
 const std = @import("std");
 const posix = std.posix;

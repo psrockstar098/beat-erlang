@@ -22,9 +22,10 @@
 //! serializes on exactly one shard (per-key order is preserved) while
 //! different keys proceed in parallel. One shard is the original
 //! single-core store, byte for byte in behavior; N shards back the
-//! multi-core reactor mode, where each reactor owns one shard and
-//! cross-core operations are routed to the owner over SPSC rings
-//! (see event_loop.zig). WAL, LSM, and the replication callback are
+//! multi-core reactor mode, where every command executes directly
+//! on the connection's reactor under the key's shard mutex (pass 5;
+//! see event_loop.zig for the FIFO/WAL-order argument). WAL, LSM,
+//! and the replication callback are
 //! shared by all shards (WAL appends are mutex-batched inside
 //! wal.zig; RocksDB's C API is thread-safe for put/delete).
 //! Batch-locking a shard once per event-loop round was considered
