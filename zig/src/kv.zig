@@ -132,6 +132,81 @@ pub const SmallValue = extern struct {
     }
 };
 
+/// Adapted hash-map context carrying a precomputed key hash, so a
+/// probe-then-insert sequence hashes the key exactly once instead
+/// of once per map operation. The hash MUST match
+/// std.hash_map.StringContext (Wyhash, seed 0) or entries inserted
+/// through this context would be invisible to plain lookups.
+const PrehashedKey = struct {
+    hash_value: u64,
+
+    pub fn hash(self: @This(), key: []const u8) u64 {
+        _ = key;
+        return self.hash_value;
+    }
+
+    pub fn eql(self: @This(), a: []const u8, b: []const u8) bool {
+        _ = self;
+        return std.mem.eql(u8, a, b);
+    }
+
+    fn of(key: []const u8) PrehashedKey {
+        return .{ .hash_value = std.hash.Wyhash.hash(0, key) };
+    }
+};
+
+/// A map insertion with every fallible step already done: capacity
+/// reserved and the key duplicated (or the existing entry found).
+/// `commit` is infallible, which is what lets mutations append to
+/// the WAL between prepare and commit without risking a WAL record
+/// whose in-memory apply then fails on OOM (or the reverse).
+/// Caller must hold whatever lock protects the map from prepare
+/// through commit, and must call exactly one of commit/discard.
+fn PreparedSlot(comptime V: type) type {
+    return struct {
+        existing: ?*V = null,
+        owned_key: ?[]u8 = null,
+        ctx: PrehashedKey,
+
+        fn commit(
+            self: *@This(),
+            map: *std.StringHashMap(V),
+            init_value: V,
+        ) *V {
+            if (self.existing) |entry| return entry;
+            const owned_key = self.owned_key.?;
+            self.owned_key = null;
+            const gop = map.getOrPutAssumeCapacityAdapted(owned_key, self.ctx);
+            std.debug.assert(!gop.found_existing);
+            gop.key_ptr.* = owned_key;
+            gop.value_ptr.* = init_value;
+            return gop.value_ptr;
+        }
+
+        fn discard(self: *@This(), allocator: std.mem.Allocator) void {
+            if (self.owned_key) |owned_key| allocator.free(owned_key);
+            self.owned_key = null;
+        }
+    };
+}
+
+fn prepareSlot(
+    comptime V: type,
+    map: *std.StringHashMap(V),
+    allocator: std.mem.Allocator,
+    key: []const u8,
+) !PreparedSlot(V) {
+    const ctx = PrehashedKey.of(key);
+    if (map.getPtrAdapted(key, ctx)) |existing| {
+        return .{ .existing = existing, .ctx = ctx };
+    }
+    try map.ensureUnusedCapacity(1);
+    return .{
+        .owned_key = try allocator.dupe(u8, key),
+        .ctx = ctx,
+    };
+}
+
 /// OOM-safe get-or-insert for maps with owned string keys and a
 /// value that can be initialized without allocating. Reserves
 /// capacity and duplicates the key BEFORE inserting, so no failure
@@ -145,15 +220,8 @@ pub fn getOrPutOwned(
     key: []const u8,
     init_value: V,
 ) !*V {
-    if (map.getPtr(key)) |existing| return existing;
-    try map.ensureUnusedCapacity(1);
-    const owned_key = try allocator.dupe(u8, key);
-    errdefer allocator.free(owned_key);
-    const gop = map.getOrPutAssumeCapacity(owned_key);
-    std.debug.assert(!gop.found_existing);
-    gop.key_ptr.* = owned_key;
-    gop.value_ptr.* = init_value;
-    return gop.value_ptr;
+    var slot = try prepareSlot(V, map, allocator, key);
+    return slot.commit(map, init_value);
 }
 
 pub const Store = struct {
@@ -292,6 +360,11 @@ pub const Store = struct {
         tokens: [4][]const u8 = undefined,
         count: usize = 0,
         key: ?[]const u8 = null,
+        /// True when the argument count matches the command's arity
+        /// (QUIT/CRASH accept any count, as executeParsed always
+        /// has). Routing code should check this before paying a
+        /// cross-core hop for a command that will only error.
+        args_valid: bool = false,
     };
 
     pub fn parseCommand(line: []const u8) Parsed {
@@ -334,6 +407,14 @@ pub const Store = struct {
         if (parsed.kind.isKeyCommand() and parsed.count >= 2) {
             parsed.key = parsed.tokens[1];
         }
+        const argc = parsed.count - 1;
+        parsed.args_valid = switch (parsed.kind) {
+            .set, .addset, .hasset => argc == 2,
+            .get, .del, .incr => argc == 1,
+            .ping => argc == 0,
+            .quit, .crash => true,
+            .unknown, .empty, .too_many => false,
+        };
         return parsed;
     }
 
@@ -350,21 +431,116 @@ pub const Store = struct {
 
     // -- internal helpers; caller must hold the shard's mutex -----------------------
 
-    fn putValueLocked(self: *Store, shard: *Shard, key: []const u8, value: []const u8) !void {
-        if (shard.values.getPtr(key)) |existing| {
-            return existing.set(self.allocator, value);
+    /// A value-map put with all allocation done up front (slot
+    /// reserved, key and value duplicated). Commit cannot fail, so
+    /// callers can WAL-append between prepare and commit and never
+    /// diverge WAL from memory on OOM. Exactly one of
+    /// commit must be called under the shard mutex; discard is
+    /// errdefer-safe before and after commit.
+    const PreparedValuePut = struct {
+        slot: PreparedSlot(SmallValue),
+        value: SmallValue,
+        committed: bool = false,
+
+        fn commit(self: *@This(), allocator: std.mem.Allocator, shard: *Shard) void {
+            self.committed = true;
+            if (self.slot.existing) |existing| {
+                // The prepared value already copied the source
+                // bytes, so freeing the old value cannot alias.
+                existing.deinit(allocator);
+                existing.* = self.value;
+            } else {
+                _ = self.slot.commit(&shard.values, self.value);
+            }
         }
-        // Reserve + duplicate key and value before inserting: any
-        // OOM leaves the map exactly as it was.
-        try shard.values.ensureUnusedCapacity(1);
-        const owned_key = try self.allocator.dupe(u8, key);
-        errdefer self.allocator.free(owned_key);
-        var owned_value = try SmallValue.init(self.allocator, value);
-        errdefer owned_value.deinit(self.allocator);
-        const gop = shard.values.getOrPutAssumeCapacity(owned_key);
-        std.debug.assert(!gop.found_existing);
-        gop.key_ptr.* = owned_key;
-        gop.value_ptr.* = owned_value;
+
+        /// Safe to call via errdefer after commit: a no-op then,
+        /// since ownership moved into the map.
+        fn discard(self: *@This(), allocator: std.mem.Allocator) void {
+            if (self.committed) return;
+            self.slot.discard(allocator);
+            self.value.deinit(allocator);
+        }
+    };
+
+    fn prepareValuePutLocked(
+        self: *Store,
+        shard: *Shard,
+        key: []const u8,
+        value: []const u8,
+    ) !PreparedValuePut {
+        var slot = try prepareSlot(SmallValue, &shard.values, self.allocator, key);
+        errdefer slot.discard(self.allocator);
+        return .{
+            .slot = slot,
+            .value = try SmallValue.init(self.allocator, value),
+        };
+    }
+
+    fn putValueLocked(self: *Store, shard: *Shard, key: []const u8, value: []const u8) !void {
+        var prepared = try self.prepareValuePutLocked(shard, key, value);
+        prepared.commit(self.allocator, shard);
+    }
+
+    /// An OR-Set add with all allocation done up front: map slot,
+    /// pair-list capacity, and both InlineStrs. Commit is
+    /// infallible (appendAssumeCapacity), for the same
+    /// WAL-between-prepare-and-commit reason as PreparedValuePut.
+    /// `pair` is null when the (member, tag) add already exists, so
+    /// re-applying a record stays idempotent. This reaches into
+    /// OrSet's public fields instead of calling OrSet.add, whose
+    /// allocations cannot be pre-reserved from outside crdt.zig.
+    const PreparedSetAdd = struct {
+        slot: PreparedSlot(crdt.OrSet),
+        new_set: crdt.OrSet,
+        pair: ?crdt.OrSet.Pair,
+        committed: bool = false,
+
+        fn commit(self: *@This(), shard: *Shard) void {
+            self.committed = true;
+            const set_ptr = self.slot.commit(&shard.sets, self.new_set);
+            if (self.pair) |pair| set_ptr.adds.appendAssumeCapacity(pair);
+        }
+
+        fn discard(self: *@This(), allocator: std.mem.Allocator) void {
+            if (self.committed) return;
+            self.slot.discard(allocator);
+            self.new_set.deinit();
+            if (self.pair) |*pair| {
+                pair.member.deinit(allocator);
+                pair.tag.deinit(allocator);
+            }
+        }
+    };
+
+    fn prepareSetAddLocked(
+        self: *Store,
+        shard: *Shard,
+        key: []const u8,
+        member: []const u8,
+        tag: []const u8,
+    ) !PreparedSetAdd {
+        var slot = try prepareSlot(crdt.OrSet, &shard.sets, self.allocator, key);
+        errdefer slot.discard(self.allocator);
+        var new_set = crdt.OrSet.init(self.allocator);
+        errdefer new_set.deinit();
+        if (slot.existing) |set_ptr| {
+            for (set_ptr.adds.items) |*pair| {
+                if (pair.member.eql(member) and pair.tag.eql(tag)) {
+                    return .{ .slot = slot, .new_set = new_set, .pair = null };
+                }
+            }
+            try set_ptr.adds.ensureUnusedCapacity(self.allocator, 1);
+        } else {
+            try new_set.adds.ensureUnusedCapacity(self.allocator, 1);
+        }
+        var pair = crdt.OrSet.Pair{
+            .member = try crdt.InlineStr.init(self.allocator, member),
+            .tag = undefined,
+        };
+        errdefer pair.member.deinit(self.allocator);
+        pair.tag = try crdt.InlineStr.init(self.allocator, tag);
+        return .{ .slot = slot, .new_set = new_set, .pair = pair };
     }
 
     fn removeValueLocked(self: *Store, shard: *Shard, key: []const u8) void {
@@ -418,16 +594,21 @@ pub const Store = struct {
         {
             shard.mutex.lock();
             defer shard.mutex.unlock();
-            if (self.wal) |w| try w.appendSet(key, value);
-            try self.putValueLocked(shard, key, value);
-            self.removeCounterLocked(shard, key); // SET wins over a previous counter
-            if (self.lsm) |l| try l.put(key, value);
+            // Everything fallible (allocation, payload formatting)
+            // happens before the WAL append; commit after it cannot
+            // fail, so WAL and memory never diverge on OOM.
+            var prepared = try self.prepareValuePutLocked(shard, key, value);
+            errdefer prepared.discard(self.allocator);
             // Formatting the replication payload when no peer is
             // configured is pure waste on every mutation.
             if (self.replicate_fn != null) {
                 const payload = try std.fmt.bufPrint(&repl_buf, "SET {s} {s}", .{ key, value });
                 repl_len = payload.len;
             }
+            if (self.wal) |w| try w.appendSet(key, value);
+            prepared.commit(self.allocator, shard);
+            self.removeCounterLocked(shard, key); // SET wins over a previous counter
+            if (self.lsm) |l| try l.put(key, value);
         }
         if (repl_len > 0) self.replicate(repl_buf[0..repl_len]);
     }
@@ -450,6 +631,13 @@ pub const Store = struct {
             const in_counters = shard.counters.count() > 0 and shard.counters.contains(key);
             const in_sets = shard.sets.count() > 0 and shard.sets.contains(key);
             if (entry == null and !in_counters and !in_sets) return false;
+            // Removal below is infallible; format the replication
+            // payload before the WAL append so a formatting failure
+            // cannot leave WAL ahead of memory either.
+            if (self.replicate_fn != null) {
+                const payload = try std.fmt.bufPrint(&repl_buf, "DEL {s}", .{key});
+                repl_len = payload.len;
+            }
             if (self.wal) |w| try w.appendDel(key);
             if (entry) |e| {
                 const owned_key = e.key_ptr.*;
@@ -461,10 +649,6 @@ pub const Store = struct {
             if (in_counters) self.removeCounterLocked(shard, key);
             if (in_sets) self.removeSetLocked(shard, key);
             if (self.lsm) |l| try l.delete(key);
-            if (self.replicate_fn != null) {
-                const payload = try std.fmt.bufPrint(&repl_buf, "DEL {s}", .{key});
-                repl_len = payload.len;
-            }
             deleted = true;
         }
         if (repl_len > 0) self.replicate(repl_buf[0..repl_len]);
@@ -483,35 +667,48 @@ pub const Store = struct {
     }
 
     pub fn incrShard(self: *Store, shard: *Shard, key: []const u8, node: []const u8, delta: i64) !i64 {
-        var repl_buf: [max_token_len + 64]u8 = undefined;
+        // Sized for max key + max node id + i64 text; the old
+        // max_token_len + 64 overflowed on exactly that valid input.
+        var repl_buf: [max_token_len + 128]u8 = undefined;
         var repl_len: usize = 0;
         var total: i64 = 0;
         {
             shard.mutex.lock();
             defer shard.mutex.unlock();
             const is_local = std.mem.eql(u8, node, self.node_id);
-            const counter = try getOrPutOwned(
-                crdt.GCounter,
-                &shard.counters,
-                self.allocator,
-                key,
-                crdt.GCounter.init(self.allocator),
-            );
-            const node_value = try counter.increment(node, delta);
-            total = counter.total();
+            var slot = try prepareSlot(crdt.GCounter, &shard.counters, self.allocator, key);
+            const created_counter = slot.existing == null;
+            const counter = slot.commit(&shard.counters, crdt.GCounter.init(self.allocator));
+            // Any failure before the WAL append must leave memory
+            // as it was: a counter this call created is removed
+            // again. (A zero-valued entry pre-created below inside
+            // a pre-existing counter is left behind on failure; it
+            // changes no total and max-merges as a no-op.)
+            errdefer if (created_counter) self.removeCounterLocked(shard, key);
+            // Pre-create the node's entry at its current value so
+            // the increment after the WAL append allocates nothing.
+            const node_value = counter.getEntry(node) + delta;
+            try counter.setEntry(node, counter.getEntry(node));
+            total = counter.total() + delta;
+            // Mirror into the plain value map so GET works; prepare
+            // it now, commit it after the WAL append.
+            var num_buf: [32]u8 = undefined;
+            const num = wal_mod.Wal.formatI64(&num_buf, total);
+            var mirror = try self.prepareValuePutLocked(shard, key, num);
+            errdefer mirror.discard(self.allocator);
+            if (is_local and self.replicate_fn != null) {
+                const payload = try std.fmt.bufPrint(&repl_buf, "INCR {s} {s} {d}", .{ key, node, node_value });
+                repl_len = payload.len;
+            }
             // WAL + replication carry the ABSOLUTE per-node value so a
             // replayed or duplicated record merges idempotently (max).
             if (is_local) {
                 if (self.wal) |w| try w.appendIncr(key, node, node_value);
             }
-            // Mirror into the plain value map so GET works.
-            var num_buf: [32]u8 = undefined;
-            const num = wal_mod.Wal.formatI64(&num_buf, total);
-            try self.putValueLocked(shard, key, num);
-            if (is_local and self.replicate_fn != null) {
-                const payload = try std.fmt.bufPrint(&repl_buf, "INCR {s} {s} {d}", .{ key, node, node_value });
-                repl_len = payload.len;
-            }
+            // Entry exists: increment is now pure arithmetic.
+            _ = counter.increment(node, delta) catch unreachable;
+            std.debug.assert(counter.total() == total);
+            mirror.commit(self.allocator, shard);
         }
         if (repl_len > 0) self.replicate(repl_buf[0..repl_len]);
         return total;
@@ -547,7 +744,11 @@ pub const Store = struct {
         // caller's stack buffer (panic in @memcpy / formatI64).
         if (self.node_id.len + 1 + 20 > tag_buf.len)
             return error.NodeIdTooLong;
-        var repl_buf: [max_token_len * 2 + 64]u8 = undefined;
+        // Sized for max key + max member + max tag (64-byte node id
+        // + ':' + 20-digit seq): 606 bytes. The old
+        // max_token_len * 2 + 64 = 576 overflowed on that valid
+        // input, after the WAL append and the in-memory add.
+        var repl_buf: [max_token_len * 2 + 128]u8 = undefined;
         var repl_len: usize = 0;
         var tag: []const u8 = undefined;
         {
@@ -561,19 +762,16 @@ pub const Store = struct {
                 @intCast(seq),
             );
             tag = tag_buf[0 .. self.node_id.len + 1 + seq_text.len];
-            if (self.wal) |w| try w.appendAddSet(key, member, tag);
-            const set_ptr = try getOrPutOwned(
-                crdt.OrSet,
-                &shard.sets,
-                self.allocator,
-                key,
-                crdt.OrSet.init(self.allocator),
-            );
-            try set_ptr.add(member, tag);
+            // All allocation + formatting before the WAL append;
+            // commit after it cannot fail.
+            var prepared = try self.prepareSetAddLocked(shard, key, member, tag);
+            errdefer prepared.discard(self.allocator);
             if (self.replicate_fn != null) {
                 const payload = try std.fmt.bufPrint(&repl_buf, "ADDSET {s} {s} {s}", .{ key, member, tag });
                 repl_len = payload.len;
             }
+            if (self.wal) |w| try w.appendAddSet(key, member, tag);
+            prepared.commit(shard);
         }
         if (repl_len > 0) self.replicate(repl_buf[0..repl_len]);
         return tag;
@@ -617,11 +815,32 @@ pub const Store = struct {
         shard.mutex.lock();
         defer shard.mutex.unlock();
         if (shard.values.getPtr(key)) |v| {
-            try out.append(self.allocator, '$');
-            try out.appendSlice(self.allocator, v.slice());
+            const value = v.slice();
+            // One capacity reservation for the whole reply, then
+            // infallible appends (was append + appendSlice, each
+            // with its own capacity check).
+            try out.ensureUnusedCapacity(self.allocator, 1 + value.len);
+            out.appendAssumeCapacity('$');
+            out.appendSliceAssumeCapacity(value);
         } else {
-            try out.appendSlice(self.allocator, "$-1");
+            try out.ensureUnusedCapacity(self.allocator, 3);
+            out.appendSliceAssumeCapacity("$-1");
         }
+    }
+
+    /// Copy the value for `key` into caller-owned `out` with zero
+    /// allocation. Returns the full value length, which may exceed
+    /// `out.len` (only `out.len` bytes were copied; truncation is
+    /// detectable by comparing), or null when the key is missing.
+    pub fn getIntoSlice(self: *Store, key: []const u8, out: []u8) ?usize {
+        const shard = self.shardFor(key);
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
+        const v = shard.values.getPtr(key) orelse return null;
+        const value = v.slice();
+        const n = @min(out.len, value.len);
+        @memcpy(out[0..n], value[0..n]);
+        return value.len;
     }
 
     pub fn flushWalForReplies(self: *Store) !void {
@@ -634,6 +853,28 @@ pub const Store = struct {
 
     pub fn walHasUnsynced(self: *Store) bool {
         return if (self.wal) |w| w.hasUnsynced() else false;
+    }
+
+    /// Direct state apply without WAL or replication (snapshot
+    /// load). Taking key/value as slices avoids re-serializing a
+    /// payload into a fixed buffer, which overflowed on max-size
+    /// key+member+tag records and aborted startup.
+    pub fn putValueDirect(self: *Store, key: []const u8, value: []const u8) !void {
+        const shard = self.shardFor(key);
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
+        try self.putValueLocked(shard, key, value);
+        self.removeCounterLocked(shard, key);
+    }
+
+    /// Direct OR-Set add without WAL or replication (snapshot
+    /// load); idempotent for an already-present (member, tag).
+    pub fn addSetDirect(self: *Store, key: []const u8, member: []const u8, tag: []const u8) !void {
+        const shard = self.shardFor(key);
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
+        var prepared = try self.prepareSetAddLocked(shard, key, member, tag);
+        prepared.commit(shard);
     }
 
     /// Merge a deserialized G-Counter into the owning shard and
@@ -649,10 +890,21 @@ pub const Store = struct {
             key,
             crdt.GCounter.init(self.allocator),
         );
-        try counter.merge(src);
+        // Predicted post-merge total, so the mirror put is prepared
+        // (all allocation done) before the merge mutates anything.
+        var new_total = counter.total();
+        var i: usize = 0;
+        while (src.entryAt(i)) |entry| : (i += 1) {
+            const current = counter.getEntry(entry.node);
+            if (entry.value > current) new_total += entry.value - current;
+        }
         var num_buf: [32]u8 = undefined;
-        const num = wal_mod.Wal.formatI64(&num_buf, counter.total());
-        try self.putValueLocked(shard, key, num);
+        const num = wal_mod.Wal.formatI64(&num_buf, new_total);
+        var mirror = try self.prepareValuePutLocked(shard, key, num);
+        errdefer mirror.discard(self.allocator);
+        try counter.merge(src);
+        std.debug.assert(counter.total() == new_total);
+        mirror.commit(self.allocator, shard);
     }
 
     /// Remove a member's tags on the owning shard (snapshot
@@ -687,20 +939,29 @@ pub const Store = struct {
 
     // -- apply a WAL / replication payload without re-logging --------------
 
+    /// The key a WAL/replication payload operates on (second
+    /// token of every form), or null when malformed.
+    fn payloadKey(payload: []const u8) ?[]const u8 {
+        var it = std.mem.splitScalar(u8, payload, ' ');
+        _ = it.next() orelse return null;
+        return it.next();
+    }
+
     /// Apply one WAL record payload (`SET k v`, `DEL k`, `INCR k node d`,
     /// `ADDSET k member tag`). Used by WAL replay and gossip replication.
     /// Does not re-log to the WAL and does not re-replicate.
     pub fn applyPayload(self: *Store, payload: []const u8) !void {
-        var it = std.mem.splitScalar(u8, payload, ' ');
-        const op = it.next() orelse return;
-        // Every payload form carries the key as its second token;
-        // peek it to lock only the owning shard, then rewind.
-        const saved = it;
-        const key_peek = it.next() orelse return;
-        it = saved;
+        const key_peek = payloadKey(payload) orelse return;
         const shard = self.shardFor(key_peek);
         shard.mutex.lock();
         defer shard.mutex.unlock();
+        try self.applyPayloadLocked(shard, payload);
+    }
+
+    /// applyPayload with the owning shard's mutex already held.
+    fn applyPayloadLocked(self: *Store, shard: *Shard, payload: []const u8) !void {
+        var it = std.mem.splitScalar(u8, payload, ' ');
+        const op = it.next() orelse return;
         if (std.mem.eql(u8, op, "SET")) {
             const key = it.next() orelse return;
             const value = it.next() orelse return;
@@ -726,34 +987,58 @@ pub const Store = struct {
                 key,
                 crdt.GCounter.init(self.allocator),
             );
-            try counter.setEntry(node, value);
+            // Pre-create the entry and prepare the mirror before
+            // mutating, so an OOM cannot leave the counter ahead
+            // of its value-map mirror.
+            const current = counter.getEntry(node);
+            try counter.setEntry(node, current);
+            const new_total = counter.total() + @max(@as(i64, 0), value - current);
             var num_buf: [32]u8 = undefined;
-            const num = wal_mod.Wal.formatI64(&num_buf, counter.total());
-            try self.putValueLocked(shard, key, num);
+            const num = wal_mod.Wal.formatI64(&num_buf, new_total);
+            var mirror = try self.prepareValuePutLocked(shard, key, num);
+            errdefer mirror.discard(self.allocator);
+            counter.setEntry(node, value) catch unreachable;
+            mirror.commit(self.allocator, shard);
         } else if (std.mem.eql(u8, op, "ADDSET")) {
             const key = it.next() orelse return;
             const member = it.next() orelse return;
             const tag = it.next() orelse return;
-            const set_ptr = try getOrPutOwned(
-                crdt.OrSet,
-                &shard.sets,
-                self.allocator,
-                key,
-                crdt.OrSet.init(self.allocator),
-            );
-            try set_ptr.add(member, tag);
+            var prepared = try self.prepareSetAddLocked(shard, key, member, tag);
+            prepared.commit(shard);
         }
     }
 
     /// Apply an op received from a peer: WAL-log it first (so a
     /// replicated write is durable here too), then apply it. Never
     /// re-replicates.
+    ///
+    /// The shard mutex is held across BOTH the WAL append and the
+    /// in-memory apply, exactly as local mutations hold it across
+    /// append+commit. That is the ordering barrier that makes
+    /// WAL order equal apply order per key: a gossip append can
+    /// never overtake a same-key local mutation in the WAL while
+    /// applying after it in memory (the old append-then-lock order
+    /// allowed precisely that, so crash replay could diverge from
+    /// live state). The flush runs after unlocking; the record's
+    /// position in the WAL stream is already fixed by then.
     pub fn applyReplicated(self: *Store, payload: []const u8) !void {
-        if (self.wal) |w| {
-            try w.append(payload);
-            try w.flushForReplies();
+        const key_peek = payloadKey(payload) orelse {
+            // Malformed payload: preserve the old behavior of
+            // logging it (replay will skip it the same way).
+            if (self.wal) |w| {
+                try w.append(payload);
+                try w.flushForReplies();
+            }
+            return;
+        };
+        const shard = self.shardFor(key_peek);
+        {
+            shard.mutex.lock();
+            defer shard.mutex.unlock();
+            if (self.wal) |w| try w.append(payload);
+            try self.applyPayloadLocked(shard, payload);
         }
-        try self.applyPayload(payload);
+        if (self.wal) |w| try w.flushForReplies();
     }
 
     // -- wire protocol ------------------------------------------------------
@@ -816,6 +1101,11 @@ pub const Store = struct {
         shard_hint: ?usize,
     ) !ExecuteResult {
         const allocator = self.allocator;
+        // On error the caller appends its own "-ERR ..." reply.
+        // Roll back any partial reply appended here first, or the
+        // wire gets e.g. "$val-ERR internal error" as one line.
+        const saved_len = out.items.len;
+        errdefer out.shrinkRetainingCapacity(saved_len);
         if (parsed.kind == .too_many) {
             try out.appendSlice(allocator, "-ERR too many arguments\n");
             return .replied;
@@ -825,8 +1115,16 @@ pub const Store = struct {
             return .replied;
         }
         const args = parsed.tokens[1..parsed.count];
-        const shard: ?*Shard = if (parsed.key) |key|
-            if (shard_hint) |hint| &self.shards[hint] else self.shardFor(key)
+        // Arg-count check before hashing/routing work: a malformed
+        // command errors out below without touching a shard. (The
+        // cross-core routing decision itself lives in
+        // event_loop.zig; it can consult parsed.args_valid the
+        // same way before dispatching remotely.)
+        const shard: ?*Shard = if (parsed.args_valid)
+            if (parsed.key) |key|
+                if (shard_hint) |hint| &self.shards[hint] else self.shardFor(key)
+            else
+                null
         else
             null;
 
@@ -1130,6 +1428,34 @@ test "kv: commandKey extraction" {
     try testing.expect(Store.commandKey("BOGUS k") == null);
     try testing.expect(Store.commandKey("GET") == null);
     try testing.expect(Store.commandKey("") == null);
+}
+
+test "kv: getIntoSlice copies, reports full length, null on miss" {
+    const alloc = testing.allocator;
+    var store = Store.init(alloc, "node-a", null, null);
+    defer store.deinit();
+    try store.set("k", "a-value-longer-than-fifteen-bytes");
+
+    var big: [64]u8 = undefined;
+    const full = store.getIntoSlice("k", &big).?;
+    try testing.expectEqual(@as(usize, 33), full);
+    try testing.expectEqualStrings("a-value-longer-than-fifteen-bytes", big[0..full]);
+
+    // Truncation is detectable: return value exceeds out.len.
+    var small: [4]u8 = undefined;
+    try testing.expectEqual(@as(usize, 33), store.getIntoSlice("k", &small).?);
+    try testing.expectEqualStrings("a-va", &small);
+
+    try testing.expect(store.getIntoSlice("missing", &big) == null);
+}
+
+test "kv: parseCommand arg-count validity" {
+    try testing.expect(Store.parseCommand("SET k v").args_valid);
+    try testing.expect(!Store.parseCommand("SET k").args_valid);
+    try testing.expect(!Store.parseCommand("GET k extra").args_valid);
+    try testing.expect(Store.parseCommand("PING").args_valid);
+    try testing.expect(!Store.parseCommand("PING x").args_valid);
+    try testing.expect(!Store.parseCommand("BOGUS k").args_valid);
 }
 
 /// Counting allocator (TigerBeetle's counting_allocator pattern):

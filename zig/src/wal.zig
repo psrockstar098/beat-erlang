@@ -13,10 +13,33 @@
 //!
 //! Group commit: appends are formatted directly into one reusable
 //! pending buffer (appendParts, no stack join buffer, no double
-//! copy). The event loop writes that buffer to the kernel before it
-//! releases the corresponding replies, so an acknowledged mutation
-//! survives SIGKILL of this process. `fdatasync` never runs on the
-//! serving thread: a background sync thread fdatasyncs every 2 ms
+//! copy) under the WAL mutex, and append NEVER writes to the file:
+//! it cannot block on write(), only on the brief mutex. Flushing
+//! is double-buffered — flushForReplies swaps pending with a spare
+//! buffer under the mutex (O(1)), then writes the swapped-out
+//! batch WITHOUT the mutex, so appends proceed during the write.
+//! Concurrent flushers help: one writes, the others futex-wait
+//! until the written sequence covers their records. Flush happens
+//! only when replies are pending (flushForReplies/flushAndSync);
+//! there is no size-triggered write in append, so pending growth
+//! is bounded by callers' flush discipline — every mutation path
+//! flushes before acknowledging, gossip flushes per applied op.
+//!
+//! Ordering (the pass-3 objection to per-reactor staging): there
+//! is deliberately NO per-reactor staging buffer. One pending
+//! buffer, appended under one mutex, swapped in order and written
+//! by one flusher at a time, so file order is exactly append
+//! order. And append order equals apply order per key, because
+//! every mutation path — local set/del/incr/addset and gossip
+//! applyReplicated — holds the key's shard mutex across both the
+//! WAL append and the in-memory commit. A gossip append therefore
+//! cannot overtake a staged same-key local mutation in WAL order
+//! while applying after it in memory; crash replay in file order
+//! reproduces live state. flushForReplies writes to the kernel
+//! before the caller releases the corresponding replies, so an
+//! acknowledged mutation survives SIGKILL of this process.
+//! `fdatasync` never runs on the serving thread: a background sync
+//! thread fdatasyncs every 2 ms
 //! whenever the written sequence has advanced past the synced
 //! sequence, without holding the WAL mutex (safe against O_APPEND
 //! writes on POSIX). Therefore the power-loss window for
@@ -34,7 +57,9 @@ const sys = @import("sys.zig");
 pub const group_commit_interval_ms: i64 = 2;
 /// Inline-fallback fdatasync trigger (only when no sync thread).
 pub const group_commit_max_records: usize = 8192;
-/// Flush-to-kernel trigger in append (write only, no fdatasync).
+/// Former append-time flush trigger. Append no longer writes at
+/// any size (see module doc); kept as a named bound for callers
+/// that batch appends between flushes.
 pub const group_commit_max_bytes: usize = 256 * 1024;
 
 /// Heap-allocated so the sync thread's pointer stays valid wherever
@@ -53,11 +78,34 @@ pub const Wal = struct {
     path: []const u8,
     allocator: std.mem.Allocator,
     mutex: sys.Mutex = .{},
+    /// Append target. Only touched under `mutex`.
     pending: std.ArrayList(u8) = .empty,
+    /// Swap partner for double-buffered flush. Holds the batch
+    /// being written (outside the mutex), or a failed batch
+    /// retained for retry ahead of newer pending records.
+    spare: std.ArrayList(u8) = .empty,
+    /// Records currently in `pending` / in `spare`. Under `mutex`.
+    pending_buf_records: usize = 0,
+    spare_records: usize = 0,
+    /// True while a flusher is writing `spare` outside the mutex.
+    flushing: bool = false,
+    /// Last write error and the sequence it failed to cover, so
+    /// flushers waiting on that batch report it instead of
+    /// spinning; the next flush call retries the retained batch.
+    flush_err: ?anyerror = null,
+    flush_err_seq: u64 = 0,
+    flush_err_gen: u64 = 0,
+    /// Total records ever appended. Atomic: flushForReplies reads
+    /// it unlocked to snapshot its durability target.
+    appended_seq: std.atomic.Value(u64) = .init(0),
     // Atomic: the gossip thread appends under `mutex` while the
     // event loop reads this unlocked in flushForReplies/hasUnsynced
-    // (fast path). A plain field there was a data race.
+    // (fast path). A plain field there was a data race. Counts
+    // records appended but not yet written to the kernel.
     pending_records: std.atomic.Value(usize) = .init(0),
+    /// Bumped (with a futex wake) whenever a batch write finishes
+    /// or fails, so waiting flushers re-check the written seq.
+    flush_gen: std.atomic.Value(u32) = .init(0),
     sync_state: *SyncState,
     sync_thread: ?std.Thread = null,
     // Inline-fallback bookkeeping (no sync thread only).
@@ -91,6 +139,7 @@ pub const Wal = struct {
         }
         self.flushAndSync() catch {};
         self.pending.deinit(self.allocator);
+        self.spare.deinit(self.allocator);
         self.file.close();
         self.allocator.destroy(self.sync_state);
         self.allocator.free(self.path);
@@ -161,8 +210,10 @@ pub const Wal = struct {
     /// so the on-disk bytes are identical to the joined-payload form.
     /// This does not by itself make the record visible to a restarted
     /// process: callers must `flushForReplies` before acknowledging
-    /// it. Never fdatasyncs: at the byte cap it only writes to the
-    /// kernel, so a large batch cannot stall on mid-batch syncs.
+    /// it. Append never writes to the file and never fdatasyncs, at
+    /// any buffer size; the only blocking is the brief WAL mutex
+    /// (a concurrent flush writes its swapped-out batch without
+    /// holding it).
     pub fn appendParts(self: *Wal, parts: []const []const u8) !void {
         var payload_len: usize = 0;
         for (parts) |part| payload_len += part.len;
@@ -178,10 +229,9 @@ pub const Wal = struct {
         self.pending.appendAssumeCapacity(' ');
         self.pending.appendSliceAssumeCapacity(&sum);
         self.pending.appendAssumeCapacity('\n');
+        self.pending_buf_records += 1;
+        _ = self.appended_seq.fetchAdd(1, .release);
         _ = self.pending_records.fetchAdd(1, .acq_rel);
-        if (self.pending.items.len >= group_commit_max_bytes) {
-            try self.flushToKernelLocked();
-        }
     }
 
     /// Buffer one already-formatted record payload (without checksum).
@@ -189,18 +239,108 @@ pub const Wal = struct {
         return self.appendParts(&.{payload});
     }
 
-    /// Write buffered records to the kernel without fdatasync.
-    /// Caller must hold `mutex`. After this returns, a SIGKILL of
-    /// this process cannot lose the records.
-    fn flushToKernelLocked(self: *Wal) !void {
-        if (self.pending.items.len == 0) return;
-        try self.file.writeAll(self.pending.items);
-        _ = self.sync_state.written_seq.fetchAdd(
-            self.pending_records.load(.monotonic),
-            .release,
+    fn wakeFlushWaiters(self: *Wal) void {
+        _ = self.flush_gen.fetchAdd(1, .release);
+        _ = std.os.linux.futex_3arg(
+            @ptrCast(&self.flush_gen),
+            .{ .cmd = .WAKE, .private = true },
+            std.math.maxInt(i32),
         );
-        self.pending.clearRetainingCapacity();
-        self.pending_records.store(0, .release);
+    }
+
+    /// Write buffered records to the kernel, up to the sequence
+    /// snapshot taken at entry (records appended after it are the
+    /// appending caller's own flush responsibility). Double-buffer
+    /// swap: the batch is swapped out under the mutex and written
+    /// without it, so appends never block on write(). If another
+    /// flusher is already writing, wait on a futex until the
+    /// written sequence covers the target — helping semantics:
+    /// whichever flusher finds pending records and no active
+    /// writer becomes the writer. Batches are written strictly in
+    /// swap order by one writer at a time, so file order equals
+    /// append order. On write error the batch is retained in
+    /// `spare` ahead of newer records and every flusher waiting on
+    /// it gets the error; the next flush call retries it. (A
+    /// partial write before the error can therefore duplicate
+    /// records on retry; replay forms are idempotent, and a torn
+    /// partial line stops replay at that point — the same failure
+    /// shape as the old write-under-mutex code.)
+    fn flushToKernel(self: *Wal) !void {
+        const target = self.appended_seq.load(.acquire);
+        if (self.sync_state.written_seq.load(.acquire) >= target) return;
+        var seen_err_gen: ?u64 = null;
+        while (true) {
+            self.mutex.lock();
+            if (seen_err_gen == null) seen_err_gen = self.flush_err_gen;
+            if (self.sync_state.written_seq.load(.monotonic) >= target) {
+                self.mutex.unlock();
+                return;
+            }
+            if (self.flush_err) |err| {
+                if (self.flush_err_gen != seen_err_gen.? and
+                    target <= self.flush_err_seq)
+                {
+                    self.mutex.unlock();
+                    return err;
+                }
+            }
+            if (self.flushing) {
+                // Another flusher owns the write; sleep until it
+                // bumps flush_gen. Snapshot before unlocking so a
+                // wake in between is not lost (futex WAIT on a
+                // changed value returns immediately).
+                const gen = self.flush_gen.load(.acquire);
+                self.mutex.unlock();
+                _ = std.os.linux.futex_4arg(
+                    @ptrCast(&self.flush_gen),
+                    .{ .cmd = .WAIT, .private = true },
+                    gen,
+                    null,
+                );
+                continue;
+            }
+            if (self.spare_records == 0) {
+                if (self.pending_buf_records == 0) {
+                    // Target records are in a batch another flusher
+                    // already swapped out but has not finished;
+                    // `flushing` above covers that, so this is
+                    // unreachable unless written_seq raced ahead.
+                    self.mutex.unlock();
+                    continue;
+                }
+                std.mem.swap(std.ArrayList(u8), &self.pending, &self.spare);
+                self.spare_records = self.pending_buf_records;
+                self.pending_buf_records = 0;
+            }
+            // Become the writer for the spare batch (which may be
+            // a retained failed batch, ahead of pending in order).
+            self.flushing = true;
+            const batch = self.spare.items;
+            const batch_records = self.spare_records;
+            self.mutex.unlock();
+
+            const write_result = self.file.writeAll(batch);
+
+            self.mutex.lock();
+            self.flushing = false;
+            if (write_result) |_| {
+                _ = self.sync_state.written_seq.fetchAdd(batch_records, .release);
+                _ = self.pending_records.fetchSub(batch_records, .acq_rel);
+                self.spare.clearRetainingCapacity();
+                self.spare_records = 0;
+                self.flush_err = null;
+            } else |err| {
+                self.flush_err = err;
+                self.flush_err_seq =
+                    self.sync_state.written_seq.load(.monotonic) + batch_records;
+                self.flush_err_gen += 1;
+            }
+            self.mutex.unlock();
+            self.wakeFlushWaiters();
+            if (write_result) |_| {} else |err| return err;
+            // Loop: our target may need a further batch (records
+            // appended while we wrote, if they were in target).
+        }
     }
 
     /// Write all buffered records to the kernel. After this returns,
@@ -209,16 +349,15 @@ pub const Wal = struct {
     /// could not be spawned does this fdatasync inline, on the same
     /// window as before.
     pub fn flushForReplies(self: *Wal) !void {
-        // Fast path: nothing buffered. The serving loop calls this
-        // after every batch, including read-only batches. The atomic
-        // load is race-free against a concurrent gossip-thread
-        // append, which flushes its own record before acknowledging
-        // it, so no reply depends on this check.
+        // Fast path: everything appended is already written. The
+        // serving loop calls this after every batch, including
+        // read-only batches. The atomic loads are race-free
+        // against a concurrent gossip-thread append, which flushes
+        // its own record before acknowledging it, so no reply
+        // depends on this check.
         if (self.pending_records.load(.acquire) == 0) return;
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        try self.flushToKernelLocked();
-        if (self.sync_thread == null) try self.syncIfDueLocked();
+        try self.flushToKernel();
+        if (self.sync_thread == null) try self.syncIfDue();
     }
 
     /// Kept for callers that used to drive the group-commit clock
@@ -227,12 +366,6 @@ pub const Wal = struct {
     pub fn syncIfDue(self: *Wal) !void {
         if (self.sync_thread != null) return;
         if (!self.hasUnsynced()) return;
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        try self.syncIfDueLocked();
-    }
-
-    fn syncIfDueLocked(self: *Wal) !void {
         const pending = self.pending_records.load(.monotonic);
         const unsynced = self.unsyncedCount();
         if (pending == 0 and unsynced == 0) return;
@@ -242,7 +375,12 @@ pub const Wal = struct {
         {
             return;
         }
-        try self.flushToKernelLocked();
+        try self.flushToKernel();
+        // Serialize the fdatasync + bookkeeping; concurrent
+        // inline-fallback syncs are harmless but racy on
+        // last_sync_ms without this.
+        self.mutex.lock();
+        defer self.mutex.unlock();
         try self.file.dataSync();
         self.sync_state.synced_seq.store(
             self.sync_state.written_seq.load(.monotonic),
@@ -257,9 +395,7 @@ pub const Wal = struct {
     }
 
     pub fn flushAndSync(self: *Wal) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        try self.flushToKernelLocked();
+        try self.flushToKernel();
         if (self.unsyncedCount() > 0) {
             try self.file.dataSync();
             self.sync_state.synced_seq.store(
@@ -496,3 +632,74 @@ test "wal: streaming replay crosses chunk boundary, no size cap" {
 }
 
 const testing = std.testing;
+
+test "wal: append does not write until flush" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/wal.log", .{tmp.sub_path});
+    defer alloc.free(path);
+
+    var wal = try Wal.open(alloc, path);
+    defer wal.close();
+    try wal.appendSet("k", "v");
+    const Ctx = struct {
+        count: usize = 0,
+        fn apply(ctx: *anyopaque, payload: []const u8) !void {
+            _ = payload;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.count += 1;
+        }
+    };
+    var ctx = Ctx{};
+    // Buffered only: nothing in the file yet.
+    var res = try Wal.replay(alloc, path, Ctx.apply, &ctx);
+    try testing.expectEqual(@as(usize, 0), res.applied);
+    try wal.flushForReplies();
+    res = try Wal.replay(alloc, path, Ctx.apply, &ctx);
+    try testing.expectEqual(@as(usize, 1), res.applied);
+}
+
+test "wal: concurrent appenders and flushers keep every record" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/wal.log", .{tmp.sub_path});
+    defer alloc.free(path);
+
+    var wal = try Wal.open(alloc, path);
+    const workers = 4;
+    const per_worker = 500;
+    const Worker = struct {
+        fn run(w: *Wal, id: usize) void {
+            var key_buf: [32]u8 = undefined;
+            for (0..per_worker) |i| {
+                const key = std.fmt.bufPrint(&key_buf, "k{d}:{d}", .{ id, i }) catch unreachable;
+                w.appendSet(key, "v") catch unreachable;
+                // Flush like a reactor releasing replies; helpers
+                // and waiters interleave here.
+                if (i % 16 == 0) w.flushForReplies() catch unreachable;
+            }
+        }
+    };
+    var threads: [workers]std.Thread = undefined;
+    for (0..workers) |id| {
+        threads[id] = try std.Thread.spawn(.{}, Worker.run, .{ &wal, id });
+    }
+    for (threads) |t| t.join();
+    try wal.flushForReplies();
+    wal.close();
+
+    const Ctx = struct {
+        count: usize = 0,
+        fn apply(ctx: *anyopaque, payload: []const u8) !void {
+            _ = payload;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.count += 1;
+        }
+    };
+    var ctx = Ctx{};
+    const res = try Wal.replay(alloc, path, Ctx.apply, &ctx);
+    try testing.expectEqual(@as(usize, workers * per_worker), res.applied);
+    try testing.expect(!res.truncated_tail);
+}

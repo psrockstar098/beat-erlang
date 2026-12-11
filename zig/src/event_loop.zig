@@ -25,8 +25,15 @@
 //!   bound; a half-closed peer (shutdown WR) still gets its pending
 //!   replies flushed, and RDHUP interest is dropped whenever reads
 //!   are paused/closing so a half-close cannot spin the loop at
-//!   100% CPU; accept pauses on EMFILE instead of busy-looping on
-//!   the level-triggered listen socket.
+//!   100% CPU; a connection with no remaining interest is removed
+//!   from epoll entirely (EPOLLHUP/ERR are reported even for a
+//!   zero-interest registration, so MOD-to-0 would spin on HUP
+//!   while cross-core replies are still in flight) and re-added
+//!   when interest returns, at which point level-triggered
+//!   HUP/RDHUP/IN state is reported again; accept pauses on EMFILE
+//!   instead of busy-looping on the level-triggered listen socket,
+//!   and otherwise runs every loop iteration (plus whenever a
+//!   processReady batch fills) so a long batch cannot starve it.
 //!
 //! A connection is a small state machine here rather than an OS thread.
 //! `CRASH` destroys only that connection state; the loop and every other
@@ -71,8 +78,16 @@ const max_commands_per_conn_round = 32;
 const max_commands_per_round = 16384;
 const max_send_per_conn_round = 64 * 1024;
 const max_line_len = 8192;
-const read_pause_bytes = 1024 * 1024;
-const read_resume_bytes = 256 * 1024;
+/// Backpressure thresholds: pause reads once 64 KiB of replies are
+/// unsent (one send round's worth), resume below 16 KiB. The old
+/// 1 MiB pause let a slow reader pin a megabyte per connection
+/// before the loop pushed back.
+const read_pause_bytes = 64 * 1024;
+const read_resume_bytes = 16 * 1024;
+/// Reply slab retained-capacity caps (see reply_slab below): a
+/// freak round must not pin its peak slab for the process life.
+const max_slab_retained_bytes = 4 * 1024 * 1024;
+const max_slab_retained_segs = 16384;
 const scratch_len = 32 * 1024;
 /// Idle connections hold no heap I/O buffers: drained in/out buffers
 /// go back to this bounded pool and are re-obtained on next use, so
@@ -104,17 +119,31 @@ const Flags = packed struct(u8) {
     dirty: bool = false,
     /// Sequence window full: reads paused until replies drain.
     window_blocked: bool = false,
-    _pad: u2 = 0,
+    /// Registered epoll interest, packed here instead of a u32
+    /// event mask: read = IN|RDHUP, write = OUT. Both false means
+    /// the fd is NOT registered with epoll at all (CTL_DEL done,
+    /// or not yet CTL_ADDed during accept): updateInterest removes
+    /// zero-interest connections instead of MODing them to 0,
+    /// because EPOLLHUP/ERR fire regardless of the mask and a
+    /// HUPped zero-interest registration spins epoll_wait.
+    interest_read: bool = false,
+    interest_write: bool = false,
 };
 
-/// One connection. 40 bytes; chunks of these are allocated once
+/// One connection. 32 bytes; chunks of these are allocated once
 /// and never moved or copied, so slot ids are stable for the life
 /// of the server. `gen` increments on every reuse: a queued
 /// reference carrying an old generation is stale and must be
-/// skipped. next_seq/head_seq are multi-core sequence state
+/// skipped. head_seq/in_flight are multi-core sequence state
 /// (unused, zero, in single-core mode): replies drain in
-/// [head_seq, next_seq) order; only out-of-order replies are
-/// stored, in the reactor's held-reply map.
+/// [head_seq, head_seq + in_flight) order; only out-of-order
+/// replies are stored, in the reactor's held-reply map. Storing
+/// the window as head + count (count <= seq_window + 1) instead
+/// of two u32 sequence numbers, and the epoll interest as two
+/// Flags bits instead of a u32 mask, is what brings the slot
+/// from 40 to 32 bytes (interest alone would only reach 36).
+/// out_idx is a pooled-buffer index, no_buf, or a reply-slab
+/// segment index tagged with slab_bit (see reply_slab).
 const Slot = struct {
     fd: sys.fd_t = -1,
     gen: u32 = 0,
@@ -122,10 +151,28 @@ const Slot = struct {
     out_off: u32 = 0,
     in_idx: u32 = no_buf,
     out_idx: u32 = no_buf,
-    interest: u32 = 0,
-    flags: Flags = .{},
-    next_seq: u32 = 0,
     head_seq: u32 = 0,
+    flags: Flags = .{},
+    in_flight: u16 = 0,
+};
+
+comptime {
+    if (@sizeOf(Slot) != 32) @compileError("Slot must be 32 bytes");
+}
+
+/// out_idx tag for a reply-slab segment (index in the low bits).
+/// no_buf (all bits set) is checked before this tag everywhere.
+const slab_bit: u32 = 1 << 31;
+const slab_idx_mask: u32 = slab_bit - 1;
+
+fn isSlabIdx(idx: u32) bool {
+    return idx != no_buf and idx & slab_bit != 0;
+}
+
+/// One connection's contiguous replies in the per-round slab.
+const ReplySeg = struct {
+    start: usize,
+    len: usize,
 };
 
 /// One cross-core request: a full protocol line for the owner
@@ -316,6 +363,22 @@ pub const EpollServer = struct {
     ready_head: usize = 0,
     ready_tail: usize = 0,
     dirty: std.ArrayList(u64) = .empty,
+    /// Per-round reply slab: replies for a connection with no
+    /// pooled out buffer append contiguously here (one hot
+    /// ArrayList instead of obtain/release pool churn per
+    /// connection per round) as a ReplySeg referenced from
+    /// Slot.out_idx. sendDirty sends segments in place; only a
+    /// partial/WouldBlock remainder spills to a pooled buffer.
+    /// The slab is cleared at the end of every sendDirty, so a
+    /// segment never outlives the run() iteration that produced
+    /// it: every append path marks its connection dirty (or kills
+    /// it), and sendDirty either sends, spills, or drops (dead
+    /// connection) every segment before clearing. Replies still
+    /// sit behind the WAL flush barrier: nothing here is sent
+    /// before processReady's flushWalForReplies, exactly as with
+    /// pooled out buffers.
+    reply_slab: std.ArrayList(u8) = .empty,
+    reply_segs: std.ArrayList(ReplySeg) = .empty,
     /// Buffer pool: slots hold a drained buffer or null; free_bufs
     /// is the stack of reusable indices.
     bufs: std.ArrayList(?std.ArrayList(u8)) = .empty,
@@ -358,11 +421,27 @@ pub const EpollServer = struct {
     resp_signal_mask: u32 = 0,
     dispatched_since_signal: usize = 0,
 
+    /// Per-round work budgets. Defaults are the raw path's;
+    /// serveWithExecutor overrides them with a much smaller round
+    /// so an expensive external executor (VM Zig, ~24 us/command)
+    /// cannot starve acceptReady for hundreds of milliseconds.
+    /// Generic on purpose: the loop never imports executor code,
+    /// and no caller wiring is needed beyond serveWithExecutor.
+    round_visit_budget: usize = max_conn_visits_per_round,
+    round_command_budget: usize = max_commands_per_round,
+    /// Wall-clock round cap in ms; 0 disables (raw path).
+    round_time_budget_ms: i64 = 0,
+    accept_budget: usize = max_accepts_per_round,
+
     pub const Options = struct {
         reuse_port: bool = false,
         cluster: ?*Cluster = null,
         worker_id: u16 = 0,
         executor: ?LineExecutor = null,
+        round_visit_budget: usize = max_conn_visits_per_round,
+        round_command_budget: usize = max_commands_per_round,
+        round_time_budget_ms: i64 = 0,
+        accept_budget: usize = max_accepts_per_round,
     };
 
     pub fn init(allocator: std.mem.Allocator, store: *Store, port: u16) !EpollServer {
@@ -421,6 +500,12 @@ pub const EpollServer = struct {
             );
         }
 
+        var reply_slab: std.ArrayList(u8) = .empty;
+        errdefer reply_slab.deinit(allocator);
+        try reply_slab.ensureTotalCapacity(allocator, 64 * 1024);
+        var reply_segs: std.ArrayList(ReplySeg) = .empty;
+        errdefer reply_segs.deinit(allocator);
+        try reply_segs.ensureTotalCapacity(allocator, 1024);
         var scratch_out: std.ArrayList(u8) = .empty;
         errdefer scratch_out.deinit(allocator);
         var pending_resps: std.ArrayList(PendingResp) = .empty;
@@ -434,8 +519,14 @@ pub const EpollServer = struct {
         }
 
         return .{
+            .reply_slab = reply_slab,
+            .reply_segs = reply_segs,
             .scratch_out = scratch_out,
             .pending_resps = pending_resps,
+            .round_visit_budget = @max(1, opts.round_visit_budget),
+            .round_command_budget = @max(1, opts.round_command_budget),
+            .round_time_budget_ms = opts.round_time_budget_ms,
+            .accept_budget = @max(1, opts.accept_budget),
             .allocator = allocator,
             .store = store,
             .epoll_fd = epoll_fd,
@@ -461,6 +552,8 @@ pub const EpollServer = struct {
         self.free_ids.deinit(self.allocator);
         self.allocator.free(self.ready);
         self.dirty.deinit(self.allocator);
+        self.reply_slab.deinit(self.allocator);
+        self.reply_segs.deinit(self.allocator);
         for (self.bufs.items) |*maybe_buf| {
             if (maybe_buf.*) |*buf| buf.deinit(self.allocator);
         }
@@ -531,8 +624,23 @@ pub const EpollServer = struct {
 
     fn pendingOut(self: *EpollServer, slot: *const Slot) usize {
         if (slot.out_idx == no_buf) return 0;
+        if (isSlabIdx(slot.out_idx)) {
+            const seg = self.reply_segs.items[slot.out_idx & slab_idx_mask];
+            return seg.len - slot.out_off;
+        }
         const buf = self.bufs.items[slot.out_idx].?;
         return buf.items.len - slot.out_off;
+    }
+
+    /// Unsent reply bytes, wherever they live (slab or pooled).
+    fn pendingSlice(self: *EpollServer, slot: *const Slot) []const u8 {
+        if (slot.out_idx == no_buf) return &.{};
+        if (isSlabIdx(slot.out_idx)) {
+            const seg = self.reply_segs.items[slot.out_idx & slab_idx_mask];
+            return self.reply_slab.items[seg.start + slot.out_off .. seg.start + seg.len];
+        }
+        const buf = self.bufs.items[slot.out_idx].?;
+        return buf.items[slot.out_off..];
     }
 
     // -- buffer pool -------------------------------------------------------
@@ -593,8 +701,86 @@ pub const EpollServer = struct {
         };
     }
 
-    fn ensureOutBuf(self: *EpollServer, slot: *Slot) !void {
-        if (slot.out_idx == no_buf) slot.out_idx = try self.obtainBuf();
+    /// Move a slab segment's unsent remainder into a pooled out
+    /// buffer (partial send, or new replies arriving after other
+    /// connections' segments intervened). The slab bytes stay
+    /// until sendDirty clears the slab; the segment entry is
+    /// orphaned and never referenced again.
+    fn spillSlab(self: *EpollServer, id: u32) !void {
+        const slot = self.slotPtr(id);
+        std.debug.assert(isSlabIdx(slot.out_idx));
+        const remaining = self.pendingSlice(slot);
+        const idx = try self.obtainBuf();
+        const buf = &self.bufs.items[idx].?;
+        buf.appendSlice(self.allocator, remaining) catch |err| {
+            self.releaseBuf(idx);
+            return err;
+        };
+        slot.out_idx = idx;
+        slot.out_off = 0;
+    }
+
+    /// ArrayList the next reply for this connection appends to:
+    /// the slab tail when the connection has no out buffer yet or
+    /// its segment is still the slab tail, otherwise its pooled
+    /// buffer (spilling the segment first if it is no longer the
+    /// tail, so FIFO order is preserved). Callers must call
+    /// finalizeReply after appending so pendingOut sees the new
+    /// segment length. The returned pointer is invalidated by
+    /// anything that grows the buffer pool; appending to it (the
+    /// only thing callers do) does not.
+    fn replyTarget(self: *EpollServer, id: u32) !*std.ArrayList(u8) {
+        const slot = self.slotPtr(id);
+        if (slot.out_idx != no_buf) {
+            if (!isSlabIdx(slot.out_idx)) {
+                return &self.bufs.items[slot.out_idx].?;
+            }
+            const seg = self.reply_segs.items[slot.out_idx & slab_idx_mask];
+            if (seg.len == 0) {
+                // Empty segment (executor appended nothing): drop
+                // it and start fresh at the current tail.
+                slot.out_idx = no_buf;
+                slot.out_off = 0;
+            } else if (slot.out_off == 0 and
+                seg.start + seg.len == self.reply_slab.items.len)
+            {
+                return &self.reply_slab;
+            } else {
+                try self.spillSlab(id);
+                return &self.bufs.items[slot.out_idx].?;
+            }
+        }
+        try self.reply_segs.append(self.allocator, .{
+            .start = self.reply_slab.items.len,
+            .len = 0,
+        });
+        slot.out_idx = slab_bit |
+            @as(u32, @intCast(self.reply_segs.items.len - 1));
+        slot.out_off = 0;
+        return &self.reply_slab;
+    }
+
+    fn finalizeReply(self: *EpollServer, id: u32) void {
+        const slot = self.slotPtr(id);
+        if (!isSlabIdx(slot.out_idx)) return;
+        const seg = &self.reply_segs.items[slot.out_idx & slab_idx_mask];
+        seg.len = self.reply_slab.items.len - seg.start;
+    }
+
+    /// Append reply bytes via replyTarget. Returns false if the
+    /// connection died (OOM); `bytes` must not alias the slab.
+    fn appendReplyBytes(self: *EpollServer, id: u32, bytes: []const u8) bool {
+        const target = self.replyTarget(id) catch {
+            self.markDead(id);
+            return false;
+        };
+        target.appendSlice(self.allocator, bytes) catch {
+            self.finalizeReply(id);
+            self.markDead(id);
+            return false;
+        };
+        self.finalizeReply(id);
+        return true;
     }
 
     // -- multi-core sequence replies -------------------------------------
@@ -606,10 +792,25 @@ pub const EpollServer = struct {
     // replies go straight to the out buffer as in single-core mode.
 
     fn inFlight(slot: *const Slot) u32 {
-        // Wrapping: sequence numbers are u32 and a long-lived
-        // pipelined connection can pass 2^32 commands; the live
-        // window is always <= seq_window, so -% stays exact.
-        return slot.next_seq -% slot.head_seq;
+        return slot.in_flight;
+    }
+
+    /// Next sequence number to assign. head_seq wraps as u32 (a
+    /// long-lived pipelined connection can pass 2^32 commands);
+    /// the live window is always <= seq_window, so wrapping
+    /// comparisons against head_seq stay exact.
+    fn nextSeq(slot: *const Slot) u32 {
+        return slot.head_seq +% slot.in_flight;
+    }
+
+    fn allocSeq(slot: *Slot) u32 {
+        const seq = nextSeq(slot);
+        // Callers only allocate inside the seq_window gate (or
+        // for one line-too-long reply at the gate), so in_flight
+        // stays <= seq_window + 1, far from u16 overflow.
+        std.debug.assert(slot.in_flight <= seq_window);
+        slot.in_flight += 1;
+        return seq;
     }
 
     fn heldKey(id: u32, seq: u32) u64 {
@@ -655,16 +856,10 @@ pub const EpollServer = struct {
         quit: bool,
     ) bool {
         const slot = self.slotPtr(id);
-        self.ensureOutBuf(slot) catch {
-            self.markDead(id);
-            return false;
-        };
-        const out_buf = &self.bufs.items[slot.out_idx].?;
-        out_buf.appendSlice(self.allocator, bytes) catch {
-            self.markDead(id);
-            return false;
-        };
+        if (!self.appendReplyBytes(id, bytes)) return false;
+        std.debug.assert(slot.in_flight > 0);
         slot.head_seq +%= 1;
+        slot.in_flight -= 1;
         if (quit) slot.flags.close_after_send = true;
         return true;
     }
@@ -675,10 +870,11 @@ pub const EpollServer = struct {
         const slot = self.slotPtr(id);
         if (slot.fd < 0) return;
         self.markDirty(id);
-        if (slot.head_seq == slot.next_seq) {
-            slot.next_seq = 0;
+        if (slot.in_flight == 0) {
             slot.head_seq = 0;
-            if (slot.flags.peer_eof and self.pendingOut(slot) == 0) {
+            if ((slot.flags.peer_eof or slot.flags.close_after_send) and
+                self.pendingOut(slot) == 0)
+            {
                 self.markDead(id);
                 return;
             }
@@ -695,7 +891,7 @@ pub const EpollServer = struct {
         // updateInterest unconditionally cost up to 2 epoll_ctl
         // syscalls per cross-core reply.
         if (unblocked or
-            (self.pendingOut(slot) == 0 and slot.interest & sys.EPOLL.OUT != 0))
+            (self.pendingOut(slot) == 0 and slot.flags.interest_write))
         {
             self.updateInterest(id);
         }
@@ -768,8 +964,7 @@ pub const EpollServer = struct {
         shard_hint: ?usize,
     ) ExecOutcome {
         const slot = self.slotPtr(id);
-        const seq = slot.next_seq;
-        slot.next_seq +%= 1;
+        const seq = allocSeq(slot);
         self.scratch_out.clearRetainingCapacity();
         const result = self.store.executeParsed(parsed, &self.scratch_out, shard_hint) catch |err| {
             if (err == error.ActorCrashed) {
@@ -807,8 +1002,7 @@ pub const EpollServer = struct {
     ) ExecOutcome {
         const cluster = self.cluster.?;
         const slot = self.slotPtr(id);
-        const seq = slot.next_seq;
-        slot.next_seq +%= 1;
+        const seq = allocSeq(slot);
         var req = Request{
             .src = self.worker_id,
             .ref = makeRef(id, slot.gen),
@@ -832,7 +1026,7 @@ pub const EpollServer = struct {
             // Owner must be woken before we spin, not at round end.
             self.queueReqSignal(owner);
             self.flushSignals();
-            _ = self.drainIncoming() catch |err| {
+            _ = self.drainIncoming(false) catch |err| {
                 std.debug.print("epoll: cross-core drain failed: {}; exiting\n", .{err});
                 std.process.exit(1);
             };
@@ -875,11 +1069,19 @@ pub const EpollServer = struct {
     /// the pre-reserved scratch_out + pending_resps chunk: an OOM
     /// here must never drop a popped request's reply, which would
     /// freeze that connection's sequence head forever.
-    fn drainRequests(self: *EpollServer) !usize {
-        const cluster = self.cluster orelse return 0;
-        if (cluster.workers <= 1) return 0;
+    const DrainResult = struct {
+        executed: usize = 0,
+        /// A per-peer cap was hit: that ring may still hold work
+        /// (it may also have emptied exactly at the cap; the
+        /// caller's extra pass resolves the false positive).
+        capped: bool = false,
+    };
+
+    fn drainRequests(self: *EpollServer) !DrainResult {
+        const cluster = self.cluster orelse return .{};
+        if (cluster.workers <= 1) return .{};
         const per_peer_cap = @max(128, 4096 / (cluster.workers - 1));
-        var executed: usize = 0;
+        var result = DrainResult{};
         const start = self.rr_src % cluster.workers;
         self.rr_src = (start + 1) % cluster.workers;
         for (0..cluster.workers) |offset| {
@@ -890,7 +1092,7 @@ pub const EpollServer = struct {
             while (peer_done < per_peer_cap) {
                 const req = ring.tryPop() orelse break;
                 peer_done += 1;
-                executed += 1;
+                result.executed += 1;
                 self.scratch_out.clearRetainingCapacity();
                 const parsed = Store.parseCommand(req.line());
                 _ = self.store.executeParsed(
@@ -923,10 +1125,11 @@ pub const EpollServer = struct {
                     try self.flushPendingResps();
                 }
             }
+            if (peer_done >= per_peer_cap) result.capped = true;
         }
         try self.flushPendingResps();
         self.flushSignals();
-        return executed;
+        return result;
     }
 
     /// WAL barrier, then push one chunk of cross-core replies.
@@ -938,16 +1141,6 @@ pub const EpollServer = struct {
         }
         self.pending_resps.clearRetainingCapacity();
         self.flushSignals();
-    }
-
-    fn hasCrossCorePending(self: *EpollServer) bool {
-        const cluster = self.cluster orelse return false;
-        for (0..cluster.workers) |peer| {
-            if (peer == self.worker_id) continue;
-            if (cluster.reqRing(peer, self.worker_id).len() > 0) return true;
-            if (cluster.respRing(peer, self.worker_id).len() > 0) return true;
-        }
-        return false;
     }
 
     fn drainResponses(self: *EpollServer) usize {
@@ -969,26 +1162,60 @@ pub const EpollServer = struct {
         return drained;
     }
 
-    /// Drain cross-core work until the rings are empty and the
-    /// wake flag stays clear (see Cluster.signal for why no
-    /// wakeup can be lost). The exchange-then-drain order is the
+    /// Drain cross-core work until no capped ring and a clear
+    /// wake flag say the rings are empty (see Cluster.signal for
+    /// the sender side). The exchange-then-drain order is the
     /// load-bearing part: clearing the flag with a plain store
     /// after a sender's true->true swap would erase its wakeup.
     /// Bounded passes keep continuous cross-core load from
     /// starving local connections; leftover ring work self-signals
     /// and zeroes the epoll timeout, so a capped drain can never
     /// stall queued requests for the 1000 ms idle timeout.
-    fn drainIncoming(self: *EpollServer) !usize {
+    ///
+    /// Wakeup invariant without ring.len() scans (which bounced
+    /// every ring's head/tail cache lines on every pass):
+    /// drainResponses is uncapped, so a response ring is empty at
+    /// its last tryPop; drainRequests reports `capped` if a
+    /// per-peer cap may have left requests behind. Anything
+    /// pushed after those points is covered by the wake flag:
+    /// the producer's push happens-before its seq_cst flag swap
+    /// in Cluster.signal, so either the swap precedes this pass's
+    /// closing flag load (load sees true, another pass runs and
+    /// its ring drains see the push) or it follows the load (the
+    /// swap sees false, or a peer's swap did, and that sender
+    /// writes the eventfd, waking epoll). A push whose signal is
+    /// still coalesced in the producer's mask is covered by the
+    /// producer flushing signals before it ever waits
+    /// (processReady / drainRequests / ring-full paths). So
+    /// `capped or flag` is a sound local pending test: false
+    /// means empty rings and no wakeup owed.
+    ///
+    /// eventfdDrain runs only when signaled: the flag swap
+    /// returned true, or epoll reported the wake fd
+    /// (`eventfd_signaled`, passed by run()). The second case
+    /// covers a sender whose eventfd write landed after our
+    /// drain of its flag transition: the count stays readable,
+    /// level-triggered epoll reports it on the next wait, and
+    /// that report drains it — skipping the read when neither
+    /// signal fired therefore cannot leave a readable eventfd
+    /// spinning epoll_wait, and saves a read syscall on the
+    /// common unsignaled passes (twice per run() iteration).
+    fn drainIncoming(self: *EpollServer, eventfd_signaled: bool) !usize {
         const cluster = self.cluster orelse return 0;
         var total: usize = 0;
         var passes: usize = 0;
+        var signaled = eventfd_signaled;
         while (passes < 8) : (passes += 1) {
-            _ = cluster.wake_pending[self.worker_id].value.swap(false, .seq_cst);
-            sys.eventfdDrain(cluster.wake_fds[self.worker_id]);
+            const was_pending = cluster.wake_pending[self.worker_id]
+                .value.swap(false, .seq_cst);
+            if (was_pending or signaled) {
+                sys.eventfdDrain(cluster.wake_fds[self.worker_id]);
+            }
+            signaled = false;
             const requests = try self.drainRequests();
             const responses = self.drainResponses();
-            total += requests + responses;
-            self.cross_core_pending = self.hasCrossCorePending();
+            total += requests.executed + responses;
+            self.cross_core_pending = requests.capped;
             if (!self.cross_core_pending and
                 !cluster.wake_pending[self.worker_id].value.load(.seq_cst))
             {
@@ -998,6 +1225,7 @@ pub const EpollServer = struct {
         if (self.cross_core_pending or
             cluster.wake_pending[self.worker_id].value.load(.seq_cst))
         {
+            self.cross_core_pending = true;
             cluster.wake_pending[self.worker_id].value.store(true, .seq_cst);
             sys.eventfdSignal(cluster.wake_fds[self.worker_id]);
         }
@@ -1028,34 +1256,36 @@ pub const EpollServer = struct {
         slot.out_off = 0;
         slot.in_idx = no_buf;
         slot.out_idx = no_buf;
-        slot.interest = 0;
         slot.flags = .{};
-        slot.next_seq = 0;
         slot.head_seq = 0;
+        slot.in_flight = 0;
         return id;
     }
 
     fn markDead(self: *EpollServer, id: u32) void {
         const slot = self.slotPtr(id);
         if (slot.fd < 0) return;
-        sys.epollCtl(self.epoll_fd, sys.EPOLL.CTL_DEL, slot.fd, null) catch {};
+        // Zero-interest connections are already CTL_DELeted (see
+        // updateInterest); only registered fds need the syscall.
+        if (slot.flags.interest_read or slot.flags.interest_write) {
+            sys.epollCtl(self.epoll_fd, sys.EPOLL.CTL_DEL, slot.fd, null) catch {};
+        }
         sys.close(slot.fd);
         slot.fd = -1;
         if (slot.in_idx != no_buf) {
             self.releaseBuf(slot.in_idx);
             slot.in_idx = no_buf;
         }
-        if (slot.out_idx != no_buf) {
+        if (slot.out_idx != no_buf and !isSlabIdx(slot.out_idx)) {
             self.releaseBuf(slot.out_idx);
-            slot.out_idx = no_buf;
         }
+        slot.out_idx = no_buf;
         slot.in_off = 0;
         slot.out_off = 0;
-        slot.interest = 0;
         slot.flags = .{};
-        self.dropHeld(id, slot.head_seq, slot.next_seq);
-        slot.next_seq = 0;
+        self.dropHeld(id, slot.head_seq, nextSeq(slot));
         slot.head_seq = 0;
+        slot.in_flight = 0;
         // OOM here only loses slot reuse (the chunk is freed at
         // deinit); queued references to this slot are already
         // invalidated by fd < 0 and the next generation bump.
@@ -1089,7 +1319,7 @@ pub const EpollServer = struct {
 
     fn acceptReady(self: *EpollServer) void {
         var accepted: usize = 0;
-        while (accepted < max_accepts_per_round) : (accepted += 1) {
+        while (accepted < self.accept_budget) : (accepted += 1) {
             const fd = sys.accept4(
                 self.listen_fd,
                 posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC,
@@ -1120,7 +1350,7 @@ pub const EpollServer = struct {
                 self.markDead(id);
                 continue;
             };
-            slot.interest = event.events;
+            slot.flags.interest_read = true;
         }
     }
 
@@ -1163,31 +1393,58 @@ pub const EpollServer = struct {
     fn updateInterest(self: *EpollServer, id: u32) void {
         const slot = self.slotPtr(id);
         if (slot.fd < 0) return;
-        var events: u32 = 0;
         // RDHUP is registered only while we are actually reading.
         // With reads paused or closing, a half-closed peer would
         // otherwise wake epoll_wait every loop and spin the CPU.
-        if (!slot.flags.read_paused and !slot.flags.close_after_send and
-            !slot.flags.peer_eof and !slot.flags.window_blocked)
-        {
-            events |= sys.EPOLL.IN | sys.EPOLL.RDHUP;
+        const want_read = !slot.flags.read_paused and
+            !slot.flags.close_after_send and !slot.flags.peer_eof and
+            !slot.flags.window_blocked;
+        const want_write = self.pendingOut(slot) > 0;
+        if (want_read == slot.flags.interest_read and
+            want_write == slot.flags.interest_write) return;
+        if (!want_read and !want_write) {
+            // No interest left (peer_eof / window_blocked /
+            // close_after_send with nothing unsent): remove the
+            // fd from epoll instead of MODing it to a zero mask.
+            // EPOLLHUP/ERR are reported regardless of mask, so a
+            // zero-mask registration of a HUPped peer re-wakes
+            // epoll_wait every iteration and spins at 100% CPU
+            // until in-flight replies drain. Deregistered, the
+            // connection simply waits: reply arrival re-adds OUT
+            // via sendDirty, window reopen re-adds IN|RDHUP via
+            // finishSeq, and level-triggered HUP/RDHUP/IN state
+            // is reported afresh on re-ADD, so no EOF is lost.
+            // Half-close flushing is unaffected: pending replies
+            // keep want_write set, so that path never deregisters
+            // until the flush drains.
+            sys.epollCtl(self.epoll_fd, sys.EPOLL.CTL_DEL, slot.fd, null) catch {
+                self.markDead(id);
+                return;
+            };
+            slot.flags.interest_read = false;
+            slot.flags.interest_write = false;
+            return;
         }
-        if (self.pendingOut(slot) > 0) events |= sys.EPOLL.OUT;
-        if (events == slot.interest) return;
+        var events: u32 = 0;
+        if (want_read) events |= sys.EPOLL.IN | sys.EPOLL.RDHUP;
+        if (want_write) events |= sys.EPOLL.OUT;
         var event = sys.EpollEvent{
             .events = events,
             .data = .{ .ptr = makeRef(id, slot.gen) },
         };
-        sys.epollCtl(
-            self.epoll_fd,
-            sys.EPOLL.CTL_MOD,
-            slot.fd,
-            &event,
-        ) catch {
+        // Both interest bits clear means deregistered (above):
+        // re-register with ADD, not MOD.
+        const op: u32 = if (!slot.flags.interest_read and
+            !slot.flags.interest_write)
+            sys.EPOLL.CTL_ADD
+        else
+            sys.EPOLL.CTL_MOD;
+        sys.epollCtl(self.epoll_fd, op, slot.fd, &event) catch {
             self.markDead(id);
             return;
         };
-        slot.interest = events;
+        slot.flags.interest_read = want_read;
+        slot.flags.interest_write = want_write;
     }
 
     // -- request processing --------------------------------------------------
@@ -1203,19 +1460,21 @@ pub const EpollServer = struct {
             // External executor (VM Zig): same durability
             // contract as raw — replies are held until the WAL
             // flush barrier in the run loop.
-            self.ensureOutBuf(slot) catch {
+            const out_buf = self.replyTarget(id) catch {
                 self.markDead(id);
                 return .dead;
             };
-            const out_buf = &self.bufs.items[slot.out_idx].?;
             const outcome = executor.execute(id, line, out_buf) catch {
                 out_buf.appendSlice(self.allocator, "-ERR internal error\n") catch {
+                    self.finalizeReply(id);
                     self.markDead(id);
                     return .dead;
                 };
+                self.finalizeReply(id);
                 self.markDirty(id);
                 return .ok;
             };
+            self.finalizeReply(id);
             if (outcome == .crashed) {
                 _ = self.crashes.fetchAdd(1, .monotonic);
                 std.debug.print(
@@ -1234,7 +1493,11 @@ pub const EpollServer = struct {
         const parsed = Store.parseCommand(line);
         var shard_hint: ?usize = null;
         if (self.cluster != null) {
-            if (parsed.key) |key| {
+            // Invalid arg counts never route cross-core: the
+            // error reply is produced locally (still sequenced
+            // behind in-flight work below for FIFO).
+            if (parsed.args_valid) {
+                if (parsed.key) |key| {
                 const owner = self.store.ownerIndex(key);
                 shard_hint = owner;
                 if (owner != self.worker_id) {
@@ -1251,15 +1514,16 @@ pub const EpollServer = struct {
                         return self.dispatchRemote(id, line, owner);
                     }
                 }
+                }
             }
             if (inFlight(slot) > 0) return self.execLocalSeq(id, parsed, shard_hint);
         }
-        self.ensureOutBuf(slot) catch {
+        const out_buf = self.replyTarget(id) catch {
             self.markDead(id);
             return .dead;
         };
-        const out_buf = &self.bufs.items[slot.out_idx].?;
         const result = self.store.executeParsed(parsed, out_buf, shard_hint) catch |err| {
+            self.finalizeReply(id);
             if (err == error.ActorCrashed) {
                 _ = self.crashes.fetchAdd(1, .monotonic);
                 std.debug.print(
@@ -1270,12 +1534,15 @@ pub const EpollServer = struct {
                 return .dead;
             }
             out_buf.appendSlice(self.allocator, "-ERR internal error\n") catch {
+                self.finalizeReply(id);
                 self.markDead(id);
                 return .dead;
             };
+            self.finalizeReply(id);
             self.markDirty(id);
             return .ok;
         };
+        self.finalizeReply(id);
         self.markDirty(id);
         return if (result == .quit) .quit else .ok;
     }
@@ -1288,20 +1555,11 @@ pub const EpollServer = struct {
                 slot.in_idx = no_buf;
                 slot.in_off = 0;
             }
-            const seq = slot.next_seq;
-            slot.next_seq +%= 1;
+            const seq = allocSeq(slot);
             self.storeReplySlot(id, seq, "-ERR line too long\n", true);
             return;
         }
-        self.ensureOutBuf(slot) catch {
-            self.markDead(id);
-            return;
-        };
-        const out_buf = &self.bufs.items[slot.out_idx].?;
-        out_buf.appendSlice(self.allocator, "-ERR line too long\n") catch {
-            self.markDead(id);
-            return;
-        };
+        if (!self.appendReplyBytes(id, "-ERR line too long\n")) return;
         if (slot.in_idx != no_buf) {
             self.releaseBuf(slot.in_idx);
             slot.in_idx = no_buf;
@@ -1327,15 +1585,17 @@ pub const EpollServer = struct {
         }
     }
 
-    /// Process at most the fairness budget for one connection.
-    /// Returns the number of commands executed.
-    fn processConn(self: *EpollServer, id: u32) usize {
+    /// Process at most `command_cap` commands for one connection
+    /// (the per-connection fairness cap, further bounded by the
+    /// round budget processReady has left). Returns the number
+    /// of commands executed.
+    fn processConn(self: *EpollServer, id: u32, command_cap: usize) usize {
         var commands: usize = 0;
         // Level-triggered epoll re-notifies while data remains, so
         // one recv per visit is enough unless it filled the whole
         // buffer (more may already be queued).
         var may_recv = true;
-        while (commands < max_commands_per_conn_round) {
+        while (commands < command_cap) {
             const slot = self.slotPtr(id);
             if (slot.fd < 0 or slot.flags.close_after_send or
                 slot.flags.peer_eof) break;
@@ -1424,7 +1684,7 @@ pub const EpollServer = struct {
             may_recv = n == self.scratch_in.len;
             var data = self.scratch_in[0..n];
             var quit = false;
-            while (commands < max_commands_per_conn_round) {
+            while (commands < command_cap) {
                 if (self.cluster != null and inFlight(slot) >= seq_window) break;
                 const nl = simd_mod.indexOfNewline(data) orelse break;
                 if (nl > max_line_len) {
@@ -1470,7 +1730,21 @@ pub const EpollServer = struct {
         }
 
         const slot = self.slotPtr(id);
-        if (slot.fd >= 0 and self.pendingOut(slot) > read_pause_bytes and
+        if (slot.fd >= 0 and slot.flags.close_after_send and
+            self.pendingOut(slot) == 0)
+        {
+            // Nothing to flush (e.g. an executor quit with an
+            // empty reply): close now, or deregister while
+            // cross-core replies are still in flight, instead of
+            // leaving IN interest on a connection processReady
+            // will only skip — that spins on IN/RDHUP/HUP.
+            if (inFlight(slot) == 0) {
+                self.markDead(id);
+            } else {
+                self.updateInterest(id);
+            }
+        } else if (slot.fd >= 0 and
+            self.pendingOut(slot) > read_pause_bytes and
             !slot.flags.read_paused)
         {
             slot.flags.read_paused = true;
@@ -1488,10 +1762,25 @@ pub const EpollServer = struct {
     fn processReady(self: *EpollServer) !usize {
         var visits: usize = 0;
         var commands: usize = 0;
+        const round_start_ms: i64 = if (self.round_time_budget_ms > 0)
+            sys.milliNow()
+        else
+            0;
         while (self.ready_head < self.ready_tail and
-            visits < max_conn_visits_per_round and
-            commands < max_commands_per_round)
+            visits < self.round_visit_budget and
+            commands < self.round_command_budget)
         {
+            // Wall-clock round cap (executor mode): checked every
+            // 32 visits (clock read amortized), and only after at least one visit so a slow
+            // connection can never starve the queue entirely. One
+            // visit can overshoot by its per-connection cap; the
+            // accept below and in run() then run before the next
+            // batch, bounding accept latency to about one round.
+            if (visits > 0 and visits % 32 == 0 and self.round_time_budget_ms > 0 and
+                sys.milliNow() - round_start_ms >= self.round_time_budget_ms)
+            {
+                break;
+            }
             const ref = self.ready[self.ready_head & (self.ready.len - 1)];
             self.ready_head += 1;
             // Stale references (slot closed/recycled since queueing)
@@ -1502,7 +1791,11 @@ pub const EpollServer = struct {
             slot.flags.queued = false;
             if (slot.flags.close_after_send or slot.flags.peer_eof) continue;
             visits += 1;
-            commands += self.processConn(id);
+            const cap = @min(
+                max_commands_per_conn_round,
+                self.round_command_budget - commands,
+            );
+            commands += self.processConn(id, cap);
             // Fairness: a connection with more complete lines goes
             // to the tail, behind every other ready connection.
             if (slot.fd >= 0 and !slot.flags.close_after_send and
@@ -1514,6 +1807,11 @@ pub const EpollServer = struct {
         if (self.ready_head == self.ready_tail) {
             self.ready_head = 0;
             self.ready_tail = 0;
+        } else if (!self.accepts_paused) {
+            // Batch full with work still queued: accept before
+            // the next batch so connect bursts cannot overflow
+            // the listen backlog behind a long ready queue.
+            self.acceptReady();
         }
 
         self.flushSignals();
@@ -1534,8 +1832,7 @@ pub const EpollServer = struct {
             while (self.pendingOut(slot) > 0 and
                 sent_total < max_send_per_conn_round)
             {
-                const out_buf = &self.bufs.items[slot.out_idx].?;
-                const pending = out_buf.items[slot.out_off..];
+                const pending = self.pendingSlice(slot);
                 const chunk = pending[0..@min(
                     pending.len,
                     max_send_per_conn_round - sent_total,
@@ -1557,12 +1854,22 @@ pub const EpollServer = struct {
                     self.markDead(id);
                     continue;
                 }
-                // Drained: return the buffer to the pool so an idle
-                // connection retains no heap I/O memory.
-                if (slot.out_idx != no_buf) {
+                // Drained: return a pooled buffer to the pool so
+                // an idle connection retains no heap I/O memory.
+                // A drained slab segment needs no release; the
+                // slab is cleared below.
+                if (slot.out_idx != no_buf and !isSlabIdx(slot.out_idx)) {
                     self.releaseBuf(slot.out_idx);
-                    slot.out_idx = no_buf;
                 }
+                slot.out_idx = no_buf;
+            } else if (isSlabIdx(slot.out_idx)) {
+                // Partial send / WouldBlock / send cap: only the
+                // unsent remainder spills to a pooled buffer, so
+                // the slab can be cleared for the next round.
+                self.spillSlab(id) catch {
+                    self.markDead(id);
+                    continue;
+                };
             } else if (slot.out_off > 64 * 1024) {
                 const out_buf = &self.bufs.items[slot.out_idx].?;
                 const rest = out_buf.items[slot.out_off..];
@@ -1580,6 +1887,22 @@ pub const EpollServer = struct {
             self.updateInterest(id);
         }
         self.dirty.clearRetainingCapacity();
+        // Every slab segment has been sent, spilled, or orphaned
+        // by a dead connection above (see reply_slab invariant):
+        // clear for the next round, dropping freak-peak capacity
+        // instead of pinning it.
+        if (self.reply_slab.capacity > max_slab_retained_bytes) {
+            self.reply_slab.deinit(self.allocator);
+            self.reply_slab = .empty;
+        } else {
+            self.reply_slab.clearRetainingCapacity();
+        }
+        if (self.reply_segs.capacity > max_slab_retained_segs) {
+            self.reply_segs.deinit(self.allocator);
+            self.reply_segs = .empty;
+        } else {
+            self.reply_segs.clearRetainingCapacity();
+        }
     }
 
     pub fn run(self: *EpollServer, port: u16) !void {
@@ -1597,12 +1920,13 @@ pub const EpollServer = struct {
             else
                 1000;
             const n = try sys.epollWait(self.epoll_fd, self.events, timeout_ms);
+            var wake_signaled = false;
             for (self.events[0..n]) |event| {
-                if (event.data.ptr == listen_ref) {
-                    if (!self.accepts_paused) self.acceptReady();
+                if (event.data.ptr == listen_ref) continue; // accepted below
+                if (event.data.ptr == wake_ref) {
+                    wake_signaled = true; // drained below
                     continue;
                 }
-                if (event.data.ptr == wake_ref) continue; // drained below
                 const id = self.validRef(event.data.ptr) orelse continue;
                 // ERR first: masking it behind IN|RDHUP left a
                 // reset connection spinning the loop forever when
@@ -1614,6 +1938,22 @@ pub const EpollServer = struct {
                 if (event.events & sys.EPOLL.OUT != 0) {
                     self.markDirty(id);
                 }
+                // RDHUP (half-close) vs HUP (peer gone): with
+                // IN/RDHUP there may be unread pipelined data
+                // before the FIN, so queue the connection and let
+                // processConn read it, hit EOF, and flush replies
+                // (peerEof) — never shortcut that to a close.
+                // HUP with neither means no unread data is
+                // indicated: record EOF now. peerEof keeps OUT
+                // interest while replies are pending (flush still
+                // happens in sendDirty) and updateInterest
+                // deregisters the fd when nothing is unsent, so
+                // the always-reported HUP cannot spin this loop
+                // while window_blocked/read_paused/in-flight.
+                // queueReady no-ops for window_blocked: interest
+                // is already dropped there, and finishSeq
+                // re-queues/re-registers when the window reopens,
+                // at which point IN/RDHUP/HUP report afresh.
                 if (event.events & (sys.EPOLL.IN | sys.EPOLL.RDHUP) != 0) {
                     self.queueReady(id);
                 } else if (event.events & sys.EPOLL.HUP != 0) {
@@ -1621,13 +1961,20 @@ pub const EpollServer = struct {
                 }
             }
 
+            // Accept every iteration, not only on a listen event
+            // in the batch: with a ready queue keeping the epoll
+            // timeout at 0, a batch can be all connection events
+            // while connects pile into the backlog. One EAGAIN
+            // accept4 when the backlog is empty is the cost.
+            if (!self.accepts_paused) self.acceptReady();
+
             // Cross-core work first (execute peer requests, collect
             // replies), then local connections, then collect again
             // so replies to just-dispatched work are not held a
             // full epoll round when they are already back.
-            _ = try self.drainIncoming();
+            _ = try self.drainIncoming(wake_signaled);
             _ = try self.processReady();
-            _ = try self.drainIncoming();
+            _ = try self.drainIncoming(false);
             self.sendDirty();
         }
     }
@@ -1644,14 +1991,24 @@ pub fn serve(
 }
 
 /// Single epoll loop with an external line executor (VM Zig).
-/// Store/WAL/gossip are the host's, unchanged.
+/// Store/WAL/gossip are the host's, unchanged. Rounds are capped
+/// far below the raw budgets (512 visits / 512 commands / ~2 ms,
+/// 512 accepts): executor commands cost orders of magnitude more
+/// than raw ones, and an uncapped round starved acceptReady
+/// until the listen backlog overflowed at 100k connections.
 pub fn serveWithExecutor(
     allocator: std.mem.Allocator,
     store: *Store,
     port: u16,
     executor: LineExecutor,
 ) !void {
-    var server = try EpollServer.initOptions(allocator, store, port, .{ .executor = executor });
+    var server = try EpollServer.initOptions(allocator, store, port, .{
+        .executor = executor,
+        .round_visit_budget = 512,
+        .round_command_budget = 512,
+        .round_time_budget_ms = 2,
+        .accept_budget = 512,
+    });
     defer server.deinit();
     std.debug.print("listening on 0.0.0.0:{d}\n", .{port});
     try server.run(port);
@@ -1718,6 +2075,6 @@ fn reactorMain(server: *EpollServer, port: u16) void {
     };
 }
 
-test "event_loop: slot is 40 bytes" {
-    try std.testing.expectEqual(@as(usize, 40), @sizeOf(Slot));
+test "event_loop: slot is 32 bytes" {
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(Slot));
 }

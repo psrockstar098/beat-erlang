@@ -13,7 +13,7 @@ fairness via fuel budgets, and hot code swap.
 ```sh
 cd zig && zig build
 ./zig-out/bin/beat-zig --vm --port 5555 --data-dir ./data
-# options: --vm-actors <n>   actor pool size (default 128, max 4096)
+# options: --vm-actors <n>   actor pool size (default 64, max 4096)
 #          --vm-fuel <n>     fuel budget per message (default 1,000,000)
 #          --vm-module <f>   external guest .wasm (default: embedded v1)
 ```
@@ -58,8 +58,14 @@ genuinely common parts both variants import.
   host imports.
 - Actor ABI — imports `env.self_id/log/send/spawn` and
   `env.kv_get/kv_set/kv_del/kv_incr/kv_addset/kv_hasset`;
-  exports `memory`, `init()`, `handle(ptr,len,out,out_cap)`,
-  `msg_buf()`, `out_buf()`.
+  exports `memory`, `init()`, `handle(ptr,len,out,out_cap) -> i64`
+  (bits 0-31 reply length, bit 32 quit, reserved bits must be
+  zero; violations restart the actor, never panic the host),
+  `msg_buf()`, `out_buf()`. `kv_incr` returns a status and
+  writes the i64 result through an out pointer, so a legit -1
+  cannot collide with the error code. Export signatures are
+  validated at spawn; old-ABI external modules are rejected
+  cleanly instead of mis-marshalled.
 - Supervision is one-for-one: a trap (CRASH) or fuel exhaustion
   (SPIN) restarts that actor as a fresh instance of the current
   module — state resets, mailbox drops, other actors and
@@ -86,7 +92,7 @@ genuinely common parts both variants import.
   carries at least a 64 KiB linear memory (the embedded guest
   declares more), so 50k instances would need gigabytes.
   Connections pin round-robin onto a bounded pool
-  (`--vm-actors`, default 128); per-connection FIFO holds
+  (`--vm-actors`, default 64); per-connection FIFO holds
   because dispatch is synchronous in the epoll loop. Spawned
   actors are real extra instances up to 4096.
 - **Binary size**: ~23.6 MB vs ~5.8 MB raw (zwasm runtime +
