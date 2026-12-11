@@ -1,0 +1,227 @@
+//! Lock-free queues (hand-built).
+//!
+//! * `MpmcQueue(T)` — bounded multi-producer / multi-consumer ring in the
+//!   style of Dmitry Vyukov's bounded MPMC queue: each slot carries a
+//!   sequence number, producers claim slots with an atomic fetch-add on
+//!   `enqueue_pos`, consumers claim with `dequeue_pos`. No locks anywhere.
+//! * `SpscRing(T)` — bounded single-producer / single-consumer ring with
+//!   plain atomic head/tail indices.
+//!
+//! Both are used by the actor mailboxes (MPSC in practice) and the
+//! scheduler's per-worker deques use them for cross-thread handoff.
+
+const std = @import("std");
+const testing = std.testing;
+
+/// Bounded MPMC queue. Capacity must be a power of two.
+pub fn MpmcQueue(comptime T: type) type {
+    return struct {
+        const Self = @This();
+
+        const Cell = struct {
+            sequence: std.atomic.Value(usize),
+            data: T = undefined,
+        };
+
+        cells: []Cell,
+        mask: usize,
+        enqueue_pos: std.atomic.Value(usize) = .init(0),
+        dequeue_pos: std.atomic.Value(usize) = .init(0),
+        allocator: std.mem.Allocator,
+
+        pub fn init(allocator: std.mem.Allocator, cap: usize) !Self {
+            std.debug.assert(cap > 0 and (cap & (cap - 1)) == 0);
+            const cells = try allocator.alloc(Cell, cap);
+            for (cells, 0..) |*cell, i| {
+                cell.sequence = std.atomic.Value(usize).init(i);
+            }
+            return .{
+                .cells = cells,
+                .mask = cap - 1,
+                .allocator = allocator,
+            };
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.allocator.free(self.cells);
+        }
+
+        pub fn capacity(self: *const Self) usize {
+            return self.cells.len;
+        }
+
+        /// Non-blocking push. Returns false when the queue is full.
+        pub fn tryPush(self: *Self, value: T) bool {
+            var pos = self.enqueue_pos.load(.monotonic);
+            while (true) {
+                const cell = &self.cells[pos & self.mask];
+                const seq = cell.sequence.load(.acquire);
+                const diff: isize = @as(isize, @intCast(seq)) - @as(isize, @intCast(pos));
+                if (diff == 0) {
+                    if (self.enqueue_pos.cmpxchgWeak(pos, pos + 1, .monotonic, .monotonic)) |actual| {
+                        pos = actual;
+                        continue;
+                    }
+                    cell.data = value;
+                    cell.sequence.store(pos + 1, .release);
+                    return true;
+                }
+                if (diff < 0) return false; // full
+                pos = self.enqueue_pos.load(.monotonic);
+            }
+        }
+
+        /// Non-blocking pop. Returns null when the queue is empty.
+        pub fn tryPop(self: *Self) ?T {
+            var pos = self.dequeue_pos.load(.monotonic);
+            while (true) {
+                const cell = &self.cells[pos & self.mask];
+                const seq = cell.sequence.load(.acquire);
+                const diff: isize = @as(isize, @intCast(seq)) - @as(isize, @intCast(pos + 1));
+                if (diff == 0) {
+                    if (self.dequeue_pos.cmpxchgWeak(pos, pos + 1, .monotonic, .monotonic)) |actual| {
+                        pos = actual;
+                        continue;
+                    }
+                    const value = cell.data;
+                    cell.sequence.store(pos + self.mask + 1, .release);
+                    return value;
+                }
+                if (diff < 0) return null; // empty
+                pos = self.dequeue_pos.load(.monotonic);
+            }
+        }
+
+        pub fn approxLen(self: *const Self) usize {
+            const e = self.enqueue_pos.load(.monotonic);
+            const d = self.dequeue_pos.load(.monotonic);
+            return e -| d;
+        }
+    };
+}
+
+/// Bounded SPSC ring. Capacity must be a power of two.
+pub fn SpscRing(comptime T: type) type {
+    return struct {
+        const Self = @This();
+
+        slots: []T,
+        mask: usize,
+        head: std.atomic.Value(usize) = .init(0), // consumer reads here
+        tail: std.atomic.Value(usize) = .init(0), // producer writes here
+        allocator: std.mem.Allocator,
+
+        pub fn init(allocator: std.mem.Allocator, cap: usize) !Self {
+            std.debug.assert(cap > 0 and (cap & (cap - 1)) == 0);
+            return .{
+                .slots = try allocator.alloc(T, cap),
+                .mask = cap - 1,
+                .allocator = allocator,
+            };
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.allocator.free(self.slots);
+        }
+
+        pub fn tryPush(self: *Self, value: T) bool {
+            const tail = self.tail.load(.monotonic);
+            const head = self.head.load(.acquire);
+            if (tail - head >= self.slots.len) return false; // full
+            self.slots[tail & self.mask] = value;
+            self.tail.store(tail + 1, .release);
+            return true;
+        }
+
+        pub fn tryPop(self: *Self) ?T {
+            const head = self.head.load(.monotonic);
+            const tail = self.tail.load(.acquire);
+            if (head == tail) return null; // empty
+            const value = self.slots[head & self.mask];
+            self.head.store(head + 1, .release);
+            return value;
+        }
+
+        pub fn len(self: *const Self) usize {
+            return self.tail.load(.monotonic) - self.head.load(.monotonic);
+        }
+    };
+}
+
+test "mpmc queue: single producer/consumer round trip" {
+    var q = try MpmcQueue(u32).init(testing.allocator, 64);
+    defer q.deinit();
+    try testing.expect(q.tryPop() == null);
+    try testing.expect(q.tryPush(1));
+    try testing.expect(q.tryPush(2));
+    try testing.expectEqual(@as(?u32, 1), q.tryPop());
+    try testing.expectEqual(@as(?u32, 2), q.tryPop());
+    try testing.expect(q.tryPop() == null);
+}
+
+test "mpmc queue: full then drains" {
+    var q = try MpmcQueue(u32).init(testing.allocator, 4);
+    defer q.deinit();
+    try testing.expect(q.tryPush(10));
+    try testing.expect(q.tryPush(11));
+    try testing.expect(q.tryPush(12));
+    try testing.expect(q.tryPush(13));
+    try testing.expect(!q.tryPush(14)); // full
+    try testing.expectEqual(@as(?u32, 10), q.tryPop());
+    try testing.expect(q.tryPush(14));
+}
+
+test "mpmc queue: multi-producer push, single-consumer drain" {
+    const producers = 4;
+    const per_producer = 1000;
+    var q = try MpmcQueue(u32).init(testing.allocator, 1024);
+    defer q.deinit();
+
+    const Ctx = struct {
+        queue: *MpmcQueue(u32),
+        base: u32,
+        fn run(ctx: *@This()) void {
+            var i: u32 = 0;
+            while (i < per_producer) : (i += 1) {
+                // spin until there is room; the queue is bounded
+                while (!ctx.queue.tryPush(ctx.base + i)) {
+                    std.Thread.yield() catch {};
+                }
+            }
+        }
+    };
+
+    var ctxs: [producers]Ctx = undefined;
+    var threads: [producers]std.Thread = undefined;
+    for (0..producers) |i| {
+        ctxs[i] = .{ .queue = &q, .base = @as(u32, @intCast(i * per_producer)) };
+        threads[i] = try std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]});
+    }
+    var seen = std.AutoHashMap(u32, void).init(testing.allocator);
+    defer seen.deinit();
+    var drained: usize = 0;
+    while (drained < producers * per_producer) {
+        if (q.tryPop()) |v| {
+            try seen.put(v, {});
+            drained += 1;
+        } else {
+            std.Thread.yield() catch {};
+        }
+    }
+    for (threads) |t| t.join();
+    try testing.expectEqual(producers * per_producer, seen.count());
+}
+
+test "spsc ring: round trip and wraparound" {
+    var r = try SpscRing(u64).init(testing.allocator, 8);
+    defer r.deinit();
+    for (0..100) |i| {
+        try testing.expect(r.tryPush(@as(u64, @intCast(i))));
+        try testing.expectEqual(@as(?u64, @intCast(i)), r.tryPop());
+    }
+    try testing.expect(r.tryPop() == null);
+    // fill to capacity
+    for (0..8) |i| try testing.expect(r.tryPush(@as(u64, @intCast(i))));
+    try testing.expect(!r.tryPush(99));
+    try testing.expectEqual(@as(usize, 8), r.len());
+}

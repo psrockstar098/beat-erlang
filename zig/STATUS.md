@@ -1,0 +1,206 @@
+# STATUS.md — beat-erlang Zig side
+
+Last verified: **2026-12-11 ~04:15 GMT**, Zig 0.17.1, Ubuntu 24.04, 4 CPUs,
+~900 MB free RAM, single NUMA node, no GPU.
+
+Everything below is what was actually run. Nothing is claimed from
+code-reading alone.
+
+## Verdict
+
+- `zig build -j2` — **passes** (binary `zig-out/bin/beat-zig`, 18,020,258 bytes).
+- Unit tests (direct `zig test` invocation) — **30/30 pass, 0 fail, 0 skip**
+  (run 9, `/tmp/test-run9.log`, `TEST EXIT: 0`).
+- Live smoke test `zig/smoke-test.py` — **30/30 checks pass**
+  (`ALL SMOKE TESTS PASSED`, final run 2026-12-11 ~04:15 GMT).
+- `zig build test -j2` (the build-system test step) — **hangs in this
+  environment** (test runner `--listen=-` server mode; repeatedly
+  backgrounded past 120 s with zero output). This is environmental, not a
+  test failure: the same test binary run directly finishes in ~7 s.
+  Use the direct command in "Verify commands" below.
+
+## Verify commands
+
+Build:
+
+```sh
+cd zig && ~/.local/bin/zig build -j2
+```
+
+Tests (direct invocation — the reliable path here; the `.zig-cache/o/<hash>`
+segments are cache-derived and may change after a clean rebuild, re-derive
+them from the `zig build` command line if stale):
+
+```sh
+cd zig && ~/.local/bin/zig test \
+  --dep build_options --dep c_openssl --dep c_lsm --dep c_ngtcp2 --dep c_dpdk \
+  -Mroot=src/root.zig \
+  -Mbuild_options=.zig-cache/o/8ef3041debaa59e1ddb21c9077d14e8e/options.zig \
+  -Mc_openssl=.zig-cache/o/163b19b62a72ef2892ef6b929210d516/c_openssl.zig \
+  -Mc_lsm=.zig-cache/o/fe530fc56a4698858821aded29bed6b8/c_rocksdb.zig \
+  -Mc_ngtcp2=.zig-cache/o/7472af429e0798785f6ea8129effef78/c_ngtcp2.zig \
+  -Mc_dpdk=.zig-cache/o/d3fdc11c10103d562113826959edebd7/c_dpdk.zig \
+  -lssl -lcrypto -lrocksdb -lngtcp2 -lrte_eal -lc --cache-dir .zig-cache -j2
+```
+
+Live smoke test (protocol, CRASH isolation, SIGKILL durability, two-node
+replication, `--no-uring`, mTLS with and without a client cert):
+
+```sh
+cd zig && python3 smoke-test.py
+```
+
+## Test results (run 9, 2026-12-11)
+
+30 tests, all pass:
+
+| # | Test | Result |
+|---|------|--------|
+| 1 | root test_0 | OK |
+| 2 | actor: send, handle, mailbox full | OK |
+| 3 | actor: crash kills only that actor | OK |
+| 4 | sys.mutex: heavy contention does not lose a wake | OK |
+| 5 | supervisor: crash is observed | OK |
+| 6 | supervisor: restart factory is invoked on crash (`supervisor: restarted actor 77 (victim)`) | OK |
+| 7 | scheduler: all tasks run and stealing happens | OK |
+| 8–10 | lockfree MPMC queue (round trip / full then drains / multi-producer drain) | OK |
+| 11 | lockfree SPSC ring: round trip and wraparound | OK |
+| 12 | wal: append, kill-simulated reopen, replay | OK |
+| 13 | wal: torn tail is ignored, not replayed | OK |
+| 14 | snapshot: save, load, digest check | OK |
+| 15 | kv: protocol round trip in-memory | OK |
+| 16 | kv: wal replay restores state | OK |
+| 17 | lsm: backend status is honest — `lsm backend: rocksdb (available=true)` | OK |
+| 18–20 | crdt G-Counter (concurrent merge / serialize round trip), OR-Set add/merge/add-wins | OK |
+| 21 | gossip: two nodes replicate a write within 5s | OK |
+| 22–24 | simd hash matches scalar; keysEqual exact; OpenSSL SHA-256 known vector | OK |
+| 25 | numa: detects topology — `NUMA: 1 node(s) detected (node0: 4 cpus); single-node machine, mbind is a no-op` | OK |
+| 26 | tls: mTLS handshake, PING, and rejection without a client cert | OK |
+| 27 | quic: status is honest — `QUIC: EXPERIMENTAL — ngtcp2 linked, but the QUIC TLS crypto backend (ngtcp2_crypto_ossl) is not packaged for Ubuntu 24.04, so handshakes cannot complete; TCP fallback in use` | OK |
+| 28 | dpdk: status is honest — `EAL: Detected CPU lcores: 4` … `EAL: FATAL: Cannot init VFIO` → `dpdk: rte_eal_init failed (expected on this VM: no hugepages/NIC)` | OK |
+| 29 | ebpf: status is honest | OK |
+| 30 | gpu: status is honest | OK |
+
+## Smoke test results (final run, 2026-12-11 ~04:15 GMT)
+
+All 30 checks passed:
+
+```
+PASS: PING -> +PONG
+PASS: SET k1 hello -> +OK
+PASS: GET k1 -> $hello
+PASS: GET missing -> $-1
+PASS: INCR ctr -> :1
+PASS: INCR ctr -> :2
+PASS: ADDSET s m1 -> +OK
+PASS: HASSET s m1 -> :1
+PASS: HASSET s m2 -> :0
+PASS: DEL k1 -> :1
+PASS: GET k1 after DEL -> $-1
+PASS: BOGUS x -> -ERR
+PASS: SET onlyone -> -ERR
+PASS: second connection PING -> +PONG
+PASS: CRASH closes only its own connection
+PASS: server still serves the first connection after CRASH
+PASS: GET durable after SIGKILL restart -> $yes
+PASS: GET durable-ctr after SIGKILL restart -> $1
+PASS: PING after restart -> +PONG
+PASS: write SET repl-key on node A -> +OK
+PASS: INCR repl-ctr on A -> :1
+PASS: ADDSET on A -> +OK
+PASS: read repl-key on node B within 5s -> $repl-val
+PASS: read repl-ctr on B -> $1
+PASS: HASSET repl-set on B -> :1
+PASS: --no-uring PING -> +PONG
+PASS: --no-uring SET -> +OK
+PASS: --no-uring GET -> $u
+PASS: mTLS with client cert: PING -> +PONG
+PASS: mTLS without client cert: no +PONG (handshake rejected)
+ALL SMOKE TESTS PASSED
+```
+
+Server startup log (plain TCP path, verbatim):
+
+```
+NUMA: 1 node(s) detected (node0: 4 cpus); single-node machine, mbind is a no-op
+lsm backend: rocksdb (available=true)
+QUIC: EXPERIMENTAL — ngtcp2 linked, but the QUIC TLS crypto backend (ngtcp2_crypto_ossl) is not packaged for Ubuntu 24.04, so handshakes cannot complete; TCP fallback in use
+DPDK: WIRED, NOT RUNNABLE HERE — EAL may init with --no-huge/--no-pci, but there is no DPDK-bound NIC, so no packet I/O is possible; kernel stack in use
+eBPF/XDP: PLANNED — no program or loader; needs CAP_BPF + an XDP-capable NIC, neither available on this VM
+GPU: PLANNED — no GPU on this VM, no CUDA/HIP runtime; CPU @Vector SIMD in simd.zig is the real vector path
+beat-zig: WAL replay: 0 records applied
+beat-zig: io_uring unavailable (error.PermissionDenied); falling back to threaded server
+net: threaded std.Io path active
+listening on 0.0.0.0:5555
+```
+
+## Per-module status
+
+| Module | Kind | State |
+|---|---|---|
+| `actor.zig` — actor runtime | hand-built | Implemented + tested. Bounded mailbox (256), spawn/send/link/monitor, crash = only that actor dies. |
+| `supervisor.zig` — supervision trees | hand-built | Implemented + tested. Restartable factories; crash observed and replacement spawned. |
+| `scheduler.zig` — work-stealing scheduler | hand-built | Implemented + tested. Per-worker deques; thieves steal half from the front; 400-task test proves steals > 0. |
+| `lockfree.zig` — MPMC queue + SPSC ring | hand-built | Implemented + tested. Vyukov-style bounded MPMC; multi-producer/single-consumer drain test. |
+| `net.zig` — threaded TCP server | hand-built | Implemented + tested live. **This is the live serving path on this VM.** |
+| `uring.zig` — io_uring loop | hand-built | Code-complete, **NOT runnable on this VM**. `IoUring.init` returns `error.PermissionDenied` (sandbox/seccomp blocks `io_uring_setup`; proven directly: the syscall returns -1 EPERM even though `/proc/sys/kernel/io_uring_disabled` = 0). Server falls back to `net.zig` at runtime and logs which path is active. The io_uring loop has never been proven live anywhere. |
+| `wal.zig` — append-only WAL, fsync, replay | hand-built | Implemented + tested live. SIGKILL restart restores values (smoke test). Torn tail is ignored on replay. |
+| `snapshot.zig` — snapshots | hand-built | Implemented + tested. `SNAP1` format, SHA-256 digest header, atomic rename; bad digest refused. |
+| `kv.zig` — KV store | hand-built | Implemented + tested live. Full wire protocol. INCR records carry the absolute per-node value, so replay and duplicate gossip delivery are idempotent (max-merge, never double-count). |
+| `lsm.zig` — LSM storage | C/asm-library-backed (RocksDB 8.9.1 via C API) | Implemented + tested. `rocksdb/c.h` + `librocksdb` present; build probes and links it; `lsm backend: rocksdb (available=true)` in test and live logs. KV store writes through to RocksDB. Compaction/memtable/SSTables live inside RocksDB. Falls back to WAL+memory if RocksDB open fails. LevelDB probed as second choice, not installed. |
+| `crdt.zig` — G-Counter + OR-Set | hand-built | Implemented + tested. Merge = per-entry max (counter), tag union with add-wins (set). |
+| `gossip.zig` — SWIM-lite + replication | hand-built | Implemented + tested live. UDP SWIM-lite (ping/ack, suspect >3 s, dead >8 s) **plus a TCP fallback that is what actually replicates on this VM**: UDP `sendto` returns EPERM even to 127.0.0.1 (proven 2026-12-11), so `sendTo` falls back to short TCP connections on the same gossip port (TCP port + 1000). Two-node replication verified live (SET/INCR/ADDSET arrive within 5 s). |
+| `simd.zig` — vectorized hashing/comparison | hand-built @Vector + C/asm-library-backed (OpenSSL EVP SHA-256) | Implemented + tested. @Vector 4-lane FNV-1a hash used by the WAL checksum hot path; test proves it matches the scalar reference. SHA-256 is OpenSSL EVP (assembly-backed), known-vector test for "abc". Labelled exactly as that — @Vector is hand-built SIMD, not an "asm library". |
+| `numa.zig` — NUMA allocator | hand-built | Implemented + tested. Parses `/sys/devices/system/node/online`; `mbind` via syscall when a node is requested; falls back to the page allocator with a log. This VM: 1 node, reported honestly. |
+| `tls.zig` — mTLS | C/asm-library-backed (OpenSSL 3.0) | Implemented + tested live. Real mTLS: server loads cert chain + key, verifies key match, loads CA, `SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT`. Verified live with `openssl s_client`: cert client gets `+PONG`; cert-less client is rejected at `SSL_accept` (`peer did not return a certificate`) and never reaches the protocol. |
+| `quic.zig` — QUIC transport | C-library-backed scaffold (ngtcp2 0.12.1), EXPERIMENTAL | libngtcp2 is present and linked (`ngtcp2_cid_init` proven live in the test). **Handshakes cannot complete here**: Ubuntu 24.04 ships no `libngtcp2-crypto-ossl-dev`, and OpenSSL 3.0 has no QUIC TLS APIs (those live in the quictls fork, not installed). TCP fallback is the live path. |
+| `dpdk.zig` — DPDK | C-library-backed (DPDK 24, `rte_eal`) | Wired to the real API and called live: `rte_eal_init` runs in the test and fails with `EAL: FATAL: Cannot init VFIO` (expected — no hugepages, no bound NIC). **Not runnable on this VM**; no packet I/O is possible here. There is no single `libdpdk`; the link is `rte_eal`, whose DT_NEEDED entries pull the rest. |
+| `ebpf.zig` — eBPF/XDP | PLANNED only | Interface + design doc + honest status. No program or loader; needs CAP_BPF + an XDP-capable NIC, neither available here. |
+| `gpu.zig` — GPU offload | PLANNED only | Interface + design doc + honest status. No GPU on this VM, no CUDA/HIP runtime. |
+| `sys.zig` — raw-syscall wrappers | hand-built | Implemented. Needed because Zig 0.17 removed most of `std.posix` socket/file calls and `std.fs`. Includes the futex-based `Mutex` (lost-wake fix: `unlock` wakes whenever the previous state was non-zero). |
+
+## Things that failed during this session (and what was done)
+
+- **io_uring blocked by the sandbox.** `IoUring.init` → `error.PermissionDenied`
+  despite `/proc/sys/kernel/io_uring_disabled` = 0. Proven with a direct
+  `io_uring_setup` syscall returning -1 EPERM. Fallback to the threaded
+  server is the live path; the io_uring loop is unproven live.
+- **UDP blocked on this VM.** `sendto` → EPERM even to loopback. Gossip
+  gained a TCP fallback on the same port; that is what replicates live.
+- **`takeDelimiterExclusive('\n')` in Zig 0.17.1 leaves the `\n` in the
+  stream** (it tosses only the content length), so the second command on a
+  connection read as `""` forever and flooded `-ERR empty command`.
+  Fixed in `net.zig` by using `takeDelimiterInclusive('\n')` and stripping
+  the delimiter by hand; verified by the passing smoke test.
+- **`zig build test` hangs** in this environment (test-runner listen mode);
+  direct `zig test` is the reliable verify path.
+- **DPDK translate-c gap:** `rte_version()` lives in `rte_version.h`, not
+  `rte_eal.h`; `src/c/c_dpdk.h` now includes both.
+- **First smoke run left a stray server** (the script exited on FAIL without
+  cleanup) and a **second smoke run deleted its own WAL** on restart
+  (`start_server` wiped the data dir). Both were test-harness bugs, not
+  server bugs; fixed in `smoke-test.py` (tracked servers + `finally`
+  cleanup + preflight kill of stale listeners + `wipe=False` on restart).
+- **Lost-wake in `sys.Mutex`, lost task in `scheduler.stealHalf`,
+  shutdown dropping queued work, double-frees in the kv tests** — all found
+  by the test suite during this session and fixed; regression tests added
+  (mutex heavy-contention test: 8 threads × 2000 cycles = 16,000 increments,
+  asserted exactly).
+- **`erlang-ssl` half-installed** blocked the first apt installs of
+  `librocksdb-dev` / `libngtcp2-dev` / `libdpdk-dev` (unmet dependencies);
+  fixed with `apt-get install -y --fix-broken`, after which all three
+  libraries installed and their headers verified present.
+
+## Known limits / open items
+
+- io_uring path never proven live (blocked on this VM); benchmark claims
+  about io_uring rest on code + fallback, not a live run.
+- QUIC handshake blocked (no crypto backend package for Ubuntu 24.04).
+- DPDK cannot do packet I/O here (no hugepages / bound NIC).
+- `zig build test` hangs here; use the direct `zig test` command above.
+- mTLS server leak note: on a fatal startup error (e.g. bind failure) the
+  debug allocator reports a small leak of the duped TLS path strings
+  (`main.zig` parseArgs) — cosmetic, error path only, no leak on the
+  running path.
+- No benchmark numbers yet — this build is the program; benchmarking
+  Erlang vs Zig is the parent's next step.

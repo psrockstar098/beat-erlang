@@ -1,0 +1,326 @@
+//! Minimal raw-syscall socket wrappers for Linux.
+//!
+//! Zig 0.17 moved the socket API out of `std.posix` (which now only
+//! keeps a few calls) and removed `std.posix.close` and
+//! `std.posix.sockaddr_in` entirely. The portable path uses
+//! `std.Io.net` (see net.zig); these thin wrappers over
+//! `std.os.linux` syscalls serve the gossip UDP socket, the io_uring
+//! listen socket, the TLS listener and the QUIC UDP socket, which all
+//! need raw file descriptors.
+
+const std = @import("std");
+const posix = std.posix;
+const linux = std.os.linux;
+
+pub const fd_t = linux.fd_t;
+
+/// IPv4 socket address (sin_family, sin_port, sin_addr, sin_zero).
+pub const SockaddrIn = extern struct {
+    family: u16,
+    port: u16,
+    addr: u32,
+    zero: [8]u8,
+};
+
+pub fn ipv4Any(port: u16) SockaddrIn {
+    return .{
+        .family = posix.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = 0,
+        .zero = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
+}
+
+pub fn ipv4Loopback(port: u16) SockaddrIn {
+    return .{
+        .family = posix.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+        .zero = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
+}
+
+/// Map a raw syscall errno to a proper error. `posix.unexpectedErrno`
+/// prints a stack trace and returns `error.Unexpected` for anything it
+/// does not know — far too noisy for best-effort paths like UDP gossip,
+/// where EPERM is a routine "this host blocks UDP" signal.
+fn checked(ret: usize) !usize {
+    const err = linux.errno(ret);
+    if (err == .SUCCESS) return ret;
+    return switch (err) {
+        .PERM, .ACCES => error.PermissionDenied,
+        .AGAIN => error.WouldBlock,
+        .INTR => error.Interrupted,
+        .PIPE => error.BrokenPipe,
+        .CONNRESET => error.ConnectionResetByPeer,
+        .CONNREFUSED => error.ConnectionRefused,
+        .CONNABORTED => error.ConnectionAborted,
+        .NOTCONN => error.NotConnected,
+        .ISCONN => error.AlreadyConnected,
+        .ADDRINUSE => error.AddressInUse,
+        .ADDRNOTAVAIL => error.AddressNotAvailable,
+        .NETUNREACH => error.NetworkUnreachable,
+        .HOSTUNREACH => error.HostUnreachable,
+        .TIMEDOUT => error.TimedOut,
+        .INVAL => error.InvalidArgument,
+        .MSGSIZE => error.MessageTooLarge,
+        .NOBUFS, .NOMEM => error.SystemResources,
+        .NOENT => error.FileNotFound,
+        .EXIST => error.PathAlreadyExists,
+        .ISDIR => error.IsDir,
+        .NOTDIR => error.NotDir,
+        .BADF => error.InvalidFd,
+        else => posix.unexpectedErrno(err),
+    };
+}
+
+pub fn socket(domain: u32, stype: u32, protocol: u32) !fd_t {
+    return @intCast(try checked(linux.socket(domain, stype, protocol)));
+}
+
+pub fn close(fd: fd_t) void {
+    _ = linux.close(fd);
+}
+
+pub fn bind(fd: fd_t, addr: *const posix.sockaddr, len: posix.socklen_t) !void {
+    _ = try checked(linux.bind(fd, addr, len));
+}
+
+pub fn listen(fd: fd_t, backlog: u32) !void {
+    _ = try checked(linux.listen(fd, backlog));
+}
+
+pub fn accept(fd: fd_t, addr: ?*posix.sockaddr, len: ?*posix.socklen_t) !fd_t {
+    return @intCast(try checked(linux.accept(fd, addr, len)));
+}
+
+pub fn connect(fd: fd_t, addr: *const posix.sockaddr, len: posix.socklen_t) !void {
+    _ = try checked(linux.connect(fd, addr, len));
+}
+
+pub fn send(fd: fd_t, buf: []const u8, flags: u32) !usize {
+    return checked(linux.sendto(fd, buf.ptr, buf.len, flags, null, 0));
+}
+
+pub fn recv(fd: fd_t, buf: []u8, flags: u32) !usize {
+    return checked(linux.recvfrom(fd, buf.ptr, buf.len, flags, null, null));
+}
+
+pub fn sendto(fd: fd_t, buf: []const u8, flags: u32, addr: *const posix.sockaddr, len: posix.socklen_t) !usize {
+    return checked(linux.sendto(fd, buf.ptr, buf.len, flags, addr, len));
+}
+
+pub fn recvfrom(fd: fd_t, buf: []u8, flags: u32, addr: *posix.sockaddr, len: *posix.socklen_t) !usize {
+    return checked(linux.recvfrom(fd, buf.ptr, buf.len, flags, addr, len));
+}
+
+pub const ShutdownHow = enum(i32) { rd = 0, wr = 1, rdwr = 2 };
+
+pub fn shutdown(fd: fd_t, how: ShutdownHow) !void {
+    _ = try checked(linux.shutdown(fd, @intFromEnum(how)));
+}
+
+/// Monotonic wall clock in milliseconds (clock_gettime MONOTONIC).
+/// Zig 0.17 removed `std.time.milliTimestamp`.
+pub fn milliNow() i64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(linux.CLOCK.MONOTONIC, &ts);
+    return ts.sec * 1000 + @divTrunc(ts.nsec, 1_000_000);
+}
+
+/// Sleep for `ns` nanoseconds (raw nanosleep syscall). Zig 0.17 removed
+/// `std.Thread.sleep`; the std replacement needs an Io instance, which
+/// plain worker threads do not have.
+pub fn sleepNs(ns: u64) void {
+    const ts = linux.timespec{
+        .sec = @intCast(ns / std.time.ns_per_s),
+        .nsec = @intCast(ns % std.time.ns_per_s),
+    };
+    _ = linux.nanosleep(&ts, null);
+}
+
+/// Zero-terminated duplicate (Allocator.dupeZ was removed in Zig 0.17).
+pub fn dupeZ(allocator: std.mem.Allocator, text: []const u8) ![:0]u8 {
+    const buf = try allocator.alloc(u8, text.len + 1);
+    @memcpy(buf[0..text.len], text);
+    buf[text.len] = 0;
+    return buf[0..text.len :0];
+}
+
+/// A plain blocking mutex (futex-based). Zig 0.17 removed
+/// `std.Thread.Mutex`; the only std mutex left is `std.Io.Mutex`,
+/// which needs an Io instance — useless for the store, scheduler and
+/// gossip, which run on plain threads. So: a small correct futex
+/// mutex. State: 0 = unlocked, 1 = locked, 2 = locked + contended.
+///
+/// CORRECTNESS NOTE (lost-wake trap): a waiter can be asleep inside
+/// futex WAIT while the state is 1 — it went to sleep when the state
+/// was 2, another thread woke, acquired (0 -> 1), and now holds the
+/// lock while this waiter still sleeps. So `unlock` CANNOT skip the
+/// wake when the previous state was 1: it wakes whenever the previous
+/// state was non-zero. That costs one futex WAKE syscall per unlock
+/// (a no-op when nobody waits), which is the price of correctness
+/// here. A wake-free fast path would need a waiter count, which this
+/// v1 deliberately avoids.
+pub const Mutex = struct {
+    state: std.atomic.Value(u32) = .init(0),
+
+    pub fn lock(self: *Mutex) void {
+        // Fast path.
+        if (self.state.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) return;
+        // Slow path: mark contended, then sleep on the futex until the
+        // state changes. The futex checks the value, so a wake that
+        // arrives before we sleep is not lost.
+        while (true) {
+            if (self.state.load(.monotonic) == 0) {
+                if (self.state.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) return;
+                continue;
+            }
+            _ = self.state.cmpxchgStrong(1, 2, .monotonic, .monotonic);
+            _ = linux.futex_4arg(@ptrCast(&self.state), .{ .cmd = .WAIT, .private = true }, 2, null);
+        }
+    }
+
+    pub fn unlock(self: *Mutex) void {
+        const prev = self.state.swap(0, .release);
+        // See the note above: a waiter may be asleep even when the
+        // previous state was 1, so wake on any non-zero previous state.
+        if (prev != 0) {
+            _ = linux.futex_3arg(@ptrCast(&self.state), .{ .cmd = .WAKE, .private = true }, 1);
+        }
+    }
+};
+
+/// Read a whole small file (sysfs, /proc) into an owned buffer.
+pub fn readFile(allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) ![]u8 {
+    const fd = try posix.openat(posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY }, 0);
+    defer _ = linux.close(fd);
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(allocator);
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        const n = try posix.read(fd, &chunk);
+        if (n == 0) break;
+        try list.appendSlice(allocator, chunk[0..n]);
+        if (list.items.len > max_bytes) return error.FileTooLarge;
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+/// Minimal file handle over raw Linux syscalls (Zig 0.17 has no
+/// std.fs file API without an Io instance).
+pub const File = struct {
+    fd: fd_t,
+
+    /// Open for read+write, creating if needed, positioned at the end
+    /// (WAL mode: append, but readable for replay).
+    pub fn openAppend(path: []const u8) !File {
+        const fd = try posix.openat(posix.AT.FDCWD, path, .{ .ACCMODE = .RDWR, .CREAT = true, .APPEND = true }, 0o644);
+        return .{ .fd = fd };
+    }
+
+    pub fn openRead(path: []const u8) !File {
+        const fd = try posix.openat(posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY }, 0);
+        return .{ .fd = fd };
+    }
+
+    pub fn createTruncate(path: []const u8) !File {
+        const fd = try posix.openat(posix.AT.FDCWD, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+        return .{ .fd = fd };
+    }
+
+    pub fn close(self: File) void {
+        _ = linux.close(self.fd);
+    }
+
+    pub fn writeAll(self: File, bytes: []const u8) !void {
+        var off: usize = 0;
+        while (off < bytes.len) {
+            const ret = linux.write(self.fd, bytes[off..].ptr, bytes.len - off);
+            const err = linux.errno(ret);
+            if (err != .SUCCESS) return posix.unexpectedErrno(err);
+            if (ret == 0) return error.WriteFailed;
+            off += ret;
+        }
+    }
+
+    pub fn readAll(self: File, allocator: std.mem.Allocator, max_bytes: usize) ![]u8 {
+        var list: std.ArrayList(u8) = .empty;
+        errdefer list.deinit(allocator);
+        var chunk: [8192]u8 = undefined;
+        while (true) {
+            const n = try posix.read(self.fd, &chunk);
+            if (n == 0) break;
+            try list.appendSlice(allocator, chunk[0..n]);
+            if (list.items.len > max_bytes) return error.FileTooLarge;
+        }
+        return list.toOwnedSlice(allocator);
+    }
+
+    pub fn sync(self: File) !void {
+        const ret = linux.fsync(self.fd);
+        const err = linux.errno(ret);
+        if (err != .SUCCESS) return posix.unexpectedErrno(err);
+    }
+
+    pub fn seekEnd(self: File) !void {
+        _ = linux.lseek(self.fd, 0, 2); // SEEK_END
+    }
+};
+
+/// rename(2). Paths are duplicated to NUL-terminated strings first.
+pub fn rename(allocator: std.mem.Allocator, old_path: []const u8, new_path: []const u8) !void {
+    const old_z = try dupeZ(allocator, old_path);
+    defer allocator.free(old_z);
+    const new_z = try dupeZ(allocator, new_path);
+    defer allocator.free(new_z);
+    const ret = linux.rename(old_z.ptr, new_z.ptr);
+    const err = linux.errno(ret);
+    if (err != .SUCCESS) return posix.unexpectedErrno(err);
+}
+
+/// mkdir -p equivalent.
+pub fn makePath(allocator: std.mem.Allocator, path: []const u8) !void {
+    var i: usize = 1;
+    while (i <= path.len) : (i += 1) {
+        if (i == path.len or path[i] == '/') {
+            const part = path[0..i];
+            if (part.len == 0) continue;
+            const z = try dupeZ(allocator, part);
+            defer allocator.free(z);
+            const ret = linux.mkdir(z.ptr, 0o755);
+            const err = linux.errno(ret);
+            if (err != .SUCCESS and err != .EXIST) return posix.unexpectedErrno(err);
+        }
+    }
+}
+
+test "sys.mutex: heavy contention does not lose a wake" {
+    // Regression test for the lost-wake bug: with the old unlock (wake
+    // only when prev == 2), a waiter asleep while the state was 1 was
+    // never woken and this test hung. 8 threads x 2000 lock/unlock
+    // cycles each, all through the same mutex.
+    const testing = std.testing;
+    var mutex = Mutex{};
+    var counter: i64 = 0;
+    const Ctx = struct {
+        m: *Mutex,
+        c: *i64,
+        fn run(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            for (0..2000) |_| {
+                self.m.lock();
+                self.c.* += 1;
+                self.m.unlock();
+            }
+        }
+    };
+    var ctxs: [8]Ctx = undefined;
+    for (&ctxs) |*c| c.* = .{ .m = &mutex, .c = &counter };
+    var threads: [8]std.Thread = undefined;
+    for (&threads, 0..) |*t, i| {
+        t.* = try std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]});
+    }
+    for (&threads) |t| t.join();
+    try testing.expectEqual(@as(i64, 8 * 2000), counter);
+}

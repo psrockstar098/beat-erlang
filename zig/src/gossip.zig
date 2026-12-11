@@ -1,0 +1,497 @@
+//! UDP SWIM-lite gossip (hand-built).
+//!
+//! Membership + failure detection + replication in one UDP protocol:
+//! * `PING <from> <seq>` / `ACK <from> <seq>` — liveness probes.
+//!   No ACK within 3s -> suspect; within 8s -> dead.
+//! * `OP <wal-payload>` — a replicated mutation (SET/DEL/INCR/ADDSET).
+//!   Applied through `Store.applyReplicated`, so it is WAL-logged here.
+//! * `SYNC_REQ <from>` — anti-entropy: the peer answers with its full
+//!   state as a burst of `OP` messages (plain values as SET, counters
+//!   as absolute-value INCR, set members as ADDSET). Lossy UDP is fine:
+//!   the next SYNC round repairs it.
+//!
+//! Gossip port is TCP port + 1000 (documented, so `--peers` only needs
+//! TCP addresses). IPv4 only in v1.
+//!
+//! TCP FALLBACK (this VM blocks UDP): the sandbox this code was built on
+//! returns EPERM for *every* UDP sendto — even to 127.0.0.1, even to the
+//! socket's own port (verified with Python's socket module, 2026-12-11).
+//! So `sendTo` tries UDP first and, on failure, opens a short TCP
+//! connection to the peer's gossip port carrying the same datagram
+//! (newline-framed). A TCP listener runs on the same gossip port number
+//! (UDP and TCP can share a port number). On a normal host UDP works and
+//! the TCP path is never used; on this VM the TCP path is what makes
+//! replication actually happen. The protocol bytes are identical either
+//! way, and the receiver cannot tell which transport delivered a message
+//! except that TCP matches the sender by IP only (the source port is
+//! ephemeral, not the gossip port).
+
+const std = @import("std");
+const posix = std.posix;
+const sys = @import("sys.zig");
+const kv_mod = @import("kv.zig");
+
+pub const gossip_port_offset: u16 = 1000;
+pub const suspect_timeout_ms: i64 = 3000;
+pub const dead_timeout_ms: i64 = 8000;
+
+pub const PeerStatus = enum { alive, suspect, dead };
+
+pub const Peer = struct {
+    host: []const u8,
+    tcp_port: u16,
+    addr: sys.SockaddrIn,
+    status: PeerStatus = .alive,
+    last_ack_ms: i64 = 0,
+    last_seen_ms: i64 = 0,
+};
+
+pub const Gossip = struct {
+    allocator: std.mem.Allocator,
+    node_id: []const u8,
+    store: *kv_mod.Store,
+    gossip_port: u16,
+    sock: sys.fd_t,
+    tcp_listener: sys.fd_t = -1,
+    peers: std.ArrayList(Peer),
+    mutex: sys.Mutex = .{},
+    running: std.atomic.Value(bool) = .init(false),
+    recv_thread: ?std.Thread = null,
+    tick_thread: ?std.Thread = null,
+    tcp_thread: ?std.Thread = null,
+    /// In-flight TCP connection handler threads (for a clean stop()).
+    tcp_conns: std.atomic.Value(u32) = .init(0),
+    /// True once a UDP send has failed: UDP is blocked on this host, so
+    /// skip the doomed UDP attempt and go straight to TCP.
+    udp_blocked: std.atomic.Value(bool) = .init(false),
+    seq: std.atomic.Value(u64) = .init(0),
+    ops_received: std.atomic.Value(u64) = .init(0),
+
+    /// `peers` are "host:tcp_port" strings. The UDP address used for a
+    /// peer is host:(tcp_port + 1000).
+    pub fn start(
+        allocator: std.mem.Allocator,
+        node_id: []const u8,
+        store: *kv_mod.Store,
+        tcp_port: u16,
+        peer_specs: []const []const u8,
+    ) !*Gossip {
+        const gossip_port = tcp_port + gossip_port_offset;
+        const sock = try sys.socket(posix.AF.INET, posix.SOCK.DGRAM, 0);
+        errdefer sys.close(sock);
+        _ = posix.setsockopt(sock, posix.SOL.SOCKET, posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1))) catch {};
+        const addr = sys.ipv4Any(gossip_port);
+        try sys.bind(sock, @ptrCast(&addr), @sizeOf(sys.SockaddrIn));
+
+        const self = try allocator.create(Gossip);
+        self.* = .{
+            .allocator = allocator,
+            .node_id = node_id,
+            .store = store,
+            .gossip_port = gossip_port,
+            .sock = sock,
+            .peers = .empty,
+        };
+        errdefer {
+            self.peers.deinit(self.allocator);
+            allocator.destroy(self);
+        }
+        for (peer_specs) |spec| {
+            const peer = try parsePeer(allocator, spec);
+            try self.peers.append(self.allocator, peer);
+        }
+        self.running.store(true, .release);
+        // TCP listener on the SAME port number (UDP and TCP namespaces
+        // are independent, so this does not clash with the UDP bind).
+        // Best effort: if it fails, UDP-only gossip continues.
+        if (sys.socket(posix.AF.INET, posix.SOCK.STREAM, 0)) |listener| {
+            self.tcp_listener = listener;
+            _ = posix.setsockopt(listener, posix.SOL.SOCKET, posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1))) catch {};
+            if (sys.bind(listener, @ptrCast(&addr), @sizeOf(sys.SockaddrIn))) {
+                if (sys.listen(listener, 16)) {
+                    self.tcp_thread = std.Thread.spawn(.{}, tcpLoop, .{self}) catch null;
+                } else |_| {}
+            } else |_| {}
+            if (self.tcp_thread == null) {
+                sys.close(listener);
+                self.tcp_listener = -1;
+            }
+        } else |_| {}
+        self.recv_thread = try std.Thread.spawn(.{}, recvLoop, .{self});
+        self.tick_thread = try std.Thread.spawn(.{}, tickLoop, .{self});
+        return self;
+    }
+
+    pub fn stop(self: *Gossip) void {
+        self.running.store(false, .release);
+        // shutdown() wakes the threads blocked in accept()/recvfrom();
+        // close() alone does NOT wake them on Linux, so joining would
+        // hang forever.
+        if (self.tcp_listener >= 0) {
+            sys.shutdown(self.tcp_listener, .rdwr) catch {};
+            sys.close(self.tcp_listener);
+        }
+        if (self.tcp_thread) |t| t.join();
+        sys.shutdown(self.sock, .rdwr) catch {};
+        sys.close(self.sock);
+        if (self.recv_thread) |t| t.join();
+        if (self.tick_thread) |t| t.join();
+        // Give in-flight TCP connection handlers a moment to finish
+        // (they only run while a peer's message is being read; the
+        // sender always closes right after sending). Bounded so a
+        // misbehaving peer cannot stall shutdown forever.
+        var waited: usize = 0;
+        while (self.tcp_conns.load(.acquire) > 0 and waited < 2000) : (waited += 10) {
+            sys.sleepNs(10 * std.time.ns_per_ms);
+        }
+        for (self.peers.items) |p| self.allocator.free(p.host);
+        self.peers.deinit(self.allocator);
+        self.allocator.destroy(self);
+    }
+
+    fn parsePeer(allocator: std.mem.Allocator, spec: []const u8) !Peer {
+        const colon = std.mem.lastIndexOfScalar(u8, spec, ':') orelse return error.BadPeerSpec;
+        const host = spec[0..colon];
+        const tcp_port = std.fmt.parseInt(u16, spec[colon + 1 ..], 10) catch return error.BadPeerSpec;
+        const ip = resolveIpv4(host) orelse return error.BadPeerHost;
+        const now = sys.milliNow();
+        return .{
+            .host = try allocator.dupe(u8, host),
+            .tcp_port = tcp_port,
+            .addr = .{
+                .family = posix.AF.INET,
+                .port = std.mem.nativeToBig(u16, tcp_port + gossip_port_offset),
+                .addr = ip,
+                .zero = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+            },
+            .last_ack_ms = now,
+            .last_seen_ms = now,
+        };
+    }
+
+    /// Send one datagram to a peer (best effort; UDP may drop it).
+    fn sendTo(self: *Gossip, peer: *const Peer, data: []const u8) void {
+        self.sendToAddr(&peer.addr, data);
+    }
+
+    /// Send one datagram to an address: UDP first, TCP fallback when
+    /// UDP is blocked (see the module doc). The bytes are identical on
+    /// both transports; the TCP side is newline-framed.
+    fn sendToAddr(self: *Gossip, addr: *const sys.SockaddrIn, data: []const u8) void {
+        if (!self.udp_blocked.load(.acquire)) {
+            _ = sys.sendto(self.sock, data, 0, @ptrCast(addr), @sizeOf(sys.SockaddrIn)) catch |err| {
+                // Remember the failure: every later send would fail the
+                // same way, so skip the doomed syscall next time.
+                if (err == error.PermissionDenied or err == error.Unexpected) {
+                    self.udp_blocked.store(true, .release);
+                }
+                self.sendTcp(addr, data);
+                return;
+            };
+            return;
+        }
+        self.sendTcp(addr, data);
+    }
+
+    /// One short TCP connection carrying a single gossip datagram.
+    fn sendTcp(self: *Gossip, addr: *const sys.SockaddrIn, data: []const u8) void {
+        _ = self;
+        const fd = sys.socket(posix.AF.INET, posix.SOCK.STREAM, 0) catch return;
+        defer sys.close(fd);
+        sys.connect(fd, @ptrCast(addr), @sizeOf(sys.SockaddrIn)) catch return;
+        _ = sys.send(fd, data, 0) catch return;
+        _ = sys.send(fd, "\n", 0) catch {};
+    }
+
+    /// Broadcast a replicated mutation to every peer.
+    pub fn replicate(self: *Gossip, op_payload: []const u8) void {
+        var buf: [2048]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "OP {s}", .{op_payload}) catch return;
+        // Snapshot the (live) peer addresses under the lock, then send
+        // outside it: the TCP fallback does a blocking connect, and a
+        // dead remote peer must not stall the store while holding it.
+        var addrs: std.ArrayList(sys.SockaddrIn) = .empty;
+        defer addrs.deinit(self.allocator);
+        self.mutex.lock();
+        for (self.peers.items) |*peer| {
+            if (peer.status != .dead) addrs.append(self.allocator, peer.addr) catch break;
+        }
+        self.mutex.unlock();
+        for (addrs.items) |*addr| self.sendToAddr(addr, msg);
+    }
+
+    pub fn peerStatus(self: *Gossip, tcp_port: u16) ?PeerStatus {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.peers.items) |*p| {
+            if (p.tcp_port == tcp_port) return p.status;
+        }
+        return null;
+    }
+
+    fn recvLoop(self: *Gossip) void {
+        var buf: [65535]u8 = undefined;
+        while (self.running.load(.acquire)) {
+            var from: sys.SockaddrIn = undefined;
+            var from_len: posix.socklen_t = @sizeOf(sys.SockaddrIn);
+            const n = sys.recvfrom(self.sock, &buf, 0, @ptrCast(&from), &from_len) catch {
+                if (!self.running.load(.acquire)) break;
+                continue;
+            };
+            self.handleMessage(buf[0..n], &from, null, false);
+        }
+    }
+
+    /// Accept loop for the TCP fallback listener. One short-lived
+    /// connection per datagram; each is handled on its own thread so a
+    /// slow peer cannot stall the others.
+    fn tcpLoop(self: *Gossip) void {
+        while (self.running.load(.acquire)) {
+            var from: sys.SockaddrIn = undefined;
+            var from_len: posix.socklen_t = @sizeOf(sys.SockaddrIn);
+            const fd = sys.accept(self.tcp_listener, @ptrCast(&from), &from_len) catch {
+                if (!self.running.load(.acquire)) break;
+                continue;
+            };
+            const Ctx = struct {
+                g: *Gossip,
+                fd: sys.fd_t,
+                from: sys.SockaddrIn,
+                fn run(ctx: *anyopaque) void {
+                    const self2: *@This() = @ptrCast(@alignCast(ctx));
+                    self2.g.tcpConnLoop(self2.fd, &self2.from);
+                    self2.g.allocator.destroy(self2);
+                }
+            };
+            const ctx = self.allocator.create(Ctx) catch {
+                sys.close(fd);
+                continue;
+            };
+            ctx.* = .{ .g = self, .fd = fd, .from = from };
+            const t = std.Thread.spawn(.{}, Ctx.run, .{ctx}) catch {
+                self.allocator.destroy(ctx);
+                sys.close(fd);
+                continue;
+            };
+            t.detach();
+        }
+    }
+
+    /// Read newline-framed gossip datagrams from one TCP connection.
+    fn tcpConnLoop(self: *Gossip, fd: sys.fd_t, from: *const sys.SockaddrIn) void {
+        _ = self.tcp_conns.fetchAdd(1, .acquire);
+        defer {
+            _ = self.tcp_conns.fetchSub(1, .release);
+            sys.close(fd);
+        }
+        var buf: [4096]u8 = undefined;
+        var len: usize = 0;
+        while (self.running.load(.acquire)) {
+            const n = sys.recv(fd, buf[len..], 0) catch break;
+            if (n == 0) break; // peer closed
+            len += n;
+            var pos: usize = 0;
+            while (std.mem.indexOfScalar(u8, buf[pos..len], '\n')) |nl| {
+                const line = buf[pos .. pos + nl];
+                if (line.len > 0) self.handleMessage(line, from, fd, true);
+                pos += nl + 1;
+            }
+            if (pos > 0) {
+                std.mem.copyForwards(u8, buf[0 .. len - pos], buf[pos..len]);
+                len -= pos;
+            }
+            if (len == buf.len) break; // overlong line; drop the connection
+        }
+    }
+
+    /// `reply_fd` is set for TCP-delivered messages: the ACK goes back
+    /// over the same connection. `tcp` means the sender is matched by IP
+    /// only — a TCP peer's source port is ephemeral, not its gossip port.
+    fn handleMessage(self: *Gossip, data: []const u8, from: *const sys.SockaddrIn, reply_fd: ?sys.fd_t, tcp: bool) void {
+        const now = sys.milliNow();
+        var it = std.mem.splitScalar(u8, data, ' ');
+        const kind = it.next() orelse return;
+        const sender = it.next() orelse return;
+
+        // Mark the sender alive (any message counts as liveness).
+        self.mutex.lock();
+        for (self.peers.items) |*p| {
+            const addr_match = if (tcp)
+                p.addr.addr == from.addr
+            else
+                p.addr.addr == from.addr and p.addr.port == from.port;
+            if (addr_match) {
+                p.last_seen_ms = now;
+                p.last_ack_ms = now;
+                if (p.status != .alive) p.status = .alive;
+            }
+        }
+        self.mutex.unlock();
+
+        if (std.mem.eql(u8, kind, "PING")) {
+            var reply: [256]u8 = undefined;
+            const seq = it.next() orelse "0";
+            const msg = std.fmt.bufPrint(&reply, "ACK {s} {s}", .{ self.node_id, seq }) catch return;
+            if (reply_fd) |fd| {
+                _ = sys.send(fd, msg, 0) catch {};
+            } else {
+                _ = sys.sendto(self.sock, msg, 0, @ptrCast(from), @sizeOf(sys.SockaddrIn)) catch {};
+            }
+        } else if (std.mem.eql(u8, kind, "ACK")) {
+            _ = sender;
+        } else if (std.mem.eql(u8, kind, "OP")) {
+            // Everything after "OP " is the WAL payload.
+            const payload = data[3..];
+            self.store.applyReplicated(payload) catch |err| {
+                std.debug.print("gossip: apply replicated op failed: {}\n", .{err});
+            };
+            _ = self.ops_received.fetchAdd(1, .monotonic);
+        } else if (std.mem.eql(u8, kind, "SYNC_REQ")) {
+            self.sendFullState(from);
+        }
+    }
+
+    /// Anti-entropy: send the whole local state to `to` as OP messages.
+    fn sendFullState(self: *Gossip, to: *const sys.SockaddrIn) void {
+        var buf: [2048]u8 = undefined;
+        const store = self.store;
+        store.mutex.lock();
+        defer store.mutex.unlock();
+        var vit = store.values.iterator();
+        while (vit.next()) |e| {
+            // Skip counter mirrors: counters are sent as INCR below.
+            if (store.counters.contains(e.key_ptr.*)) continue;
+            const msg = std.fmt.bufPrint(&buf, "OP SET {s} {s}", .{ e.key_ptr.*, e.value_ptr.* }) catch continue;
+            self.sendToAddr(to, msg);
+        }
+        var cit = store.counters.iterator();
+        while (cit.next()) |e| {
+            var eit = e.value_ptr.entries.iterator();
+            while (eit.next()) |entry| {
+                const msg = std.fmt.bufPrint(&buf, "OP INCR {s} {s} {d}", .{ e.key_ptr.*, entry.key_ptr.*, entry.value_ptr.* }) catch continue;
+                self.sendToAddr(to, msg);
+            }
+        }
+        var sit = store.sets.iterator();
+        while (sit.next()) |e| {
+            var ait = e.value_ptr.adds.iterator();
+            while (ait.next()) |member_entry| {
+                var tit = member_entry.value_ptr.keyIterator();
+                while (tit.next()) |tag| {
+                    const msg = std.fmt.bufPrint(&buf, "OP ADDSET {s} {s} {s}", .{ e.key_ptr.*, member_entry.key_ptr.*, tag.* }) catch continue;
+                    self.sendToAddr(to, msg);
+                }
+            }
+        }
+    }
+
+    fn tickLoop(self: *Gossip) void {
+        var rng = std.Random.DefaultPrng.init(@as(u64, @intCast(sys.milliNow())));
+        var rand = rng.random();
+        var tick: usize = 0;
+        while (self.running.load(.acquire)) {
+            sys.sleepNs(1 * std.time.ns_per_s);
+            tick += 1;
+            const now = sys.milliNow();
+            self.mutex.lock();
+            // Failure detection.
+            for (self.peers.items) |*p| {
+                const silent = now - p.last_seen_ms;
+                if (silent > dead_timeout_ms) {
+                    p.status = .dead;
+                } else if (silent > suspect_timeout_ms) {
+                    p.status = .suspect;
+                }
+            }
+            // Pick the ping / sync targets under the lock, send after
+            // releasing it (the TCP fallback does a blocking connect).
+            var ping_addr: ?sys.SockaddrIn = null;
+            var sync_addr: ?sys.SockaddrIn = null;
+            if (self.peers.items.len > 0) {
+                const idx = rand.intRangeLessThan(usize, 0, self.peers.items.len);
+                ping_addr = self.peers.items[idx].addr;
+            }
+            if (tick % 10 == 0 and self.peers.items.len > 0) {
+                const idx = rand.intRangeLessThan(usize, 0, self.peers.items.len);
+                sync_addr = self.peers.items[idx].addr;
+            }
+            self.mutex.unlock();
+            if (ping_addr) |addr| {
+                var msg_buf: [256]u8 = undefined;
+                const seq = self.seq.fetchAdd(1, .monotonic);
+                if (std.fmt.bufPrint(&msg_buf, "PING {s} {d}", .{ self.node_id, seq })) |msg| {
+                    self.sendToAddr(&addr, msg);
+                } else |_| {}
+            }
+            if (sync_addr) |addr| {
+                var msg_buf: [256]u8 = undefined;
+                if (std.fmt.bufPrint(&msg_buf, "SYNC_REQ {s}", .{self.node_id})) |msg| {
+                    self.sendToAddr(&addr, msg);
+                } else |_| {}
+            }
+        }
+    }
+};
+
+fn resolveIpv4(host: []const u8) ?u32 {
+    if (std.mem.eql(u8, host, "localhost")) return std.mem.nativeToBig(u32, 0x7f000001);
+    var parts = std.mem.splitScalar(u8, host, '.');
+    var octets: [4]u8 = undefined;
+    var i: usize = 0;
+    while (parts.next()) |part| {
+        if (i >= 4) return null;
+        octets[i] = std.fmt.parseInt(u8, part, 10) catch return null;
+        i += 1;
+    }
+    if (i != 4) return null;
+    const host_order = (@as(u32, octets[0]) << 24) | (@as(u32, octets[1]) << 16) | (@as(u32, octets[2]) << 8) | octets[3];
+    return std.mem.nativeToBig(u32, host_order);
+}
+
+/// Replicator callback for `Store.setReplicator`: forwards WAL payloads
+/// to gossip. `ctx` is the `*Gossip`.
+pub fn replicateCallback(ctx: *anyopaque, op_payload: []const u8) void {
+    const gossip: *Gossip = @ptrCast(@alignCast(ctx));
+    gossip.replicate(op_payload);
+}
+
+test "gossip: two nodes replicate a write within 5s" {
+    const alloc = std.testing.allocator;
+    var store_a = kv_mod.Store.init(alloc, "node-a", null, null);
+    defer store_a.deinit();
+    var store_b = kv_mod.Store.init(alloc, "node-b", null, null);
+    defer store_b.deinit();
+
+    // Use unusual ports to avoid clashing with a running server.
+    const gossip_a = try Gossip.start(alloc, "node-a", &store_a, 15555, &.{"127.0.0.1:15556"});
+    defer gossip_a.stop();
+    const gossip_b = try Gossip.start(alloc, "node-b", &store_b, 15556, &.{"127.0.0.1:15555"});
+    defer gossip_b.stop();
+    store_a.setReplicator(replicateCallback, gossip_a);
+    store_b.setReplicator(replicateCallback, gossip_b);
+
+    try store_a.set("repl-key", "repl-val");
+    _ = try store_a.incr("repl-ctr");
+    const _tag = try store_a.addSet("repl-set", "m1");
+    alloc.free(_tag);
+
+    var got: ?[]u8 = null;
+    var waited: usize = 0;
+    while (waited < 5000) : (waited += 50) {
+        sys.sleepNs(50 * std.time.ns_per_ms);
+        if (try store_b.get("repl-key", alloc)) |v| {
+            got = v;
+            break;
+        }
+    }
+    defer if (got) |g| alloc.free(g);
+    try std.testing.expect(got != null);
+    try std.testing.expectEqualStrings("repl-val", got.?);
+    const ctr = try store_b.get("repl-ctr", alloc);
+    defer if (ctr) |c| alloc.free(c);
+    try std.testing.expectEqualStrings("1", ctr.?);
+    try std.testing.expect(store_b.hasSet("repl-set", "m1"));
+    // Liveness: the peers have been pinging each other.
+    try std.testing.expectEqual(PeerStatus.alive, gossip_a.peerStatus(15556).?);
+    try std.testing.expect(gossip_b.ops_received.load(.monotonic) >= 3);
+}

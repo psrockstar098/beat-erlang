@@ -1,0 +1,310 @@
+//! beat-zig: distributed key-value/echo TCP service (Zig side of the
+//! beat-erlang benchmark).
+//!
+//! Wire protocol (TCP, line-delimited, one-line replies; default port 5555):
+//!   PING                 -> +PONG
+//!   SET <key> <value>    -> +OK
+//!   GET <key>            -> $<value> | $-1
+//!   DEL <key>            -> :1 | :0
+//!   INCR <key>           -> :<new integer>  (G-Counter CRDT)
+//!   ADDSET <key> <member>-> +OK             (OR-Set CRDT)
+//!   HASSET <key> <member>-> :1 | :0
+//!   CRASH                -> kills only this connection's actor
+//!   QUIT                 -> close connection
+//!   anything else        -> -ERR <message>
+//!
+//! CLI:
+//!   beat-zig --port <n> --data-dir <path> [--peers host:port,...]
+//!            [--node <name>] [--tls-cert <f> --tls-key <f> --tls-ca <f>]
+//!            [--quic] [--no-uring] [--snapshot-secs <n>]
+//!
+//! Serving path selection (in order):
+//!   1. mTLS (OpenSSL) when --tls-cert/--tls-key/--tls-ca are given.
+//!   2. io_uring loop when the ring can be created, unless --no-uring.
+//!   3. Threaded std.Io server otherwise (logged as the fallback).
+//! QUIC (ngtcp2) is started best-effort in the background when --quic
+//! is given; it never takes over from TCP (see quic.zig for why).
+
+const std = @import("std");
+const sys_mod = @import("sys.zig");
+const kv_mod = @import("kv.zig");
+const wal_mod = @import("wal.zig");
+const snapshot_mod = @import("snapshot.zig");
+const lsm_mod = @import("lsm.zig");
+const gossip_mod = @import("gossip.zig");
+const actor_mod = @import("actor.zig");
+const supervisor_mod = @import("supervisor.zig");
+const scheduler_mod = @import("scheduler.zig");
+const numa_mod = @import("numa.zig");
+const net_mod = @import("net.zig");
+const uring_mod = @import("uring.zig");
+const tls_mod = @import("tls.zig");
+const quic_mod = @import("quic.zig");
+const dpdk_mod = @import("dpdk.zig");
+const ebpf_mod = @import("ebpf.zig");
+const gpu_mod = @import("gpu.zig");
+
+const Store = kv_mod.Store;
+
+const Config = struct {
+    port: u16 = 5555,
+    data_dir: []const u8 = "./data",
+    peers: []const []const u8 = &.{},
+    node: []const u8 = "node1",
+    tls_cert: ?[]const u8 = null,
+    tls_key: ?[]const u8 = null,
+    tls_ca: ?[]const u8 = null,
+    quic: bool = false,
+    no_uring: bool = false,
+    snapshot_secs: u64 = 300,
+};
+
+fn usage() void {
+    std.debug.print(
+        \\usage: beat-zig [--port <n>] [--data-dir <path>] [--peers host:port,...]
+        \\               [--node <name>] [--tls-cert <f> --tls-key <f> --tls-ca <f>]
+        \\               [--quic] [--no-uring] [--snapshot-secs <n>]
+        \\
+    , .{});
+}
+
+fn parseArgs(allocator: std.mem.Allocator, args: *std.process.Args.Iterator) !Config {
+    var cfg = Config{};
+    var peers: std.ArrayList([]const u8) = .empty;
+    _ = args.next(); // argv[0]
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--port")) {
+            const v = args.next() orelse return error.MissingValue;
+            cfg.port = std.fmt.parseInt(u16, v, 10) catch return error.BadPort;
+        } else if (std.mem.eql(u8, arg, "--data-dir")) {
+            cfg.data_dir = try allocator.dupe(u8, args.next() orelse return error.MissingValue);
+        } else if (std.mem.eql(u8, arg, "--peers")) {
+            const v = args.next() orelse return error.MissingValue;
+            if (v.len > 0) {
+                var it = std.mem.splitScalar(u8, v, ',');
+                while (it.next()) |p| try peers.append(allocator, try allocator.dupe(u8, p));
+            }
+        } else if (std.mem.eql(u8, arg, "--node")) {
+            cfg.node = try allocator.dupe(u8, args.next() orelse return error.MissingValue);
+        } else if (std.mem.eql(u8, arg, "--tls-cert")) {
+            cfg.tls_cert = try allocator.dupe(u8, args.next() orelse return error.MissingValue);
+        } else if (std.mem.eql(u8, arg, "--tls-key")) {
+            cfg.tls_key = try allocator.dupe(u8, args.next() orelse return error.MissingValue);
+        } else if (std.mem.eql(u8, arg, "--tls-ca")) {
+            cfg.tls_ca = try allocator.dupe(u8, args.next() orelse return error.MissingValue);
+        } else if (std.mem.eql(u8, arg, "--quic")) {
+            cfg.quic = true;
+        } else if (std.mem.eql(u8, arg, "--no-uring")) {
+            cfg.no_uring = true;
+        } else if (std.mem.eql(u8, arg, "--snapshot-secs")) {
+            const v = args.next() orelse return error.MissingValue;
+            cfg.snapshot_secs = std.fmt.parseInt(u64, v, 10) catch return error.BadSnapshotSecs;
+        } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            usage();
+            std.process.exit(0);
+        } else {
+            std.debug.print("unknown argument: {s}\n", .{arg});
+            usage();
+            return error.BadArg;
+        }
+    }
+    cfg.peers = try peers.toOwnedSlice(allocator);
+    return cfg;
+}
+
+const SnapshotJob = struct {
+    store: *Store,
+    path: []const u8,
+    fn run(ctx: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        snapshot_mod.save(self.store, self.path) catch |err| {
+            std.debug.print("snapshot: save failed: {}\n", .{err});
+        };
+    }
+};
+
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    const io = init.io;
+
+    var args_it = std.process.Args.Iterator.init(init.minimal.args);
+    const cfg = parseArgs(allocator, &args_it) catch |err| {
+        std.debug.print("beat-zig: bad arguments: {}\n", .{err});
+        usage();
+        std.process.exit(2);
+    };
+
+    // NUMA report (honest: 1 node on this VM).
+    const numa_text = numa_mod.report(allocator) catch "NUMA: report unavailable";
+    defer allocator.free(numa_text);
+    std.debug.print("{s}\n", .{numa_text});
+    std.debug.print("lsm backend: {s} (available={})\n", .{ lsm_mod.backend, lsm_mod.available });
+    std.debug.print("{s}\n", .{quic_mod.status()});
+    std.debug.print("{s}\n", .{dpdk_mod.status()});
+    std.debug.print("{s}\n", .{ebpf_mod.status()});
+    std.debug.print("{s}\n", .{gpu_mod.status()});
+
+    try sys_mod.makePath(allocator, cfg.data_dir);
+    const wal_path = try std.fmt.allocPrint(allocator, "{s}/wal.log", .{cfg.data_dir});
+    defer allocator.free(wal_path);
+    const snap_path = try std.fmt.allocPrint(allocator, "{s}/snapshot.txt", .{cfg.data_dir});
+    defer allocator.free(snap_path);
+    const lsm_path = try std.fmt.allocPrint(allocator, "{s}/lsm", .{cfg.data_dir});
+    defer allocator.free(lsm_path);
+
+    var wal = wal_mod.Wal.open(allocator, wal_path) catch |err| {
+        std.debug.print("beat-zig: cannot open WAL {s}: {}\n", .{ wal_path, err });
+        return err;
+    };
+    defer wal.close();
+
+    var lsm: ?lsm_mod.Lsm = null;
+    var lsm_opened: ?*lsm_mod.Lsm = null;
+    if (lsm_mod.available) {
+        if (lsm_mod.Lsm.open(allocator, lsm_path)) |opened| {
+            lsm = opened;
+        } else |err| {
+            std.debug.print("beat-zig: LSM backend unavailable ({}) — continuing on WAL + memory\n", .{err});
+        }
+        if (lsm != null) lsm_opened = &lsm.?;
+    }
+    defer if (lsm_opened) |l| l.close();
+
+    var store = Store.init(allocator, cfg.node, &wal, lsm_opened);
+    defer store.deinit();
+
+    // Recovery order: snapshot, then LSM warm-up, then WAL replay
+    // (WAL is newest, so it wins on conflicts).
+    if (tls_mod.available) {
+        const snap_n = snapshot_mod.load(&store, snap_path) catch |err| blk: {
+            std.debug.print("beat-zig: snapshot load: {} — continuing with WAL replay\n", .{err});
+            break :blk 0;
+        };
+        if (snap_n > 0) std.debug.print("beat-zig: loaded {d} snapshot records\n", .{snap_n});
+    } else {
+        // Snapshots need SHA-256 (OpenSSL); without it, skip the
+        // snapshot and rely on WAL replay alone.
+        std.debug.print("beat-zig: snapshot load skipped (no OpenSSL for digest); WAL replay only\n", .{});
+    }
+    if (lsm_opened) |l| {
+        const Ctx = struct {
+            store: *Store,
+            fn visit(ctx: *anyopaque, key: []const u8, value: []const u8) !void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                var buf: [kv_mod.max_token_len * 2 + 8]u8 = undefined;
+                const payload = try std.fmt.bufPrint(&buf, "SET {s} {s}", .{ key, value });
+                try self.store.applyPayload(payload);
+            }
+        };
+        var ctx = Ctx{ .store = &store };
+        l.forEach(Ctx.visit, &ctx) catch |err| {
+            std.debug.print("beat-zig: LSM warm-up failed: {}\n", .{err});
+        };
+    }
+    {
+        const Ctx = struct {
+            store: *Store,
+            fn apply(ctx: *anyopaque, payload: []const u8) !void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                try self.store.applyPayload(payload);
+            }
+        };
+        var ctx = Ctx{ .store = &store };
+        const res = try wal_mod.Wal.replay(allocator, wal_path, Ctx.apply, &ctx);
+        std.debug.print("beat-zig: WAL replay: {d} records applied{s}\n", .{
+            res.applied,
+            if (res.truncated_tail) " (torn tail ignored)" else "",
+        });
+    }
+
+    // Supervision + scheduler.
+    var sup = supervisor_mod.Supervisor.init(allocator);
+    defer sup.deinit();
+    var sched = scheduler_mod.Scheduler.init(allocator, 2) catch |err| {
+        std.debug.print("beat-zig: scheduler init failed: {}\n", .{err});
+        return err;
+    };
+    defer sched.deinit();
+    sched.start() catch |err| {
+        std.debug.print("beat-zig: scheduler start failed: {}\n", .{err});
+        return err;
+    };
+    defer sched.stop();
+
+    // Gossip replication.
+    var gossip: ?*gossip_mod.Gossip = null;
+    if (cfg.peers.len > 0) {
+        if (gossip_mod.Gossip.start(allocator, cfg.node, &store, cfg.port, cfg.peers)) |g| {
+            gossip = g;
+        } else |err| {
+            std.debug.print("beat-zig: gossip failed to start ({}); continuing without replication\n", .{err});
+        }
+        if (gossip) |g| {
+            store.setReplicator(gossip_mod.replicateCallback, g);
+            std.debug.print("beat-zig: gossip on UDP {d} with {d} peer(s)\n", .{ cfg.port + gossip_mod.gossip_port_offset, cfg.peers.len });
+        }
+    }
+    defer if (gossip) |g| g.stop();
+
+    // Periodic snapshots via the scheduler (a timer thread submits).
+    const snap_job = try allocator.create(SnapshotJob);
+    defer allocator.destroy(snap_job);
+    snap_job.* = .{ .store = &store, .path = snap_path };
+    const snap_thread = std.Thread.spawn(.{}, struct {
+        fn run(sched_ptr: *scheduler_mod.Scheduler, job: *SnapshotJob, secs: u64) void {
+            while (true) {
+                sys_mod.sleepNs(secs * std.time.ns_per_s);
+                sched_ptr.submit(.{ .run = SnapshotJob.run, .ctx = job }) catch {};
+            }
+        }
+    }.run, .{ &sched, snap_job, cfg.snapshot_secs }) catch null;
+    if (snap_thread) |t| t.detach();
+
+    // QUIC: best effort, never fatal, never takes over from TCP.
+    if (cfg.quic) {
+        const qres = quic_mod.QuicServer.init(allocator, &store, cfg.port);
+        if (qres) |server| {
+            var s = server;
+            defer s.deinit();
+            std.debug.print("beat-zig: QUIC listener bound (experimental)\n", .{});
+            s.serve() catch |err| std.debug.print("beat-zig: QUIC serve failed ({}) — TCP fallback in use\n", .{err});
+        } else |err| {
+            std.debug.print("beat-zig: QUIC not started ({}) — TCP fallback in use\n", .{err});
+        }
+    }
+
+    // Serving path selection.
+    if (cfg.tls_cert != null and cfg.tls_key != null and cfg.tls_ca != null) {
+        if (!tls_mod.available) {
+            std.debug.print("beat-zig: TLS requested but OpenSSL was not available at build time\n", .{});
+            return error.TlsUnavailable;
+        }
+        var tls_server = try tls_mod.TlsServer.init(allocator, &store, .{
+            .cert_file = cfg.tls_cert.?,
+            .key_file = cfg.tls_key.?,
+            .ca_file = cfg.tls_ca.?,
+        });
+        defer tls_server.deinit();
+        try tls_server.serve(cfg.port);
+        return;
+    }
+
+    if (!cfg.no_uring) {
+        if (uring_mod.UringServer.init(allocator, &store, cfg.port)) |us_val| {
+            var us = us_val;
+            // run() loops forever; it only returns on error.
+            const run_res = us.run(cfg.port);
+            us.deinit();
+            if (run_res) |_| {
+                std.debug.print("beat-zig: io_uring loop returned; falling back to threaded server\n", .{});
+            } else |err| {
+                std.debug.print("beat-zig: io_uring loop exited ({}); falling back to threaded server\n", .{err});
+            }
+        } else |err| {
+            std.debug.print("beat-zig: io_uring unavailable ({}); falling back to threaded server\n", .{err});
+        }
+    }
+
+    std.debug.print("net: threaded std.Io path active\n", .{});
+    try net_mod.serve(io, &store, &sup, cfg.port, allocator);
+}

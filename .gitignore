@@ -1,0 +1,25 @@
+# Build outputs
+zig-out/
+.zig-cache/
+zig/.smoke-data/
+apps/erlang/ebin/
+apps/erlang/*.beam
+*.beam
+
+# Runtime data (WAL, snapshots, certs, test data)
+data/
+**/data/
+*.log
+
+# Bench results (regenerated per run; summaries live in docs/)
+bench/results/
+
+# Editor / OS
+.DS_Store
+*.swp
+*~
+
+# Erlang install scratch
+/tmp/erlang-install/
+# Bench working data (stale workspace-dir runs; compare.py uses /tmp now)
+bench/.bench-data/

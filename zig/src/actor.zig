@@ -1,0 +1,234 @@
+//! Actor runtime (hand-built), Erlang-style in miniature.
+//!
+//! An actor is a thread with:
+//! * its own state (the handler context),
+//! * a bounded mailbox (`MpmcQueue(Message)`, capacity 256 — a full
+//!   mailbox makes `send` fail with `error.MailboxFull` instead of
+//!   growing without bound),
+//! * `spawn` / `send` / link / monitor.
+//!
+//! Links and monitors are tracked by the supervisor: when an actor
+//! exits — normally, or by crashing — every linked actor gets an
+//! `exit` message in its mailbox and the supervisor is told, so it can
+//! restart a restartable actor (see supervisor.zig).
+//!
+//! A connection actor is one actor per TCP connection: its handler
+//! owns the socket and processes protocol lines; `CRASH` makes the
+//! handler return `error.ActorCrashed`, which kills only that actor.
+
+const std = @import("std");
+const sys = @import("sys.zig");
+const lockfree = @import("lockfree.zig");
+const supervisor_mod = @import("supervisor.zig");
+
+pub const Supervisor = supervisor_mod.Supervisor;
+
+pub const Control = enum { ping, shutdown };
+
+pub const ExitReason = enum(u8) { normal, crashed, killed };
+
+pub const Message = union(enum) {
+    /// Owned bytes; the handler frees them with the actor's allocator.
+    text: []u8,
+    control: Control,
+    exit: struct { actor_id: u64, reason: ExitReason },
+};
+
+/// Returning an error from a handler kills the actor. `error.ActorCrashed`
+/// is the "this process crashed" case (protocol CRASH).
+/// `error.ConnectionClosed` is a *normal* exit (peer hung up / QUIT).
+pub const Handler = *const fn (actor: *Actor, msg: Message) anyerror!void;
+
+/// Called when the mailbox is empty. Connection actors do their socket
+/// work here, so one thread per connection is still one actor.
+pub const IdleFn = *const fn (actor: *Actor) anyerror!void;
+
+/// Called once when the actor's thread exits, for resource cleanup
+/// (e.g. closing the connection socket).
+pub const CleanupFn = *const fn (actor: *Actor) void;
+
+pub const SpawnOptions = struct {
+    on_idle: ?IdleFn = null,
+    cleanup: ?CleanupFn = null,
+};
+
+pub const Actor = struct {
+    id: u64,
+    name: []const u8,
+    allocator: std.mem.Allocator,
+    mailbox: lockfree.MpmcQueue(Message),
+    thread: ?std.Thread = null,
+    handler: Handler,
+    handler_ctx: *anyopaque,
+    on_idle: ?IdleFn = null,
+    cleanup: ?CleanupFn = null,
+    supervisor: ?*Supervisor,
+    /// Set when the actor's thread has exited.
+    exited: std.atomic.Value(bool) = .init(false),
+    exit_reason: std.atomic.Value(ExitReason) = .init(.normal),
+    /// Links: actor ids to notify on exit.
+    links: std.ArrayList(u64),
+    links_mutex: sys.Mutex = .{},
+
+    pub fn spawn(
+        allocator: std.mem.Allocator,
+        supervisor: ?*Supervisor,
+        id: u64,
+        name: []const u8,
+        handler: Handler,
+        handler_ctx: *anyopaque,
+        options: SpawnOptions,
+    ) !*Actor {
+        const actor = try allocator.create(Actor);
+        errdefer allocator.destroy(actor);
+        actor.* = .{
+            .id = id,
+            .name = name,
+            .allocator = allocator,
+            .mailbox = try lockfree.MpmcQueue(Message).init(allocator, 256),
+            .handler = handler,
+            .handler_ctx = handler_ctx,
+            .on_idle = options.on_idle,
+            .cleanup = options.cleanup,
+            .supervisor = supervisor,
+            .links = .empty,
+        };
+        actor.thread = try std.Thread.spawn(.{}, runLoop, .{actor});
+        if (supervisor) |sup| try sup.register(actor);
+        return actor;
+    }
+
+    fn runLoop(self: *Actor) void {
+        var reason: ExitReason = .normal;
+        loop: while (true) {
+            const msg = self.mailbox.tryPop() orelse {
+                if (self.on_idle) |idle| {
+                    idle(self) catch |err| {
+                        if (err == error.ConnectionClosed) {
+                            reason = .normal;
+                        } else {
+                            reason = .crashed;
+                            if (err != error.ActorCrashed) {
+                                std.debug.print("actor {s} idle error: {}\n", .{ self.name, err });
+                            }
+                        }
+                        break :loop;
+                    };
+                    continue :loop;
+                }
+                sys.sleepNs(1 * std.time.ns_per_ms);
+                continue;
+            };
+            switch (msg) {
+                .control => |c| {
+                    if (c == .shutdown) break :loop;
+                    if (c == .ping) continue :loop;
+                },
+                else => {},
+            }
+            // The handler owns any text payload: it frees it (even on
+            // the error path, via defer), so this loop never frees msg.
+            self.handler(self, msg) catch |err| {
+                reason = if (err == error.ConnectionClosed) .normal else .crashed;
+                if (err != error.ActorCrashed and err != error.ConnectionClosed) {
+                    std.debug.print("actor {s} handler error: {}\n", .{ self.name, err });
+                }
+                break :loop;
+            };
+        }
+        if (self.cleanup) |clean| clean(self);
+        self.exit_reason.store(reason, .release);
+        self.exited.store(true, .release);
+        if (self.supervisor) |sup| sup.onActorExit(self, reason);
+    }
+
+    /// Non-blocking send. Fails when the mailbox is full.
+    pub fn send(self: *Actor, msg: Message) !void {
+        if (!self.mailbox.tryPush(msg)) return error.MailboxFull;
+    }
+
+    /// Link `other` to this actor: when this actor exits, `other` gets an
+    /// exit message. (Bidirectional links are two `link` calls.)
+    pub fn link(self: *Actor, other: *Actor) !void {
+        self.links_mutex.lock();
+        defer self.links_mutex.unlock();
+        try self.links.append(self.allocator, other.id);
+    }
+
+    pub fn stop(self: *Actor) void {
+        self.send(.{ .control = .shutdown }) catch {};
+    }
+
+    pub fn join(self: *Actor) void {
+        if (self.thread) |t| t.join();
+    }
+
+    pub fn deinit(self: *Actor) void {
+        // Drain any undelivered text messages.
+        while (self.mailbox.tryPop()) |msg| {
+            if (msg == .text) self.allocator.free(msg.text);
+        }
+        self.mailbox.deinit();
+        self.links.deinit(self.allocator);
+        self.allocator.free(self.name);
+        self.allocator.destroy(self);
+    }
+};
+
+/// A tiny actor whose handler just counts text messages. Used by tests
+/// and by the supervisor's restart proof.
+pub const CounterActor = struct {
+    count: std.atomic.Value(u64) = .init(0),
+    crash_on: ?[]const u8 = null,
+
+    pub fn handler(actor: *Actor, msg: Message) anyerror!void {
+        const self: *CounterActor = @ptrCast(@alignCast(actor.handler_ctx));
+        switch (msg) {
+            .text => |text| {
+                defer actor.allocator.free(text);
+                if (self.crash_on) |needle| {
+                    if (std.mem.eql(u8, text, needle)) return error.ActorCrashed;
+                }
+                _ = self.count.fetchAdd(1, .monotonic);
+            },
+            else => {},
+        }
+    }
+};
+
+test "actor: send, handle, mailbox full" {
+    const alloc = std.testing.allocator;
+    var counter = CounterActor{};
+    const actor = try Actor.spawn(alloc, null, 1, try alloc.dupe(u8, "counter"), CounterActor.handler, &counter, .{});
+    defer {
+        actor.stop();
+        actor.join();
+        actor.deinit();
+    }
+    for (0..10) |i| {
+        const text = try std.fmt.allocPrint(alloc, "msg-{d}", .{i});
+        try actor.send(.{ .text = text });
+    }
+    var waited: usize = 0;
+    while (counter.count.load(.monotonic) < 10 and waited < 5000) : (waited += 1) {
+        sys.sleepNs(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expectEqual(@as(u64, 10), counter.count.load(.monotonic));
+}
+
+test "actor: crash kills only that actor" {
+    const alloc = std.testing.allocator;
+    var counter = CounterActor{ .crash_on = "boom" };
+    const actor = try Actor.spawn(alloc, null, 2, try alloc.dupe(u8, "crashy"), CounterActor.handler, &counter, .{});
+    defer actor.deinit();
+    try actor.send(.{ .text = try alloc.dupe(u8, "ok") });
+    try actor.send(.{ .text = try alloc.dupe(u8, "boom") });
+    var waited: usize = 0;
+    while (!actor.exited.load(.monotonic) and waited < 5000) : (waited += 1) {
+        sys.sleepNs(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(actor.exited.load(.monotonic));
+    try std.testing.expectEqual(ExitReason.crashed, actor.exit_reason.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), counter.count.load(.monotonic));
+    actor.join();
+}

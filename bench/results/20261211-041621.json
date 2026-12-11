@@ -1,0 +1,42 @@
+{
+  "timestamp": "20261211-041621",
+  "connections": 1000,
+  "duration_s": 10,
+  "workload": "mixed",
+  "results": {
+    "zig": {
+      "mode": "load",
+      "impl": "zig",
+      "workload": "mixed",
+      "connections_requested": 1000,
+      "connections_held": 1000,
+      "ops_total": 21200,
+      "ops_sec": 2010.8,
+      "p50_ms": 394.594,
+      "p99_ms": 1587.205,
+      "max_ms": 3425.226,
+      "mean_ms": 401.916,
+      "errors": 0,
+      "server_max_rss_mb": 373.2,
+      "duration_s": 10.543,
+      "port": 5555
+    },
+    "erlang": {
+      "mode": "load",
+      "impl": "erlang",
+      "workload": "mixed",
+      "connections_requested": 1000,
+      "connections_held": 1000,
+      "ops_total": 66171,
+      "ops_sec": 6548.7,
+      "p50_ms": 144.181,
+      "p99_ms": 197.776,
+      "max_ms": 235.901,
+      "mean_ms": 146.825,
+      "errors": 0,
+      "server_max_rss_mb": 86.0,
+      "duration_s": 10.104,
+      "port": 5556
+    }
+  }
+}

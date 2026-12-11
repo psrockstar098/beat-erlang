@@ -1,0 +1,325 @@
+//! CRDTs (hand-built): G-Counter and OR-Set with merge functions.
+//!
+//! G-Counter: one entry per node id; a node's local increments only ever
+//! raise its own entry, so merging is a per-entry max. Total = sum.
+//!
+//! OR-Set (observed-remove set): every add carries a globally unique tag
+//! (node id + local sequence). An element is present when it has at least
+//! one add tag that has not been removed. Merge = union of add tags and
+//! union of remove tags. Remove only removes tags the remover has observed,
+//! so a concurrent add wins over a remove (add-wins semantics).
+//! A remove issued by a node that has NOT observed an add cannot remove it.
+
+const std = @import("std");
+const testing = std.testing;
+
+/// Grow-only counter with one entry per replica.
+pub const GCounter = struct {
+    entries: std.StringHashMap(i64),
+    allocator: std.mem.Allocator,
+
+    pub fn init(allocator: std.mem.Allocator) GCounter {
+        return .{ .entries = std.StringHashMap(i64).init(allocator), .allocator = allocator };
+    }
+
+    pub fn deinit(self: *GCounter) void {
+        var it = self.entries.keyIterator();
+        while (it.next()) |k| self.allocator.free(k.*);
+        self.entries.deinit();
+    }
+
+    pub fn increment(self: *GCounter, node_id: []const u8, delta: i64) !void {
+        const gop = try self.entries.getOrPut(node_id);
+        if (!gop.found_existing) {
+            gop.key_ptr.* = try self.allocator.dupe(u8, node_id);
+            gop.value_ptr.* = 0;
+        }
+        gop.value_ptr.* += delta;
+    }
+
+    /// Idempotent set: the entry becomes max(current, value). This is
+    /// what replication and WAL replay use, so a duplicated or replayed
+    /// INCR record can never double-count.
+    pub fn setEntry(self: *GCounter, node_id: []const u8, value: i64) !void {
+        const gop = try self.entries.getOrPut(node_id);
+        if (!gop.found_existing) {
+            gop.key_ptr.* = try self.allocator.dupe(u8, node_id);
+            gop.value_ptr.* = value;
+        } else if (value > gop.value_ptr.*) {
+            gop.value_ptr.* = value;
+        }
+    }
+
+    pub fn getEntry(self: *const GCounter, node_id: []const u8) i64 {
+        return self.entries.get(node_id) orelse 0;
+    }
+
+    /// Merge another counter into this one (per-entry max).
+    pub fn merge(self: *GCounter, other: *const GCounter) !void {
+        var it = other.entries.iterator();
+        while (it.next()) |entry| {
+            const gop = try self.entries.getOrPut(entry.key_ptr.*);
+            if (!gop.found_existing) {
+                gop.key_ptr.* = try self.allocator.dupe(u8, entry.key_ptr.*);
+                gop.value_ptr.* = entry.value_ptr.*;
+            } else if (entry.value_ptr.* > gop.value_ptr.*) {
+                gop.value_ptr.* = entry.value_ptr.*;
+            }
+        }
+    }
+
+    pub fn total(self: *const GCounter) i64 {
+        var sum: i64 = 0;
+        var it = self.entries.valueIterator();
+        while (it.next()) |v| sum += v.*;
+        return sum;
+    }
+
+    /// Serialize as `node:count,node:count` (used by WAL replay / gossip).
+    pub fn serialize(self: *const GCounter, allocator: std.mem.Allocator) ![]u8 {
+        var aw: std.Io.Writer.Allocating = .init(allocator);
+        errdefer aw.deinit();
+        var first = true;
+        var it = self.entries.iterator();
+        while (it.next()) |entry| {
+            if (!first) try aw.writer.writeByte(',');
+            first = false;
+            try aw.writer.print("{s}:{d}", .{ entry.key_ptr.*, entry.value_ptr.* });
+        }
+        return aw.toOwnedSlice();
+    }
+
+    pub fn deserialize(allocator: std.mem.Allocator, text: []const u8) !GCounter {
+        var counter = GCounter.init(allocator);
+        errdefer counter.deinit();
+        if (text.len == 0) return counter;
+        var parts = std.mem.splitScalar(u8, text, ',');
+        while (parts.next()) |part| {
+            const colon = std.mem.indexOfScalar(u8, part, ':') orelse continue;
+            const node = part[0..colon];
+            const value = std.fmt.parseInt(i64, part[colon + 1 ..], 10) catch continue;
+            const gop = try counter.entries.getOrPut(node);
+            if (!gop.found_existing) {
+                gop.key_ptr.* = try allocator.dupe(u8, node);
+                gop.value_ptr.* = value;
+            } else if (value > gop.value_ptr.*) {
+                gop.value_ptr.* = value;
+            }
+        }
+        return counter;
+    }
+};
+
+/// Observed-remove set. Tags are strings (normally `node:seq`).
+pub const OrSet = struct {
+    /// member -> set of add tags not yet removed
+    adds: std.StringHashMap(std.StringHashMap(void)),
+    /// member -> set of remove tags (tombstones)
+    removes: std.StringHashMap(std.StringHashMap(void)),
+    allocator: std.mem.Allocator,
+
+    pub fn init(allocator: std.mem.Allocator) OrSet {
+        return .{
+            .adds = std.StringHashMap(std.StringHashMap(void)).init(allocator),
+            .removes = std.StringHashMap(std.StringHashMap(void)).init(allocator),
+            .allocator = allocator,
+        };
+    }
+
+    pub fn deinit(self: *OrSet) void {
+        deinitTagMap(self.allocator, &self.adds);
+        deinitTagMap(self.allocator, &self.removes);
+    }
+
+    fn deinitTagMap(allocator: std.mem.Allocator, map: *std.StringHashMap(std.StringHashMap(void))) void {
+        var it = map.iterator();
+        while (it.next()) |entry| {
+            allocator.free(entry.key_ptr.*);
+            var tags = entry.value_ptr.*;
+            var tit = tags.keyIterator();
+            while (tit.next()) |t| allocator.free(t.*);
+            tags.deinit();
+        }
+        map.deinit();
+    }
+
+    pub fn add(self: *OrSet, member: []const u8, tag: []const u8) !void {
+        const gop = try self.adds.getOrPut(member);
+        if (!gop.found_existing) {
+            gop.key_ptr.* = try self.allocator.dupe(u8, member);
+            gop.value_ptr.* = std.StringHashMap(void).init(self.allocator);
+        }
+        if (gop.value_ptr.contains(tag)) return; // already observed
+        try gop.value_ptr.*.put(try self.allocator.dupe(u8, tag), {});
+    }
+
+    /// Remove every tag of `member` that this replica has observed.
+    /// Returns the removed tags (caller owns them) so replication can carry
+    /// the exact tombstones.
+    pub fn remove(self: *OrSet, member: []const u8) ![][]u8 {
+        var removed: std.ArrayList([]u8) = .empty;
+        errdefer removed.deinit(self.allocator);
+        if (self.adds.getPtr(member)) |tags| {
+            var tit = tags.keyIterator();
+            while (tit.next()) |t| {
+                const tag = t.*;
+                try removed.append(self.allocator, try self.allocator.dupe(u8, tag));
+                const rgop = try self.removes.getOrPut(member);
+                if (!rgop.found_existing) {
+                    rgop.key_ptr.* = try self.allocator.dupe(u8, member);
+                    rgop.value_ptr.* = std.StringHashMap(void).init(self.allocator);
+                }
+                try rgop.value_ptr.*.put(try self.allocator.dupe(u8, tag), {});
+            }
+            // Clear observed adds; unobserved concurrent adds still win.
+            var it = tags.keyIterator();
+            while (it.next()) |t| self.allocator.free(t.*);
+            tags.clearRetainingCapacity();
+        }
+        return removed.toOwnedSlice(self.allocator);
+    }
+
+    pub fn contains(self: *const OrSet, member: []const u8) bool {
+        const tags = self.adds.get(member) orelse return false;
+        if (tags.count() == 0) return false;
+        // An add tag counts only if it is not tombstoned.
+        var it = tags.keyIterator();
+        while (it.next()) |tag| {
+            if (self.removes.get(member)) |rtags| {
+                if (rtags.contains(tag.*)) continue;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /// Merge another OR-Set into this one (union of tags, union of tombstones).
+    pub fn merge(self: *OrSet, other: *const OrSet) !void {
+        try mergeTagMap(self.allocator, &self.adds, &other.adds);
+        try mergeTagMap(self.allocator, &self.removes, &other.removes);
+        // Drop add tags that are now tombstoned, keeping the map small.
+        var it = self.adds.iterator();
+        while (it.next()) |entry| {
+            if (self.removes.get(entry.key_ptr.*)) |rtags| {
+                var tit = entry.value_ptr.keyIterator();
+                var doomed: std.ArrayList([]const u8) = .empty;
+                defer doomed.deinit(self.allocator);
+                while (tit.next()) |t| {
+                    if (rtags.contains(t.*)) try doomed.append(self.allocator, t.*);
+                }
+                for (doomed.items) |tag| {
+                    _ = entry.value_ptr.remove(tag);
+                    self.allocator.free(tag);
+                }
+            }
+        }
+    }
+
+    fn mergeTagMap(
+        allocator: std.mem.Allocator,
+        dst: *std.StringHashMap(std.StringHashMap(void)),
+        src: *const std.StringHashMap(std.StringHashMap(void)),
+    ) !void {
+        var it = src.iterator();
+        while (it.next()) |entry| {
+            const gop = try dst.getOrPut(entry.key_ptr.*);
+            if (!gop.found_existing) {
+                gop.key_ptr.* = try allocator.dupe(u8, entry.key_ptr.*);
+                gop.value_ptr.* = std.StringHashMap(void).init(allocator);
+            }
+            var tit = entry.value_ptr.keyIterator();
+            while (tit.next()) |tag| {
+                if (!gop.value_ptr.contains(tag.*)) {
+                    try gop.value_ptr.put(try allocator.dupe(u8, tag.*), {});
+                }
+            }
+        }
+    }
+
+    /// All members currently present.
+    pub fn members(self: *const OrSet, allocator: std.mem.Allocator) ![][]u8 {
+        var out: std.ArrayList([]u8) = .empty;
+        errdefer out.deinit(allocator);
+        var it = self.adds.keyIterator();
+        while (it.next()) |member| {
+            if (self.contains(member.*)) try out.append(allocator, try allocator.dupe(u8, member.*));
+        }
+        return out.toOwnedSlice(allocator);
+    }
+};
+
+test "gcounter: concurrent increments merge correctly" {
+    const alloc = testing.allocator;
+    var a = GCounter.init(alloc);
+    defer a.deinit();
+    var b = GCounter.init(alloc);
+    defer b.deinit();
+
+    try a.increment("node-a", 5);
+    try a.increment("node-a", 3);
+    try b.increment("node-b", 7);
+    try b.increment("node-a", 2); // b saw an older value of node-a
+
+    try a.merge(&b);
+    try b.merge(&a);
+    try testing.expectEqual(@as(i64, 15), a.total());
+    try testing.expectEqual(@as(i64, 15), b.total());
+
+    // Merge is idempotent and commutative.
+    try a.merge(&b);
+    try testing.expectEqual(@as(i64, 15), a.total());
+}
+
+test "gcounter: serialize round trip" {
+    const alloc = testing.allocator;
+    var a = GCounter.init(alloc);
+    defer a.deinit();
+    try a.increment("n1", 4);
+    try a.increment("n2", 9);
+    const text = try a.serialize(alloc);
+    defer alloc.free(text);
+    var b = try GCounter.deserialize(alloc, text);
+    defer b.deinit();
+    try testing.expectEqual(@as(i64, 13), b.total());
+}
+
+test "orset: add, contains, merge, add-wins over remove" {
+    const alloc = testing.allocator;
+    var a = OrSet.init(alloc);
+    defer a.deinit();
+    var b = OrSet.init(alloc);
+    defer b.deinit();
+
+    try a.add("x", "node-a:1");
+    try a.add("y", "node-a:2");
+    try testing.expect(a.contains("x"));
+    try testing.expect(!a.contains("z"));
+
+    // b removes x having observed a's add, then a concurrently adds x again.
+    try b.merge(&a);
+    const removed = try b.remove("x");
+    defer {
+        for (removed) |t| alloc.free(t);
+        alloc.free(removed);
+    }
+    try testing.expect(!b.contains("x"));
+    try a.add("x", "node-a:3"); // concurrent add, new tag b never saw
+
+    try a.merge(&b);
+    try b.merge(&a);
+    // Add-wins: the new tag survives the remove.
+    try testing.expect(a.contains("x"));
+    try testing.expect(b.contains("x"));
+    try testing.expect(a.contains("y"));
+
+    // A remove that has observed ALL tags really removes the element.
+    var c = OrSet.init(alloc);
+    defer c.deinit();
+    try c.merge(&a);
+    const removed2 = try c.remove("x");
+    defer {
+        for (removed2) |t| alloc.free(t);
+        alloc.free(removed2);
+    }
+    try testing.expect(!c.contains("x"));
+}
