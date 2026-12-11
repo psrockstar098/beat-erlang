@@ -20,6 +20,7 @@ protocol() ->
     ok = application:set_env(beat_erlang, port, ?PORT),
     ok = application:set_env(beat_erlang, data_dir, ?DATA_DIR),
     ok = application:set_env(beat_erlang, peers, []),
+    ok = application:set_env(beat_erlang, gossip, false),
     ok = application:set_env(beat_erlang, tls, false),
     {ok, _} = application:ensure_all_started(beat_erlang),
     try
@@ -37,8 +38,15 @@ protocol() ->
         ?assertEqual(<<":1">>, cmd(A, <<"DEL foo">>)),
         ?assertEqual(<<":0">>, cmd(A, <<"DEL foo">>)),
         ?assertEqual(<<"$-1">>, cmd(A, <<"GET foo">>)),
+        %% No peers + no --gossip: the gossip port binds nothing.
+        ?assertEqual({error, econnrefused},
+                     gen_tcp:connect("127.0.0.1", ?PORT + 1000,
+                                     [binary, {active, false}], 1000)),
         %% Malformed / unknown input -> -ERR, connection stays up.
-        ?assertMatch(<<"-ERR", _/binary>>, cmd(A, <<"BOGUS">>)),
+        %% The unknown command is never reflected back raw.
+        ?assertEqual(<<"-ERR unknown command">>, cmd(A, <<"BOGUS">>)),
+        ?assertEqual(<<"-ERR unknown command">>,
+                     cmd(A, <<27, "[31mEVIL">>)),
         ?assertMatch(<<"-ERR", _/binary>>, cmd(A, <<"SET onlyone">>)),
         ?assertMatch(<<"-ERR", _/binary>>, cmd(A, <<"GET">>)),
         ?assertEqual(<<"+PONG">>, cmd(A, <<"PING">>)),

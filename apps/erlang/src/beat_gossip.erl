@@ -5,10 +5,21 @@
 %%   {ping, NodeId, Seq, GossipPort} liveness probe
 %%   {ack, NodeId, Seq, GossipPort}  probe reply
 %%   {join, NodeId, TcpPort, GossipPort}
-%%   {members, NodeId, [{NodeId, AddrStr, TcpPort, GossipPort}]}
-%%   {kv_op, Op}                    one replicated mutation
+%%   {members, NodeId, GossipPort,
+%%             [{NodeId, AddrStr, TcpPort, GossipPort}]}
+%%   {kv_op, NodeId, GossipPort, Op} one replicated mutation
 %%   {state_req, NodeId, GossipPort} anti-entropy request
-%%   {state, NodeId, GossipPort, [Op]} full state dump (anti-entropy)
+%%   {state, NodeId, GossipPort, [Op]} state dump chunk
+%%     (anti-entropy / join; a full dump is sent as several
+%%     chunks so one frame stays small)
+%%
+%% Every message carries the sender's NodeId + gossip port so the
+%% receiver can check it against the configured/known peer set
+%% before acting (see docs/security-erlang.md). Terms are decoded
+%% with binary_to_term(..., [safe]) and every field/op is
+%% schema-validated; malformed messages are dropped, never crash
+%% this server. There is NO cryptographic peer authentication:
+%% gossip requires a trusted network.
 %%
 %% Liveness: ping a random peer every 1s; a missed ack within
 %% 500ms marks the peer suspect, 3 consecutive misses mark it dead.
@@ -27,13 +38,18 @@
 %% transport; only the framing differs.
 %%
 %% Peers are given on the CLI as host:tcp_port; the gossip port is
-%% derived as tcp_port + 1000. Ops carry their origin implicitly:
+%% derived as tcp_port + 1000. The gossip sockets bind ONLY when
+%% peers are configured or --gossip is given; with configured
+%% peers and no --gossip, messages from unknown senders are
+%% dropped (no unauthenticated state dump or write). --gossip
+%% additionally allows join-based formation from unknown peers.
+%% Ops carry their origin implicitly:
 %% a node applies a received op to its KV store (and WAL) but never
 %% re-broadcasts it, so there are no replication loops.
 -module(beat_gossip).
 -behaviour(gen_server).
 
--export([start_link/3, broadcast/1, members/0]).
+-export([start_link/3, start_link/4, broadcast/1, members/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -define(PING_INTERVAL_MS, 1000).
@@ -51,6 +67,14 @@
 -define(CONNECT_BACKOFF_MIN_MS, 500).
 -define(CONNECT_BACKOFF_MAX_MS, 10000).
 -define(TCP_SEND_TIMEOUT_MS, 1000).
+%% Hardening caps (cheap, off the client serving path): one gossip
+%% TCP frame, peer-set size, ops per state chunk, members per
+%% message, and how long a gossip TCP reader waits for a frame.
+-define(MAX_FRAME_BYTES, 1048576).
+-define(MAX_PEERS, 128).
+-define(MAX_STATE_OPS, 8192).
+-define(STATE_CHUNK_BYTES, 49152).
+-define(TCP_RECV_TIMEOUT_MS, 60000).
 
 -record(peer, {node_id :: binary() | undefined,
                addr :: inet:ip_address(),
@@ -72,14 +96,22 @@
                 %% {Ip, Port} -> {NextTryMonotonicMs, Failures}
                 connect_backoff = #{} :: #{term() => {integer(), non_neg_integer()}},
                 seq :: non_neg_integer(),
-                pending :: #{non_neg_integer() => {term(), reference()}}}).
+                pending :: #{non_neg_integer() => {term(), reference()}},
+                %% sockets bound (peers configured or --gossip)
+                enabled = false :: boolean(),
+                %% --gossip: accept join/formation from unknown peers
+                open_join = false :: boolean()}).
 
 %% ------------------------------------------------------------------
 %% API
 %% ------------------------------------------------------------------
 
 start_link(TcpPort, DataDir, Peers) ->
-    gen_server:start_link({local, ?MODULE}, ?MODULE, {TcpPort, DataDir, Peers}, []).
+    start_link(TcpPort, DataDir, Peers, false).
+
+start_link(TcpPort, DataDir, Peers, GossipFlag) ->
+    gen_server:start_link({local, ?MODULE}, ?MODULE,
+                          {TcpPort, DataDir, Peers, GossipFlag}, []).
 
 %% Fire-and-forget broadcast of a mutation op. No-op when gossip
 %% is not running (single node, no peers).
@@ -108,16 +140,23 @@ members() -> gen_server:call(?MODULE, members).
 %% gen_server
 %% ------------------------------------------------------------------
 
-init({TcpPort, DataDir, Peers}) ->
+init({TcpPort, DataDir, Peers, GossipFlag}) ->
     process_flag(trap_exit, true),
     NodeId = beat_kv:node_id(DataDir),
     GossipPort = TcpPort + ?GOSSIP_PORT_OFFSET,
+    %% No peers and no --gossip: bind NOTHING. A standalone node
+    %% must not expose an unauthenticated gossip port that dumps
+    %% or accepts state. This process still runs so broadcast/1
+    %% and members/0 keep working (both no-ops when disabled).
+    Enabled = Peers =/= [] orelse GossipFlag,
+    OpenJoin = GossipFlag,
     %% UDP socket is best-effort: if the port is already taken (or
     %% UDP is unavailable), gossip runs over TCP instead and the
     %% node still starts. A failed UDP bind must never take the
     %% whole node down.
     {Sock, UdpOk} =
-        case gen_udp:open(GossipPort, [binary, {active, true}, {reuseaddr, true}]) of
+        case Enabled andalso
+             gen_udp:open(GossipPort, [binary, {active, true}, {reuseaddr, true}]) of
             {ok, UdpSock} ->
                 %% Probe UDP: this sandbox VM blocks it outright
                 %% (EPERM on send). If the probe fails, gossip runs
@@ -128,16 +167,18 @@ init({TcpPort, DataDir, Peers}) ->
                             {error, _} -> false
                         end,
                 {UdpSock, Probe};
-            {error, _} ->
+            _ ->
                 {undefined, false}
         end,
     %% A TCP gossip listener always runs (fallback transport, and
     %% the target for peers that are dead over UDP).
-    TcpListen = case gen_tcp:listen(GossipPort, [binary, {packet, 4},
+    TcpListen = case Enabled andalso
+                     gen_tcp:listen(GossipPort, [binary, {packet, 4},
+                                                 {packet_size, ?MAX_FRAME_BYTES},
                                                  {active, false}, {reuseaddr, true},
                                                  {backlog, 16}]) of
                     {ok, LS} -> LS;
-                    {error, _} -> undefined
+                    _ -> undefined
                 end,
     %% NOTE: capture self() BEFORE spawn_link: self() inside the
     %% spawned fun would be the acceptor's own pid, and the readers
@@ -148,7 +189,10 @@ init({TcpPort, DataDir, Peers}) ->
                       undefined -> undefined;
                       _ -> spawn_link(fun() -> accept_tcp(TcpListen, Server) end)
                   end,
-    PeerMap = lists:foldl(fun({Host, Port}, Acc) ->
+    PeerMap = lists:foldl(fun({Host, Port}, Acc)
+                                when is_integer(Port), Port >= 1,
+                                     Port + ?GOSSIP_PORT_OFFSET =< 65535,
+                                     map_size(Acc) < ?MAX_PEERS ->
                                   case inet:getaddr(Host, inet) of
                                       {ok, Ip} ->
                                           Key = {Ip, Port + ?GOSSIP_PORT_OFFSET},
@@ -159,13 +203,15 @@ init({TcpPort, DataDir, Peers}) ->
                                                     last_seen = erlang:monotonic_time(second)},
                                           maps:put(Key, P, Acc);
                                       {error, _} -> Acc
-                                  end
+                                  end;
+                             (_BadPeer, Acc) -> Acc
                           end, #{}, Peers),
     note_peers(PeerMap),
     S = #state{sock = Sock, udp_ok = UdpOk, tcp_listen = TcpListen,
                tcp_acceptor = TcpAcceptor, node_id = NodeId, tcp_port = TcpPort,
                gossip_port = GossipPort, peers = PeerMap, conns = #{},
-               seq = 0, pending = #{}},
+               seq = 0, pending = #{},
+               enabled = Enabled, open_join = OpenJoin},
     %% Announce ourselves to every configured peer — deferred out
     %% of init: gossip starts BEFORE the acceptor now, and a dead
     %% peer's connect timeout in init would delay the listener.
@@ -186,7 +232,8 @@ handle_cast({broadcast, Op}, S) ->
     %% connect-backoff limited (see connect_and_send), so this
     %% fold never blocks on it for long.
     S2 = lists:foldl(fun(P, Acc) ->
-                             {_, Acc2} = send_msg(Acc, P, {kv_op, Op}),
+                             {_, Acc2} = send_msg(Acc, P, {kv_op, S#state.node_id,
+                                                 S#state.gossip_port, Op}),
                              Acc2
                      end, S, maps:values(S#state.peers)),
     {noreply, S2};
@@ -220,7 +267,10 @@ handle_info({ping_timeout, Seq}, S) ->
     end;
 handle_info({udp, Sock, Ip, Port, Packet}, #state{sock = Sock} = S) ->
     %% A stray non-term datagram must not crash the server.
-    case (catch binary_to_term(Packet)) of
+    %% [safe]: no new atoms, no funs/pids/refs from the wire.
+    %% Every atom in a legit message already exists in this
+    %% loaded module (or beat_kv, loaded before gossip starts).
+    case (catch binary_to_term(Packet, [safe])) of
         {'EXIT', _} -> {noreply, S};
         Term -> {noreply, handle_datagram(Term, Ip, Port, S)}
     end;
@@ -245,103 +295,286 @@ terminate(_Reason, #state{sock = Sock, tcp_listen = LS, conns = Conns}) ->
 %% UDP datagrams
 %% ------------------------------------------------------------------
 
-handle_datagram({ping, FromId, Seq, _GossipPort}, Ip, Port, S) ->
-    S2 = note_peer(S, FromId, Ip, Port),
-    {_, S3} = send_msg_to(S2, Ip, Port, {ack, S2#state.node_id, Seq, S2#state.gossip_port}),
-    S3;
-handle_datagram({ack, FromId, Seq, _GossipPort}, Ip, Port, S) ->
-    S2 = note_peer(S, FromId, Ip, Port),
-    ack_received(S2, Seq);
-handle_datagram({join, FromId, TcpPort, GossipPort}, Ip, _Port, S) ->
-    S2 = note_peer(S, FromId, Ip, GossipPort),
-    Members = [{S2#state.node_id, self_addr(), S2#state.tcp_port, S2#state.gossip_port}] ++
-              [{P#peer.node_id, inet:ntoa(P#peer.addr), P#peer.tcp_port, P#peer.gossip_port}
-               || P <- maps:values(S2#state.peers), P#peer.node_id =/= undefined],
-    {_, S3} = send_msg_to(S2, Ip, GossipPort, {members, S2#state.node_id, Members}),
-    {_, S4} = send_msg_to(S3, Ip, GossipPort, {state, S3#state.node_id, S3#state.gossip_port, beat_kv:dump()}),
-    _ = TcpPort,
-    S4;
-handle_datagram({members, _FromId, Members}, _Ip, _Port, S) ->
-    lists:foldl(fun({NodeId, AddrStr, TcpPort, GossipPort}, Acc) ->
-                        %% Never add ourselves as a peer.
-                        case NodeId =:= Acc#state.node_id of
-                            true -> Acc;
-                            false ->
-                        case inet:getaddr(AddrStr, inet) of
-                            {error, _} -> Acc;
-                            {ok, Addr} ->
-                                Key = {Addr, GossipPort},
-                                %% One entry per node id: if this node
-                                %% is already known under another
-                                %% address, keep the known-good one
-                                %% (see note_peer).
-                                Known = [true || {_, P} <- maps:to_list(Acc#state.peers),
-                                                P#peer.node_id =:= NodeId],
-                                case {maps:find(Key, Acc#state.peers), Known} of
-                                    {{ok, _}, _} -> Acc;
-                                    {error, [_ | _]} -> Acc;
-                                    {error, []} ->
-                                        P = #peer{node_id = NodeId, addr = Addr,
-                                                  tcp_port = TcpPort, gossip_port = GossipPort,
-                                                  status = alive, missed = 0,
-                                                  last_seen = erlang:monotonic_time(second)},
-                                        note_peers(#{peer => true}),
-                                        Acc#state{peers = maps:put(Key, P, Acc#state.peers)}
-                                end
-                        end
-                        end
-                end, S, Members);
-handle_datagram({kv_op, Op}, _Ip, _Port, S) ->
-    ok = beat_kv:apply_remote(Op),
-    S;
-handle_datagram({state_req, FromId, _GossipPort}, Ip, Port, S) ->
-    S2 = note_peer(S, FromId, Ip, Port),
-    {_, S3} = send_msg_to(S2, Ip, Port, {state, S2#state.node_id, S2#state.gossip_port, beat_kv:dump()}),
-    S3;
-handle_datagram({state, _FromId, _GossipPort, Ops}, _Ip, _Port, S) ->
-    lists:foreach(fun(Op) -> ok = beat_kv:apply_remote(Op) end, Ops),
-    S;
+%% Every clause validates the message shape AND the sender
+%% (authorized/4) before acting. Anything else falls through to
+%% the catch-all and is dropped: a malformed or unauthenticated
+%% message must never crash gossip, a shard, or the coordinator,
+%% and must never trigger a state dump or a write.
+
+handle_datagram({ping, FromId, Seq, GossipPort}, Ip, Port, S) ->
+    case valid_sender(FromId, GossipPort) andalso valid_seq(Seq)
+         andalso Port =:= GossipPort
+         andalso authorized(S, Ip, GossipPort, FromId) of
+        true ->
+            S2 = note_peer(S, FromId, Ip, GossipPort),
+            {_, S3} = send_msg_to(S2, Ip, Port,
+                                  {ack, S2#state.node_id, Seq,
+                                   S2#state.gossip_port}),
+            S3;
+        false -> S
+    end;
+handle_datagram({ack, FromId, Seq, GossipPort}, Ip, Port, S) ->
+    case valid_sender(FromId, GossipPort) andalso valid_seq(Seq)
+         andalso Port =:= GossipPort
+         andalso authorized(S, Ip, GossipPort, FromId) of
+        true -> ack_received(note_peer(S, FromId, Ip, GossipPort), Seq);
+        false -> S
+    end;
+handle_datagram({join, FromId, TcpPort, GossipPort}, Ip, Port, S) ->
+    case valid_sender(FromId, GossipPort) andalso valid_port(TcpPort)
+         andalso GossipPort =:= TcpPort + ?GOSSIP_PORT_OFFSET
+         andalso Port =:= GossipPort
+         andalso authorized(S, Ip, GossipPort, FromId) of
+        true -> handle_join(S, FromId, Ip, GossipPort);
+        false -> S
+    end;
+handle_datagram({members, FromId, GossipPort, Members}, Ip, Port, S) ->
+    case valid_sender(FromId, GossipPort) andalso Port =:= GossipPort
+         andalso authorized(S, Ip, GossipPort, FromId) of
+        true -> apply_members(S, Members);
+        false -> S
+    end;
+handle_datagram({kv_op, FromId, GossipPort, Op}, Ip, Port, S) ->
+    case valid_sender(FromId, GossipPort) andalso Port =:= GossipPort
+         andalso authorized(S, Ip, GossipPort, FromId) of
+        true -> apply_op(S, Op);
+        false -> S
+    end;
+handle_datagram({state_req, FromId, GossipPort}, Ip, Port, S) ->
+    case valid_sender(FromId, GossipPort) andalso Port =:= GossipPort
+         andalso authorized(S, Ip, GossipPort, FromId) of
+        true ->
+            S2 = note_peer(S, FromId, Ip, GossipPort),
+            send_state(S2, Ip, GossipPort);
+        false -> S
+    end;
+handle_datagram({state, FromId, GossipPort, Ops}, Ip, Port, S) ->
+    case valid_sender(FromId, GossipPort) andalso Port =:= GossipPort
+         andalso authorized(S, Ip, GossipPort, FromId) of
+        true -> apply_state(S, Ops);
+        false -> S
+    end;
 handle_datagram(_Unknown, _Ip, _Port, S) -> S.
 
 %% ------------------------------------------------------------------
 %% TCP messages (framed terms forwarded by tcp_reader)
 %% PeerIp is the TCP peer's address; the sender's gossip port is
-%% known only from join/member messages or the peers map, so
-%% liveness updates resolve the peer by NodeId.
+%% carried in every message and checked against the known peer
+%% set exactly as on UDP (the TCP source port is ephemeral).
 %% ------------------------------------------------------------------
 
 handle_tcp_msg({ping, FromId, Seq, GossipPort}, PeerIp, S) ->
-    %% The ping carries the sender's gossip port: on TCP the
-    %% datagram source port does not exist, so without this the
-    %% peer could never be resolved (and no ack would ever flow).
-    S2 = note_peer(S, FromId, PeerIp, GossipPort),
-    {_, S3} = send_msg_to(S2, PeerIp, GossipPort, {ack, S2#state.node_id, Seq, S2#state.gossip_port}),
-    S3;
+    case valid_sender(FromId, GossipPort) andalso valid_seq(Seq)
+         andalso authorized(S, PeerIp, GossipPort, FromId) of
+        true ->
+            S2 = note_peer(S, FromId, PeerIp, GossipPort),
+            {_, S3} = send_msg_to(S2, PeerIp, GossipPort,
+                                  {ack, S2#state.node_id, Seq,
+                                   S2#state.gossip_port}),
+            S3;
+        false -> S
+    end;
 handle_tcp_msg({ack, FromId, Seq, GossipPort}, PeerIp, S) ->
-    S2 = note_peer(S, FromId, PeerIp, GossipPort),
-    ack_received(S2, Seq);
+    case valid_sender(FromId, GossipPort) andalso valid_seq(Seq)
+         andalso authorized(S, PeerIp, GossipPort, FromId) of
+        true -> ack_received(note_peer(S, FromId, PeerIp, GossipPort), Seq);
+        false -> S
+    end;
 handle_tcp_msg({join, FromId, TcpPort, GossipPort}, PeerIp, S) ->
-    S2 = note_peer(S, FromId, PeerIp, GossipPort),
-    Members = [{S2#state.node_id, self_addr(), S2#state.tcp_port, S2#state.gossip_port}] ++
-              [{P#peer.node_id, inet:ntoa(P#peer.addr), P#peer.tcp_port, P#peer.gossip_port}
-               || P <- maps:values(S2#state.peers), P#peer.node_id =/= undefined],
-    {_, S3} = send_msg_to(S2, PeerIp, GossipPort, {members, S2#state.node_id, Members}),
-    {_, S4} = send_msg_to(S3, PeerIp, GossipPort, {state, S3#state.node_id, S3#state.gossip_port, beat_kv:dump()}),
-    _ = TcpPort,
-    S4;
-handle_tcp_msg({members, _FromId, Members}, _PeerIp, S) ->
-    handle_datagram({members, undefined, Members}, undefined, undefined, S);
-handle_tcp_msg({kv_op, Op}, _PeerIp, S) ->
-    ok = beat_kv:apply_remote(Op),
-    S;
+    case valid_sender(FromId, GossipPort) andalso valid_port(TcpPort)
+         andalso GossipPort =:= TcpPort + ?GOSSIP_PORT_OFFSET
+         andalso authorized(S, PeerIp, GossipPort, FromId) of
+        true -> handle_join(S, FromId, PeerIp, GossipPort);
+        false -> S
+    end;
+handle_tcp_msg({members, FromId, GossipPort, Members}, PeerIp, S) ->
+    case valid_sender(FromId, GossipPort)
+         andalso authorized(S, PeerIp, GossipPort, FromId) of
+        true -> apply_members(S, Members);
+        false -> S
+    end;
+handle_tcp_msg({kv_op, FromId, GossipPort, Op}, PeerIp, S) ->
+    case valid_sender(FromId, GossipPort)
+         andalso authorized(S, PeerIp, GossipPort, FromId) of
+        true -> apply_op(S, Op);
+        false -> S
+    end;
 handle_tcp_msg({state_req, FromId, GossipPort}, PeerIp, S) ->
-    S2 = note_peer(S, FromId, PeerIp, GossipPort),
-    {_, S3} = send_msg_to(S2, PeerIp, GossipPort, {state, S2#state.node_id, S2#state.gossip_port, beat_kv:dump()}),
-    S3;
-handle_tcp_msg({state, _FromId, _GossipPort, Ops}, _PeerIp, S) ->
-    lists:foreach(fun(Op) -> ok = beat_kv:apply_remote(Op) end, Ops),
-    S;
+    case valid_sender(FromId, GossipPort)
+         andalso authorized(S, PeerIp, GossipPort, FromId) of
+        true ->
+            S2 = note_peer(S, FromId, PeerIp, GossipPort),
+            send_state(S2, PeerIp, GossipPort);
+        false -> S
+    end;
+handle_tcp_msg({state, FromId, GossipPort, Ops}, PeerIp, S) ->
+    case valid_sender(FromId, GossipPort)
+         andalso authorized(S, PeerIp, GossipPort, FromId) of
+        true -> apply_state(S, Ops);
+        false -> S
+    end;
 handle_tcp_msg(_Unknown, _PeerIp, S) -> S.
+
+%% ------------------------------------------------------------------
+%% Message validation + sender authorization
+%% ------------------------------------------------------------------
+
+valid_sender(FromId, GossipPort) ->
+    beat_kv:valid_node_id(FromId) andalso valid_port(GossipPort).
+
+valid_port(P) -> is_integer(P) andalso P >= 1 andalso P =< 65535.
+
+valid_seq(Seq) ->
+    is_integer(Seq) andalso Seq >= 0
+        andalso Seq =< 9223372036854775807.
+
+%% Strict mode (configured peers, no --gossip): the sender must
+%% be a configured/known peer at exactly this address+port, and
+%% if that peer's node id is already bound it must match.
+%% Open-join mode (--gossip): any well-formed sender may join;
+%% that is a deliberate trusted-network formation mode.
+authorized(#state{open_join = true}, _Ip, _GossipPort, _FromId) ->
+    true;
+authorized(S, Ip, GossipPort, FromId) ->
+    case maps:find({Ip, GossipPort}, S#state.peers) of
+        {ok, #peer{node_id = undefined}} -> true;
+        {ok, #peer{node_id = FromId}} -> true;
+        _ -> false
+    end.
+
+handle_join(S, FromId, Ip, GossipPort) ->
+    S2 = note_peer(S, FromId, Ip, GossipPort),
+    Members = [{S2#state.node_id, self_addr(), S2#state.tcp_port,
+                S2#state.gossip_port}] ++
+              [{P#peer.node_id, inet:ntoa(P#peer.addr), P#peer.tcp_port,
+                P#peer.gossip_port}
+               || P <- maps:values(S2#state.peers),
+                  P#peer.node_id =/= undefined],
+    {_, S3} = send_msg_to(S2, Ip, GossipPort,
+                          {members, S2#state.node_id,
+                           S2#state.gossip_port, Members}),
+    send_state(S3, Ip, GossipPort).
+
+%% Send the full dump as bounded chunks: one frame/datagram
+%% stays under the TCP packet_size cap (and usually one UDP
+%% datagram) no matter how large the store grows.
+send_state(S, Ip, GossipPort) ->
+    Chunks = chunk_ops(beat_kv:dump()),
+    lists:foldl(
+      fun(Chunk, Acc) ->
+              {_, Acc2} = send_msg_to(Acc, Ip, GossipPort,
+                                      {state, Acc#state.node_id,
+                                       Acc#state.gossip_port, Chunk}),
+              Acc2
+      end, S, Chunks).
+
+chunk_ops([]) -> [[]];
+chunk_ops(Ops) -> chunk_ops(Ops, [], 0, []).
+
+chunk_ops([], [], _Bytes, Acc) ->
+    lists:reverse(Acc);
+chunk_ops([], Chunk, _Bytes, Acc) ->
+    lists:reverse([lists:reverse(Chunk) | Acc]);
+chunk_ops([Op | Rest], Chunk, Bytes, Acc) ->
+    Size = byte_size(term_to_binary(Op)),
+    case Chunk =/= [] andalso Bytes + Size > ?STATE_CHUNK_BYTES of
+        true ->
+            chunk_ops(Rest, [Op], Size,
+                      [lists:reverse(Chunk) | Acc]);
+        false ->
+            chunk_ops(Rest, [Op | Chunk], Bytes + Size, Acc)
+    end.
+
+apply_op(S, Op) ->
+    case beat_kv:valid_op(Op) of
+        true ->
+            %% Never let a shard/coordinator hiccup crash gossip.
+            _ = (catch beat_kv:apply_remote(Op)),
+            S;
+        false -> S
+    end.
+
+apply_state(S, Ops) ->
+    case valid_ops(Ops, ?MAX_STATE_OPS) of
+        true ->
+            lists:foreach(fun(Op) -> _ = apply_op(S, Op) end, Ops),
+            S;
+        false -> S
+    end.
+
+%% Proper list, bounded length; each op is schema-checked again
+%% in apply_op/2 (invalid ops are skipped, valid ones applied).
+valid_ops([], _Left) -> true;
+valid_ops([_Op | Rest], Left) when Left > 0 ->
+    valid_ops(Rest, Left - 1);
+valid_ops(_Other, _Left) -> false.
+
+%% Members learned from an authorized peer. Each entry is
+%% validated (node id, IP-literal address -- no DNS lookups on
+%% attacker input, port ranges, gossip = tcp + 1000) and the
+%% peer set is capped; invalid entries are skipped.
+apply_members(S, Members) ->
+    case valid_members_list(Members, ?MAX_PEERS) of
+        false -> S;
+        true ->
+            lists:foldl(fun apply_member/2, S, Members)
+    end.
+
+valid_members_list([], _Left) -> true;
+valid_members_list([_M | Rest], Left) when Left > 0 ->
+    valid_members_list(Rest, Left - 1);
+valid_members_list(_Other, _Left) -> false.
+
+apply_member({NodeId, AddrStr, TcpPort, GossipPort}, S) ->
+    case NodeId =/= S#state.node_id
+         andalso beat_kv:valid_node_id(NodeId)
+         andalso valid_port(TcpPort) andalso valid_port(GossipPort)
+         andalso GossipPort =:= TcpPort + ?GOSSIP_PORT_OFFSET
+         andalso map_size(S#state.peers) < ?MAX_PEERS of
+        false -> S;
+        true ->
+            case parse_addr(AddrStr) of
+                error -> S;
+                {ok, Addr} ->
+                    Key = {Addr, GossipPort},
+                    Known = [true || {_, P} <- maps:to_list(S#state.peers),
+                                     P#peer.node_id =:= NodeId],
+                    case {maps:find(Key, S#state.peers), Known} of
+                        {{ok, _}, _} -> S;
+                        {error, [_ | _]} -> S;
+                        {error, []} ->
+                            P = #peer{node_id = NodeId, addr = Addr,
+                                      tcp_port = TcpPort,
+                                      gossip_port = GossipPort,
+                                      status = alive, missed = 0,
+                                      last_seen = erlang:monotonic_time(second)},
+                            note_peers(#{peer => true}),
+                            S#state{peers = maps:put(Key, P, S#state.peers)}
+                    end
+            end
+    end;
+apply_member(_BadEntry, S) -> S.
+
+%% IPv4 literal only, as produced by inet:ntoa/1. A hostname
+%% here would make the gossip server do attacker-chosen DNS.
+parse_addr(AddrStr) ->
+    case valid_addr_str(AddrStr, 15) of
+        true ->
+            case inet:parse_address(AddrStr) of
+                {ok, {_, _, _, _} = Addr} -> {ok, Addr};
+                _ -> error
+            end;
+        false -> error
+    end.
+
+%% Bounded proper-string check (an improper list from the wire
+%% must not crash length/1 or lists:all/2 here).
+valid_addr_str([], _Left) -> true;
+valid_addr_str([C | Rest], Left) when Left > 0,
+                                      ((C >= $0 andalso C =< $9)
+                                       orelse C =:= $.) ->
+    valid_addr_str(Rest, Left - 1);
+valid_addr_str(_Other, _Left) -> false.
 
 ack_received(S, Seq) ->
     case maps:take(Seq, S#state.pending) of
@@ -370,7 +603,6 @@ ack_received(S, Seq) ->
 %% Replacing the good address with the advertised one silently
 %% broke replication and hung connects on an approval card.
 note_peer(S, FromId, Ip, GossipPort) ->
-    note_peers(#{peer => true}),
     Key = {Ip, GossipPort},
     Now = erlang:monotonic_time(second),
     case maps:find(Key, S#state.peers) of
@@ -384,12 +616,20 @@ note_peer(S, FromId, Ip, GossipPort) ->
                     P = maps:get(ExistingKey, S#state.peers),
                     P2 = P#peer{status = alive, missed = 0, last_seen = Now},
                     S#state{peers = maps:put(ExistingKey, P2, S#state.peers)};
-                [] ->
+                [] when S#state.open_join,
+                        map_size(S#state.peers) < ?MAX_PEERS ->
+                    %% Open-join formation only: strict mode adds
+                    %% peers solely from --peers / members lists,
+                    %% never from a bare sender. (authorized/4 has
+                    %% already dropped unknown strict senders.)
+                    note_peers(#{peer => true}),
                     P = #peer{node_id = FromId, addr = Ip,
                               tcp_port = GossipPort - ?GOSSIP_PORT_OFFSET,
                               gossip_port = GossipPort,
                               status = alive, missed = 0, last_seen = Now},
-                    S#state{peers = maps:put(Key, P, S#state.peers)}
+                    S#state{peers = maps:put(Key, P, S#state.peers)};
+                [] ->
+                    S
             end
     end.
 
@@ -493,7 +733,8 @@ connect_and_send(S, Key, Ip, Port, Bin) ->
             %% blocking the gossip server on another connect.
             {{error, connect_backoff}, S};
         _ ->
-            Opts = [binary, {packet, 4}, {active, false},
+            Opts = [binary, {packet, 4},
+                    {packet_size, ?MAX_FRAME_BYTES}, {active, false},
                     {send_timeout, ?TCP_SEND_TIMEOUT_MS},
                     {send_timeout_close, true}],
             case gen_tcp:connect(Ip, Port, Opts, ?TCP_CONNECT_TIMEOUT_MS) of
@@ -549,9 +790,13 @@ tcp_reader(Sock, Server) ->
     end.
 
 tcp_reader_loop(Sock, Server, PeerIp) ->
-    case gen_tcp:recv(Sock, 0) of
+    %% Bounded wait per frame: a peer that connects and stalls
+    %% (or trickles a partial frame) cannot hold this reader --
+    %% and its socket -- forever. A timed-out conn is closed;
+    %% the sender reconnects on its next send if it is real.
+    case gen_tcp:recv(Sock, 0, ?TCP_RECV_TIMEOUT_MS) of
         {ok, Bin} ->
-            case (catch binary_to_term(Bin)) of
+            case (catch binary_to_term(Bin, [safe])) of
                 {'EXIT', _} -> ok;
                 Term -> gen_server:cast(Server, {tcp_msg, Term, PeerIp})
             end,

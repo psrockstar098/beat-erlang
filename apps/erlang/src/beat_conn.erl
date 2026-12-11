@@ -221,7 +221,9 @@ parse_tokens(Line) ->
         [<<"INCR">> | _] -> {error, <<"wrong number of arguments for INCR">>};
         [<<"ADDSET">> | _] -> {error, <<"wrong number of arguments for ADDSET">>};
         [<<"HASSET">> | _] -> {error, <<"wrong number of arguments for HASSET">>};
-        [Cmd | _] -> {error, [<<"unknown command '">>, Cmd, <<"'">>]}
+        %% Never reflect raw client bytes back (log/terminal
+        %% injection via control bytes in the command token).
+        [_Cmd | _] -> {error, <<"unknown command">>}
     end.
 
 %% Keys/values: single tokens, printable ASCII, max 256 bytes.

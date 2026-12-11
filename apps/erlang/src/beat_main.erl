@@ -5,17 +5,20 @@
 %%
 %% Usage:
 %%   run.sh --port <n> --data-dir <path>
-%%          [--peers host:port,host:port] [--node <name>]
+%%          [--peers host:port,host:port] [--gossip] [--node <name>]
 %%          [--dist-peer <node@host> ...] [--tls] [--help]
 %%
 %% Defaults: port 5555, data-dir ./data, no peers, no node, no TLS.
 %% --peers are TCP ports; the gossip UDP port is tcp_port + 1000.
+%% The gossip listener binds only when --peers or --gossip is
+%% given; --gossip also allows join-based formation from unknown
+%% peers (trusted network only, see docs/security-erlang.md).
 -module(beat_main).
 -export([main/1]).
 
 main(Args) ->
     case parse_args(Args, #{port => 5555, data_dir => "./data",
-                            peers => [], node => undefined,
+                            peers => [], gossip => false, node => undefined,
                             tls => false, dist_peers => []}) of
         {help} ->
             usage(),
@@ -48,6 +51,7 @@ run(Opts) ->
     ok = application:set_env(beat_erlang, port, maps:get(port, Opts)),
     ok = application:set_env(beat_erlang, data_dir, DataDir),
     ok = application:set_env(beat_erlang, peers, maps:get(peers, Opts)),
+    ok = application:set_env(beat_erlang, gossip, maps:get(gossip, Opts)),
     ok = application:set_env(beat_erlang, tls, maps:get(tls, Opts)),
     case application:ensure_all_started(beat_erlang) of
         {ok, _} ->
@@ -60,8 +64,9 @@ run(Opts) ->
 
 usage() ->
     io:format("usage: run.sh [--port <n>] [--data-dir <path>]~n"
-              "               [--peers host:port,host:port] [--node <name>]~n"
-              "               [--dist-peer <node@host> ...] [--tls] [--help]~n"
+              "               [--peers host:port,host:port] [--gossip]~n"
+              "               [--node <name>] [--dist-peer <node@host> ...]~n"
+              "               [--tls] [--help]~n"
               "  defaults: port 5555, data-dir ./data, no peers, no TLS~n"
               "  gossip UDP port is tcp_port + 1000~n").
 
@@ -85,6 +90,8 @@ parse_args(["--peers", PeersStr | Rest], Opts) ->
         {ok, Peers} -> parse_args(Rest, Opts#{peers => Peers});
         {error, Reason} -> {error, Reason}
     end;
+parse_args(["--gossip" | Rest], Opts) ->
+    parse_args(Rest, Opts#{gossip => true});
 parse_args(["--node", Node | Rest], Opts) ->
     parse_args(Rest, Opts#{node => Node});
 parse_args(["--dist-peer", Peer | Rest], Opts) ->

@@ -20,6 +20,7 @@ init([]) ->
     Port = app_env(port, 5555),
     DataDir = app_env(data_dir, "./data"),
     Peers = app_env(peers, []),
+    GossipFlag = app_env(gossip, false),
     Tls = app_env(tls, false),
     SupFlags = #{strategy => one_for_one, intensity => 5, period => 10},
     Kv = #{id => beat_kv,
@@ -35,7 +36,7 @@ init([]) ->
                  restart => permanent, shutdown => 5000,
                  type => worker, modules => [beat_acceptor]},
     Gossip = #{id => beat_gossip,
-               start => {beat_gossip, start_link, [Port, DataDir, Peers]},
+               start => {beat_gossip, start_link, [Port, DataDir, Peers, GossipFlag]},
                restart => permanent, shutdown => 5000,
                type => worker, modules => [beat_gossip]},
     {ok, {SupFlags, [Kv, ConnSup, Gossip, Acceptor]}}.

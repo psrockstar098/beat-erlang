@@ -10,11 +10,14 @@ benchmark caveats: `STATUS.md`.
 make && make test
 ./run.sh --port 5556 --data-dir /tmp/beat-erl
 ./run.sh --port 5556 --data-dir /tmp/beat-erl --peers 127.0.0.1:5557  # replicate
+./run.sh --port 5556 --data-dir /tmp/beat-erl --gossip  # open join (trusted net only)
 ./run.sh --port 5556 --data-dir /tmp/beat-erl --tls                   # mTLS
 ```
 
 Flags: `--port`, `--data-dir`, `--peers h:p,...` (gossip UDP = TCP port +
-1000), `--node <name>`, `--dist-peer <n@h>`, `--tls`, `--help`.
+1000), `--gossip`, `--node <name>`, `--dist-peer <n@h>`, `--tls`, `--help`.
+The gossip port binds only with `--peers` or `--gossip`; with configured
+peers, unknown senders are dropped. See `docs/security-erlang.md`.
 
 ## Protocol (one command per line)
 
