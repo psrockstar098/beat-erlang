@@ -142,12 +142,15 @@ pub fn load(store: *Store, path: []const u8) !usize {
         } else if (std.mem.eql(u8, kind, "S") or std.mem.eql(u8, kind, "R")) {
             const member = it.next() orelse continue;
             const tag = it.next() orelse continue;
-            var payload_buf: [kv_mod.max_token_len * 2 + 64]u8 = undefined;
-            const payload = try std.fmt.bufPrint(&payload_buf, "ADDSET {s} {s} {s}", .{ key, member, tag });
-            try store.applyPayload(payload);
             if (std.mem.eql(u8, kind, "R")) {
-                // Rebuild the tombstone: remove the tag we just added.
-                try store.removeSetMember(key, member);
+                // Tombstone exactly this tag. Adding it first and
+                // removing the member (the old path) wiped every
+                // live tag the member had from S lines.
+                try store.removeSetTag(key, member, tag);
+            } else {
+                var payload_buf: [kv_mod.max_token_len * 2 + 64]u8 = undefined;
+                const payload = try std.fmt.bufPrint(&payload_buf, "ADDSET {s} {s} {s}", .{ key, member, tag });
+                try store.applyPayload(payload);
             }
             applied += 1;
         }
@@ -198,5 +201,34 @@ test "snapshot: save, load, digest check" {
         var store = Store.init(alloc, "node-a", null, null);
         defer store.deinit();
         try testing.expectError(error.SnapshotBadDigest, load(&store, snap_path));
+    }
+}
+
+test "snapshot: OR-Set tombstone does not wipe live tags" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const snap_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/snap.txt", .{tmp.sub_path});
+    defer alloc.free(snap_path);
+
+    {
+        var store = Store.init(alloc, "node-a", null, null);
+        defer store.deinit();
+        const t1 = try store.addSet("s", "m1");
+        alloc.free(t1);
+        try store.removeSetMember("s", "m1"); // tombstones tag 1
+        const t2 = try store.addSet("s", "m1"); // live tag 2
+        alloc.free(t2);
+        try testing.expect(store.hasSet("s", "m1"));
+        try save(&store, snap_path);
+    }
+    {
+        var store = Store.init(alloc, "node-a", null, null);
+        defer store.deinit();
+        _ = try load(&store, snap_path);
+        // S line (live tag) + R line (tombstone) for the same
+        // member: the member must still be present.
+        try testing.expect(store.hasSet("s", "m1"));
     }
 }

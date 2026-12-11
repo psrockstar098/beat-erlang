@@ -227,6 +227,27 @@ pub const OrSet = struct {
         return removed.toOwnedSlice(self.allocator);
     }
 
+    /// Tombstone exactly one tag of `member`, leaving its other
+    /// tags live. Snapshot load uses this for R lines: the old
+    /// load path added the tombstoned tag then called remove(),
+    /// which wiped every live tag the member had.
+    pub fn removeTag(self: *OrSet, member: []const u8, tag: []const u8) !void {
+        const tombstones = try getOrPutOwned(
+            std.StringHashMap(void),
+            &self.removes,
+            self.allocator,
+            member,
+            std.StringHashMap(void).init(self.allocator),
+        );
+        if (tombstones.contains(tag)) return;
+        _ = try getOrPutOwned(void, tombstones, self.allocator, tag, {});
+        if (self.adds.getPtr(member)) |tag_set| {
+            if (tag_set.tags.contains(tag) and tag_set.live > 0) {
+                tag_set.live -= 1;
+            }
+        }
+    }
+
     pub fn contains(self: *const OrSet, member: []const u8) bool {
         const tag_set = self.adds.get(member) orelse return false;
         return tag_set.live > 0;

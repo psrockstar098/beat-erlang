@@ -178,7 +178,7 @@ pub const Wal = struct {
         self.pending.appendAssumeCapacity(' ');
         self.pending.appendSliceAssumeCapacity(&sum);
         self.pending.appendAssumeCapacity('\n');
-        _ = self.pending_records.fetchAdd(1, .monotonic);
+        _ = self.pending_records.fetchAdd(1, .acq_rel);
         if (self.pending.items.len >= group_commit_max_bytes) {
             try self.flushToKernelLocked();
         }
@@ -200,7 +200,7 @@ pub const Wal = struct {
             .release,
         );
         self.pending.clearRetainingCapacity();
-        self.pending_records.store(0, .monotonic);
+        self.pending_records.store(0, .release);
     }
 
     /// Write all buffered records to the kernel. After this returns,

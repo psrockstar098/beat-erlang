@@ -412,3 +412,84 @@ listening on 0.0.0.0:5555
   remote-owned keys under the shard mutex (would erase the hop
   but abandon owner-only execution, the design's point);
   busy-poll spin (measured worse here, above).
+
+## 2026-12-11 pass 6 (AI Studio pass 3, Gemini 4 Hydrogen Thinking High)
+
+Review: ~/workspace/aistudio-review-pass3-2026-12-11.md (snapshot
+b17dc71). Every claim verified against current code; all 7 bugs
+were real and are fixed. Semantics unchanged (supervision, WAL
+write-to-kernel-before-replies, ~2 ms power-loss window,
+replication, mTLS, per-connection FIFO, single-core behavior).
+
+Bugs fixed:
+- 1.1 window_blocked spin: read interest now drops while the
+  sequence window is full (updateInterest on block), and run()
+  checks EPOLL.ERR before IN|RDHUP (a reset while blocked spun
+  the reactor forever). Verified: 0.020 s CPU over a 2 s
+  window-blocked wait, 0.010 s after RST mid-pipeline, server
+  alive, all 20,000 replies exact.
+- 1.2 drainRequests lost wakeup/starvation: round-robin peer
+  order + per-peer cap; leftover ring work sets
+  cross_core_pending (epoll timeout 0 + self-signal), so a
+  capped drain cannot stall queued requests for 1000 ms.
+- 1.3 OOM-dropped cross-core reply froze FIFO: replies now go
+  through pre-reserved scratch_out + pending_resps chunk
+  (appendAssumeCapacity, flushed every 512 after the WAL
+  barrier); execute OOM still answers "-ERR internal error".
+- 1.4 u32 sequence overflow: all seq arithmetic wrapping
+  (+%= / -%); bounds check is offset-based; dropHeld iterates
+  by offset. Long FIFO verified: 10,000 replies exact order.
+- 1.5 WAL pending_records ordering (acq_rel increment, release
+  store) and dispatchRemote rechecks fd after drainIncoming
+  before retrying the ring push (no request for a closed slot).
+- 1.6 snapshot OR-Set tombstone wiped live tags: R lines now
+  tombstone exactly one tag (OrSet.removeTag /
+  Store.removeSetTag), order-independent. New unit test:
+  add, remove, re-add, save, load -> member present.
+- 1.7 replication send under shard mutex: mutations format the
+  payload under the lock, unlock, then replicate;
+  sendFullState collects messages under the lock and sends
+  after unlocking. A blocking TCP-fallback connect no longer
+  stalls the owning reactor or snapshot save.
+
+Optimizations applied:
+- 2.1 local reads: GET/HASSET with nothing in flight execute on
+  the local reactor under the shard mutex (linearizes at mutex
+  acquisition; in-flight reads still queue for FIFO). This
+  supersedes pass 5's blanket rejection for reads only;
+  mutations still execute on the owner.
+- 2.2 finishSeq only updateInterest on window reopen or stale
+  OUT (was up to 2 epoll_ctl per cross-core reply).
+- 2.3 wake flags cache-line aligned (64 B each); wake signals
+  coalesced in per-reactor masks flushed per round / 512
+  dispatches / immediately on ring-full spin.
+- 2.5 buffer pool caps: 16 KiB max pooled buffer + 8 MiB pooled
+  bytes per reactor (was 512 MiB worst-case idle retained);
+  scratch_out for sequence/remote replies; in_buf reserve
+  256 -> 4096.
+- 2.6 parse/hash once: Store.parseCommand + executeParsed with
+  shard hint; routing and execution share tokenize + owner hash.
+  Shard-variant ops (setShard/delShard/incrShard/
+  addSetFastShard/getIntoShard/hasSetShard) avoid re-hashing.
+
+Rejected: 2.4 per-reactor WAL staging. Staged records would let
+a gossip-thread append for the same key overtake an earlier
+staged local mutation in WAL order, so crash replay could end
+in a different state than the live store. The WAL mutex is
+already syscall-free uncontended; not worth the ordering risk.
+
+Verified: unit 33 passed / 3 skipped (new snapshot tombstone
+test); smoke all pass BEAT_WORKERS=1 and =4; multi-test.py all
+pass; targeted checks pass (window-blocked no-spin, half-close
+4,000 replies in order, RST no-spin + alive, 10,000-command
+FIFO exact).
+Local bench (shared 4-CPU VM, Python pipelined client, /tmp
+data dir, medians of 3, identical params before/after):
+mixed 1 conn single 3,673,269 -> 3,718,074 ops/s (noise;
+runs overlap), multi 162,809 -> 620,891; mixed 8 conns single
+4,699,974 -> 4,940,753, multi 434,139 -> 586,335. GET-only
+after (no before measured): multi 4,441,213 (1 conn) /
+6,343,305 (8 conns) vs single 6,224,804 / 7,097,051 — local
+reads closed most of the multi-core gap. CI ramp numbers are
+the harness agent's to merge into README; this pass did not
+touch bench/ or README.md.

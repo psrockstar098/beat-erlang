@@ -442,40 +442,55 @@ pub const Gossip = struct {
     }
 
     /// Anti-entropy: send the whole local state to `to` as OP messages.
+    /// Messages are collected under each shard's mutex and sent
+    /// after unlocking: sendToAddr can block on a TCP connect
+    /// (fallback), and holding the shard lock across it stalls the
+    /// owning reactor and snapshot save.
     fn sendFullState(self: *Gossip, to: *const sys.SockaddrIn) void {
-        var buf: [2048]u8 = undefined;
         const store = self.store;
-        // One shard at a time under its own mutex; anti-entropy is
-        // eventually consistent, so no cross-shard atomicity needed.
+        // One shard at a time; anti-entropy is eventually
+        // consistent, so no cross-shard atomicity needed.
         for (store.shards) |*shard| {
-            shard.mutex.lock();
-            defer shard.mutex.unlock();
-            var vit = shard.values.iterator();
-            while (vit.next()) |e| {
-                // Skip counter mirrors: counters are sent as INCR below.
-                if (shard.counters.contains(e.key_ptr.*)) continue;
-                const msg = std.fmt.bufPrint(&buf, "OP SET {s} {s}", .{ e.key_ptr.*, e.value_ptr.slice() }) catch continue;
-                self.sendToAddr(to, msg);
+            var msgs: std.ArrayList([]u8) = .empty;
+            defer {
+                for (msgs.items) |m| self.allocator.free(m);
+                msgs.deinit(self.allocator);
             }
-            var cit = shard.counters.iterator();
-            while (cit.next()) |e| {
-                var eit = e.value_ptr.entries.iterator();
-                while (eit.next()) |entry| {
-                    const msg = std.fmt.bufPrint(&buf, "OP INCR {s} {s} {d}", .{ e.key_ptr.*, entry.key_ptr.*, entry.value_ptr.* }) catch continue;
-                    self.sendToAddr(to, msg);
+            {
+                shard.mutex.lock();
+                defer shard.mutex.unlock();
+                var buf: [2048]u8 = undefined;
+                var vit = shard.values.iterator();
+                while (vit.next()) |e| {
+                    // Skip counter mirrors: counters are sent as INCR below.
+                    if (shard.counters.contains(e.key_ptr.*)) continue;
+                    const msg = std.fmt.bufPrint(&buf, "OP SET {s} {s}", .{ e.key_ptr.*, e.value_ptr.slice() }) catch continue;
+                    const owned = self.allocator.dupe(u8, msg) catch continue;
+                    msgs.append(self.allocator, owned) catch self.allocator.free(owned);
                 }
-            }
-            var sit = shard.sets.iterator();
-            while (sit.next()) |e| {
-                var ait = e.value_ptr.adds.iterator();
-                while (ait.next()) |member_entry| {
-                    var tit = member_entry.value_ptr.tags.keyIterator();
-                    while (tit.next()) |tag| {
-                        const msg = std.fmt.bufPrint(&buf, "OP ADDSET {s} {s} {s}", .{ e.key_ptr.*, member_entry.key_ptr.*, tag.* }) catch continue;
-                        self.sendToAddr(to, msg);
+                var cit = shard.counters.iterator();
+                while (cit.next()) |e| {
+                    var eit = e.value_ptr.entries.iterator();
+                    while (eit.next()) |entry| {
+                        const msg = std.fmt.bufPrint(&buf, "OP INCR {s} {s} {d}", .{ e.key_ptr.*, entry.key_ptr.*, entry.value_ptr.* }) catch continue;
+                        const owned = self.allocator.dupe(u8, msg) catch continue;
+                        msgs.append(self.allocator, owned) catch self.allocator.free(owned);
+                    }
+                }
+                var sit = shard.sets.iterator();
+                while (sit.next()) |e| {
+                    var ait = e.value_ptr.adds.iterator();
+                    while (ait.next()) |member_entry| {
+                        var tit = member_entry.value_ptr.tags.keyIterator();
+                        while (tit.next()) |tag| {
+                            const msg = std.fmt.bufPrint(&buf, "OP ADDSET {s} {s} {s}", .{ e.key_ptr.*, member_entry.key_ptr.*, tag.* }) catch continue;
+                            const owned = self.allocator.dupe(u8, msg) catch continue;
+                            msgs.append(self.allocator, owned) catch self.allocator.free(owned);
+                        }
                     }
                 }
             }
+            for (msgs.items) |msg| self.sendToAddr(to, msg);
         }
     }
 

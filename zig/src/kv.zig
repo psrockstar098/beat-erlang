@@ -257,23 +257,89 @@ pub const Store = struct {
         return &self.shards[self.ownerIndex(key)];
     }
 
+    pub const CommandKind = enum {
+        set,
+        get,
+        del,
+        incr,
+        addset,
+        hasset,
+        ping,
+        quit,
+        crash,
+        unknown,
+        empty,
+        too_many,
+
+        pub fn isKeyCommand(self: CommandKind) bool {
+            return switch (self) {
+                .set, .get, .del, .incr, .addset, .hasset => true,
+                else => false,
+            };
+        }
+
+        pub fn isRead(self: CommandKind) bool {
+            return self == .get or self == .hasset;
+        }
+    };
+
+    /// One parsed protocol line. Parsing once in the reactor lets
+    /// routing (kind + key + owner hash) and execution share the
+    /// tokenize instead of each redoing it.
+    pub const Parsed = struct {
+        kind: CommandKind,
+        tokens: [4][]const u8 = undefined,
+        count: usize = 0,
+        key: ?[]const u8 = null,
+    };
+
+    pub fn parseCommand(line: []const u8) Parsed {
+        var parsed = Parsed{ .kind = .unknown };
+        parsed.count = tokenize(line, &parsed.tokens) orelse {
+            parsed.kind = .too_many;
+            return parsed;
+        };
+        if (parsed.count == 0) {
+            parsed.kind = .empty;
+            return parsed;
+        }
+        const cmd = parsed.tokens[0];
+        parsed.kind = switch (cmd.len) {
+            3 => if (std.mem.eql(u8, cmd, "SET"))
+                .set
+            else if (std.mem.eql(u8, cmd, "GET"))
+                .get
+            else if (std.mem.eql(u8, cmd, "DEL"))
+                .del
+            else
+                .unknown,
+            4 => if (std.mem.eql(u8, cmd, "PING"))
+                .ping
+            else if (std.mem.eql(u8, cmd, "QUIT"))
+                .quit
+            else if (std.mem.eql(u8, cmd, "INCR"))
+                .incr
+            else
+                .unknown,
+            5 => if (std.mem.eql(u8, cmd, "CRASH")) .crash else .unknown,
+            6 => if (std.mem.eql(u8, cmd, "ADDSET"))
+                .addset
+            else if (std.mem.eql(u8, cmd, "HASSET"))
+                .hasset
+            else
+                .unknown,
+            else => .unknown,
+        };
+        if (parsed.kind.isKeyCommand() and parsed.count >= 2) {
+            parsed.key = parsed.tokens[1];
+        }
+        return parsed;
+    }
+
     /// The key a wire-protocol line operates on, or null for
-    /// keyless commands (PING/QUIT/CRASH/unknown/malformed). The
-    /// multi-core reactor routes by this; validation and error
-    /// replies still happen in executeInto on the owner, so a
-    /// malformed key command routed cross-core errors identically.
+    /// keyless commands (PING/QUIT/CRASH/unknown/malformed).
     pub fn commandKey(line: []const u8) ?[]const u8 {
-        var tokens: [4][]const u8 = undefined;
-        const count = tokenize(line, &tokens) orelse return null;
-        if (count < 2) return null;
-        const cmd = tokens[0];
-        const is_key_cmd = std.mem.eql(u8, cmd, "SET") or
-            std.mem.eql(u8, cmd, "GET") or
-            std.mem.eql(u8, cmd, "DEL") or
-            std.mem.eql(u8, cmd, "INCR") or
-            std.mem.eql(u8, cmd, "ADDSET") or
-            std.mem.eql(u8, cmd, "HASSET");
-        return if (is_key_cmd) tokens[1] else null;
+        return parseCommand(line).key;
     }
 
     pub fn setReplicator(self: *Store, f: ?ReplicateFn, ctx: ?*anyopaque) void {
@@ -328,57 +394,80 @@ pub const Store = struct {
         }
     }
 
-    fn replicateLocked(self: *Store, payload: []const u8) void {
+    /// Invoke the replication callback. Callers must NOT hold a
+    /// shard mutex: the callback can block on a peer TCP connect
+    /// (gossip fallback), and holding the shard lock across it
+    /// stalls the owning reactor and snapshot save. Mutations
+    /// format the payload under the lock, unlock, then call this.
+    fn replicate(self: *Store, payload: []const u8) void {
         if (self.replicate_fn) |f| f(self.replicate_ctx.?, payload);
     }
 
     // -- public mutations (lock, WAL, replicate, LSM) ---------------------
 
     pub fn set(self: *Store, key: []const u8, value: []const u8) !void {
-        const shard = self.shardFor(key);
-        shard.mutex.lock();
-        defer shard.mutex.unlock();
-        if (self.wal) |w| try w.appendSet(key, value);
-        try self.putValueLocked(shard, key, value);
-        self.removeCounterLocked(shard, key); // SET wins over a previous counter
-        if (self.lsm) |l| try l.put(key, value);
-        // Formatting the replication payload when no peer is
-        // configured is pure waste on every mutation.
-        if (self.replicate_fn != null) {
-            var buf: [max_token_len * 2 + 8]u8 = undefined;
-            const payload = try std.fmt.bufPrint(&buf, "SET {s} {s}", .{ key, value });
-            self.replicateLocked(payload);
+        return self.setShard(self.shardFor(key), key, value);
+    }
+
+    /// set() against a known shard (reactor already hashed the key
+    /// for routing; hashing again here would be pure waste).
+    pub fn setShard(self: *Store, shard: *Shard, key: []const u8, value: []const u8) !void {
+        var repl_buf: [max_token_len * 2 + 8]u8 = undefined;
+        var repl_len: usize = 0;
+        {
+            shard.mutex.lock();
+            defer shard.mutex.unlock();
+            if (self.wal) |w| try w.appendSet(key, value);
+            try self.putValueLocked(shard, key, value);
+            self.removeCounterLocked(shard, key); // SET wins over a previous counter
+            if (self.lsm) |l| try l.put(key, value);
+            // Formatting the replication payload when no peer is
+            // configured is pure waste on every mutation.
+            if (self.replicate_fn != null) {
+                const payload = try std.fmt.bufPrint(&repl_buf, "SET {s} {s}", .{ key, value });
+                repl_len = payload.len;
+            }
         }
+        if (repl_len > 0) self.replicate(repl_buf[0..repl_len]);
     }
 
     /// Returns true when a key was actually deleted.
     pub fn del(self: *Store, key: []const u8) !bool {
-        const shard = self.shardFor(key);
-        shard.mutex.lock();
-        defer shard.mutex.unlock();
-        // One entry lookup for values; counters/sets only consulted
-        // when non-empty. Removal is by pointer, no second hash.
-        const entry = shard.values.getEntry(key);
-        const in_counters = shard.counters.count() > 0 and shard.counters.contains(key);
-        const in_sets = shard.sets.count() > 0 and shard.sets.contains(key);
-        if (entry == null and !in_counters and !in_sets) return false;
-        if (self.wal) |w| try w.appendDel(key);
-        if (entry) |e| {
-            const owned_key = e.key_ptr.*;
-            var value = e.value_ptr.*;
-            _ = shard.values.removeByPtr(e.key_ptr);
-            self.allocator.free(owned_key);
-            value.deinit(self.allocator);
+        return self.delShard(self.shardFor(key), key);
+    }
+
+    pub fn delShard(self: *Store, shard: *Shard, key: []const u8) !bool {
+        var repl_buf: [max_token_len + 8]u8 = undefined;
+        var repl_len: usize = 0;
+        var deleted = false;
+        {
+            shard.mutex.lock();
+            defer shard.mutex.unlock();
+            // One entry lookup for values; counters/sets only consulted
+            // when non-empty. Removal is by pointer, no second hash.
+            const entry = shard.values.getEntry(key);
+            const in_counters = shard.counters.count() > 0 and shard.counters.contains(key);
+            const in_sets = shard.sets.count() > 0 and shard.sets.contains(key);
+            if (entry == null and !in_counters and !in_sets) return false;
+            if (self.wal) |w| try w.appendDel(key);
+            if (entry) |e| {
+                const owned_key = e.key_ptr.*;
+                var value = e.value_ptr.*;
+                _ = shard.values.removeByPtr(e.key_ptr);
+                self.allocator.free(owned_key);
+                value.deinit(self.allocator);
+            }
+            if (in_counters) self.removeCounterLocked(shard, key);
+            if (in_sets) self.removeSetLocked(shard, key);
+            if (self.lsm) |l| try l.delete(key);
+            if (self.replicate_fn != null) {
+                const payload = try std.fmt.bufPrint(&repl_buf, "DEL {s}", .{key});
+                repl_len = payload.len;
+            }
+            deleted = true;
         }
-        if (in_counters) self.removeCounterLocked(shard, key);
-        if (in_sets) self.removeSetLocked(shard, key);
-        if (self.lsm) |l| try l.delete(key);
-        if (self.replicate_fn != null) {
-            var buf: [max_token_len + 8]u8 = undefined;
-            const payload = try std.fmt.bufPrint(&buf, "DEL {s}", .{key});
-            self.replicateLocked(payload);
-        }
-        return true;
+        if (repl_len > 0) self.replicate(repl_buf[0..repl_len]);
+        return deleted;
     }
 
     pub fn incr(self: *Store, key: []const u8) !i64 {
@@ -389,33 +478,41 @@ pub const Store = struct {
     /// `delta` is how much that replica's entry grows. Local calls use our
     /// own node id and delta 1; replication calls carry the remote values.
     pub fn incrBy(self: *Store, key: []const u8, node: []const u8, delta: i64) !i64 {
-        const shard = self.shardFor(key);
-        shard.mutex.lock();
-        defer shard.mutex.unlock();
-        const is_local = std.mem.eql(u8, node, self.node_id);
-        const counter = try getOrPutOwned(
-            crdt.GCounter,
-            &shard.counters,
-            self.allocator,
-            key,
-            crdt.GCounter.init(self.allocator),
-        );
-        const node_value = try counter.increment(node, delta);
-        const total = counter.total();
-        // WAL + replication carry the ABSOLUTE per-node value so a
-        // replayed or duplicated record merges idempotently (max).
-        if (is_local) {
-            if (self.wal) |w| try w.appendIncr(key, node, node_value);
+        return self.incrShard(self.shardFor(key), key, node, delta);
+    }
+
+    pub fn incrShard(self: *Store, shard: *Shard, key: []const u8, node: []const u8, delta: i64) !i64 {
+        var repl_buf: [max_token_len + 64]u8 = undefined;
+        var repl_len: usize = 0;
+        var total: i64 = 0;
+        {
+            shard.mutex.lock();
+            defer shard.mutex.unlock();
+            const is_local = std.mem.eql(u8, node, self.node_id);
+            const counter = try getOrPutOwned(
+                crdt.GCounter,
+                &shard.counters,
+                self.allocator,
+                key,
+                crdt.GCounter.init(self.allocator),
+            );
+            const node_value = try counter.increment(node, delta);
+            total = counter.total();
+            // WAL + replication carry the ABSOLUTE per-node value so a
+            // replayed or duplicated record merges idempotently (max).
+            if (is_local) {
+                if (self.wal) |w| try w.appendIncr(key, node, node_value);
+            }
+            // Mirror into the plain value map so GET works.
+            var num_buf: [32]u8 = undefined;
+            const num = wal_mod.Wal.formatI64(&num_buf, total);
+            try self.putValueLocked(shard, key, num);
+            if (is_local and self.replicate_fn != null) {
+                const payload = try std.fmt.bufPrint(&repl_buf, "INCR {s} {s} {d}", .{ key, node, node_value });
+                repl_len = payload.len;
+            }
         }
-        // Mirror into the plain value map so GET works.
-        var num_buf: [32]u8 = undefined;
-        const num = wal_mod.Wal.formatI64(&num_buf, total);
-        try self.putValueLocked(shard, key, num);
-        if (is_local and self.replicate_fn != null) {
-            var buf: [max_token_len + 64]u8 = undefined;
-            const payload = try std.fmt.bufPrint(&buf, "INCR {s} {s} {d}", .{ key, node, node_value });
-            self.replicateLocked(payload);
-        }
+        if (repl_len > 0) self.replicate(repl_buf[0..repl_len]);
         return total;
     }
 
@@ -435,40 +532,58 @@ pub const Store = struct {
         member: []const u8,
         tag_buf: []u8,
     ) ![]const u8 {
+        return self.addSetFastShard(self.shardFor(key), key, member, tag_buf);
+    }
+
+    pub fn addSetFastShard(
+        self: *Store,
+        shard: *Shard,
+        key: []const u8,
+        member: []const u8,
+        tag_buf: []u8,
+    ) ![]const u8 {
         // Tag is "<node_id>:<seq>"; a long --node would overflow the
         // caller's stack buffer (panic in @memcpy / formatI64).
         if (self.node_id.len + 1 + 20 > tag_buf.len)
             return error.NodeIdTooLong;
-        const shard = self.shardFor(key);
-        shard.mutex.lock();
-        defer shard.mutex.unlock();
-        const seq = self.tag_seq.fetchAdd(1, .monotonic);
-        @memcpy(tag_buf[0..self.node_id.len], self.node_id);
-        tag_buf[self.node_id.len] = ':';
-        const seq_text = wal_mod.Wal.formatI64(
-            tag_buf[self.node_id.len + 1 ..],
-            @intCast(seq),
-        );
-        const tag = tag_buf[0 .. self.node_id.len + 1 + seq_text.len];
-        if (self.wal) |w| try w.appendAddSet(key, member, tag);
-        const set_ptr = try getOrPutOwned(
-            crdt.OrSet,
-            &shard.sets,
-            self.allocator,
-            key,
-            crdt.OrSet.init(self.allocator),
-        );
-        try set_ptr.add(member, tag);
-        if (self.replicate_fn != null) {
-            var buf: [max_token_len * 2 + 64]u8 = undefined;
-            const payload = try std.fmt.bufPrint(&buf, "ADDSET {s} {s} {s}", .{ key, member, tag });
-            self.replicateLocked(payload);
+        var repl_buf: [max_token_len * 2 + 64]u8 = undefined;
+        var repl_len: usize = 0;
+        var tag: []const u8 = undefined;
+        {
+            shard.mutex.lock();
+            defer shard.mutex.unlock();
+            const seq = self.tag_seq.fetchAdd(1, .monotonic);
+            @memcpy(tag_buf[0..self.node_id.len], self.node_id);
+            tag_buf[self.node_id.len] = ':';
+            const seq_text = wal_mod.Wal.formatI64(
+                tag_buf[self.node_id.len + 1 ..],
+                @intCast(seq),
+            );
+            tag = tag_buf[0 .. self.node_id.len + 1 + seq_text.len];
+            if (self.wal) |w| try w.appendAddSet(key, member, tag);
+            const set_ptr = try getOrPutOwned(
+                crdt.OrSet,
+                &shard.sets,
+                self.allocator,
+                key,
+                crdt.OrSet.init(self.allocator),
+            );
+            try set_ptr.add(member, tag);
+            if (self.replicate_fn != null) {
+                const payload = try std.fmt.bufPrint(&repl_buf, "ADDSET {s} {s} {s}", .{ key, member, tag });
+                repl_len = payload.len;
+            }
         }
+        if (repl_len > 0) self.replicate(repl_buf[0..repl_len]);
         return tag;
     }
 
     pub fn hasSet(self: *Store, key: []const u8, member: []const u8) bool {
-        const shard = self.shardFor(key);
+        return self.hasSetShard(self.shardFor(key), key, member);
+    }
+
+    pub fn hasSetShard(self: *Store, shard: *Shard, key: []const u8, member: []const u8) bool {
+        _ = self;
         shard.mutex.lock();
         defer shard.mutex.unlock();
         const s = shard.sets.get(key) orelse return false;
@@ -489,7 +604,15 @@ pub const Store = struct {
         key: []const u8,
         out: *std.ArrayList(u8),
     ) !void {
-        const shard = self.shardFor(key);
+        return self.getIntoShard(self.shardFor(key), key, out);
+    }
+
+    pub fn getIntoShard(
+        self: *Store,
+        shard: *Shard,
+        key: []const u8,
+        out: *std.ArrayList(u8),
+    ) !void {
         shard.mutex.lock();
         defer shard.mutex.unlock();
         if (shard.values.getPtr(key)) |v| {
@@ -542,6 +665,23 @@ pub const Store = struct {
             for (removed) |t| self.allocator.free(t);
             self.allocator.free(removed);
         }
+    }
+
+    /// Tombstone exactly one tag of a member (snapshot load of an
+    /// R line). Unlike removeSetMember this must not touch the
+    /// member's other, live tags.
+    pub fn removeSetTag(self: *Store, key: []const u8, member: []const u8, tag: []const u8) !void {
+        const shard = self.shardFor(key);
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
+        const set_ptr = try getOrPutOwned(
+            crdt.OrSet,
+            &shard.sets,
+            self.allocator,
+            key,
+            crdt.OrSet.init(self.allocator),
+        );
+        try set_ptr.removeTag(member, tag);
     }
 
     // -- apply a WAL / replication payload without re-logging --------------
@@ -660,150 +800,143 @@ pub const Store = struct {
         line: []const u8,
         out: *std.ArrayList(u8),
     ) !ExecuteResult {
+        return self.executeParsed(parseCommand(line), out, null);
+    }
+
+    /// executeInto for an already-parsed line. `shard_hint` is the
+    /// owner shard index the reactor computed while routing (it
+    /// hashed the key once); null hashes here. A wrong hint would
+    /// put the key in the wrong shard, so only the routing code
+    /// that computed ownerIndex(key) may pass one.
+    pub fn executeParsed(
+        self: *Store,
+        parsed: Parsed,
+        out: *std.ArrayList(u8),
+        shard_hint: ?usize,
+    ) !ExecuteResult {
         const allocator = self.allocator;
-        var tokens: [4][]const u8 = undefined;
-        const token_count = tokenize(line, &tokens) orelse {
+        if (parsed.kind == .too_many) {
             try out.appendSlice(allocator, "-ERR too many arguments\n");
             return .replied;
-        };
-        if (token_count == 0) {
+        }
+        if (parsed.kind == .empty) {
             try out.appendSlice(allocator, "-ERR empty command\n");
             return .replied;
         }
+        const args = parsed.tokens[1..parsed.count];
+        const shard: ?*Shard = if (parsed.key) |key|
+            if (shard_hint) |hint| &self.shards[hint] else self.shardFor(key)
+        else
+            null;
 
-        const cmd = tokens[0];
-        const args = tokens[1..token_count];
-
-        // Dispatch by command length first: each length bucket has
-        // at most two candidates, so the common path is one length
-        // compare plus one exact compare.
-        switch (cmd.len) {
-            3 => {
-                if (std.mem.eql(u8, cmd, "SET")) {
-                    if (args.len != 2) {
-                        try out.appendSlice(allocator, "-ERR SET needs <key> <value>\n");
-                        return .replied;
-                    }
-                    if (!validToken(args[0]) or !validToken(args[1])) {
-                        try out.appendSlice(
-                            allocator,
-                            "-ERR key/value must be printable ASCII, max 256 bytes, no spaces\n",
-                        );
-                        return .replied;
-                    }
-                    try self.set(args[0], args[1]);
-                    try out.appendSlice(allocator, "+OK\n");
+        switch (parsed.kind) {
+            .set => {
+                if (args.len != 2) {
+                    try out.appendSlice(allocator, "-ERR SET needs <key> <value>\n");
                     return .replied;
                 }
-                if (std.mem.eql(u8, cmd, "GET")) {
-                    if (args.len != 1) {
-                        try out.appendSlice(allocator, "-ERR GET needs <key>\n");
-                        return .replied;
-                    }
-                    if (!validToken(args[0])) {
-                        try out.appendSlice(allocator, "-ERR bad key\n");
-                        return .replied;
-                    }
-                    try self.getInto(args[0], out);
-                    try out.append(allocator, '\n');
+                if (!validToken(args[0]) or !validToken(args[1])) {
+                    try out.appendSlice(
+                        allocator,
+                        "-ERR key/value must be printable ASCII, max 256 bytes, no spaces\n",
+                    );
                     return .replied;
                 }
-                if (std.mem.eql(u8, cmd, "DEL")) {
-                    if (args.len != 1) {
-                        try out.appendSlice(allocator, "-ERR DEL needs <key>\n");
-                        return .replied;
-                    }
-                    if (!validToken(args[0])) {
-                        try out.appendSlice(allocator, "-ERR bad key\n");
-                        return .replied;
-                    }
-                    const deleted = try self.del(args[0]);
-                    try out.appendSlice(allocator, if (deleted) ":1\n" else ":0\n");
-                    return .replied;
-                }
+                try self.setShard(shard.?, args[0], args[1]);
+                try out.appendSlice(allocator, "+OK\n");
+                return .replied;
             },
-            4 => {
-                if (std.mem.eql(u8, cmd, "PING")) {
-                    if (args.len != 0) {
-                        try out.appendSlice(
-                            allocator,
-                            "-ERR PING takes no arguments\n",
-                        );
-                    } else {
-                        try out.appendSlice(allocator, "+PONG\n");
-                    }
+            .get => {
+                if (args.len != 1) {
+                    try out.appendSlice(allocator, "-ERR GET needs <key>\n");
                     return .replied;
                 }
-                if (std.mem.eql(u8, cmd, "QUIT")) {
-                    try out.appendSlice(allocator, "+BYE\n");
-                    return .quit;
-                }
-                if (std.mem.eql(u8, cmd, "INCR")) {
-                    if (args.len != 1) {
-                        try out.appendSlice(allocator, "-ERR INCR needs <key>\n");
-                        return .replied;
-                    }
-                    if (!validToken(args[0])) {
-                        try out.appendSlice(allocator, "-ERR bad key\n");
-                        return .replied;
-                    }
-                    const total = try self.incr(args[0]);
-                    var buf: [32]u8 = undefined;
-                    buf[0] = ':';
-                    const num = wal_mod.Wal.formatI64(buf[1..], total);
-                    try out.appendSlice(allocator, buf[0 .. 1 + num.len]);
-                    try out.append(allocator, '\n');
+                if (!validToken(args[0])) {
+                    try out.appendSlice(allocator, "-ERR bad key\n");
                     return .replied;
                 }
+                try self.getIntoShard(shard.?, args[0], out);
+                try out.append(allocator, '\n');
+                return .replied;
             },
-            5 => {
-                if (std.mem.eql(u8, cmd, "CRASH")) {
-                    return error.ActorCrashed;
-                }
-            },
-            6 => {
-                if (std.mem.eql(u8, cmd, "ADDSET")) {
-                    if (args.len != 2) {
-                        try out.appendSlice(
-                            allocator,
-                            "-ERR ADDSET needs <key> <member>\n",
-                        );
-                        return .replied;
-                    }
-                    if (!validToken(args[0]) or !validToken(args[1])) {
-                        try out.appendSlice(
-                            allocator,
-                            "-ERR key/member must be printable ASCII, max 256 bytes, no spaces\n",
-                        );
-                        return .replied;
-                    }
-                    var tag_buf: [128]u8 = undefined;
-                    _ = try self.addSetFast(args[0], args[1], &tag_buf);
-                    try out.appendSlice(allocator, "+OK\n");
+            .del => {
+                if (args.len != 1) {
+                    try out.appendSlice(allocator, "-ERR DEL needs <key>\n");
                     return .replied;
                 }
-                if (std.mem.eql(u8, cmd, "HASSET")) {
-                    if (args.len != 2) {
-                        try out.appendSlice(
-                            allocator,
-                            "-ERR HASSET needs <key> <member>\n",
-                        );
-                        return .replied;
-                    }
-                    if (!validToken(args[0]) or !validToken(args[1])) {
-                        try out.appendSlice(allocator, "-ERR bad key/member\n");
-                        return .replied;
-                    }
-                    const present = self.hasSet(args[0], args[1]);
-                    try out.appendSlice(allocator, if (present) ":1\n" else ":0\n");
+                if (!validToken(args[0])) {
+                    try out.appendSlice(allocator, "-ERR bad key\n");
                     return .replied;
                 }
+                const deleted = try self.delShard(shard.?, args[0]);
+                try out.appendSlice(allocator, if (deleted) ":1\n" else ":0\n");
+                return .replied;
             },
-            else => {},
+            .ping => {
+                if (args.len != 0) {
+                    try out.appendSlice(allocator, "-ERR PING takes no arguments\n");
+                } else {
+                    try out.appendSlice(allocator, "+PONG\n");
+                }
+                return .replied;
+            },
+            .quit => {
+                try out.appendSlice(allocator, "+BYE\n");
+                return .quit;
+            },
+            .incr => {
+                if (args.len != 1) {
+                    try out.appendSlice(allocator, "-ERR INCR needs <key>\n");
+                    return .replied;
+                }
+                if (!validToken(args[0])) {
+                    try out.appendSlice(allocator, "-ERR bad key\n");
+                    return .replied;
+                }
+                const total = try self.incrShard(shard.?, args[0], self.node_id, 1);
+                var buf: [32]u8 = undefined;
+                buf[0] = ':';
+                const num = wal_mod.Wal.formatI64(buf[1..], total);
+                try out.appendSlice(allocator, buf[0 .. 1 + num.len]);
+                try out.append(allocator, '\n');
+                return .replied;
+            },
+            .crash => return error.ActorCrashed,
+            .addset => {
+                if (args.len != 2) {
+                    try out.appendSlice(allocator, "-ERR ADDSET needs <key> <member>\n");
+                    return .replied;
+                }
+                if (!validToken(args[0]) or !validToken(args[1])) {
+                    try out.appendSlice(
+                        allocator,
+                        "-ERR key/member must be printable ASCII, max 256 bytes, no spaces\n",
+                    );
+                    return .replied;
+                }
+                var tag_buf: [128]u8 = undefined;
+                _ = try self.addSetFastShard(shard.?, args[0], args[1], &tag_buf);
+                try out.appendSlice(allocator, "+OK\n");
+                return .replied;
+            },
+            .hasset => {
+                if (args.len != 2) {
+                    try out.appendSlice(allocator, "-ERR HASSET needs <key> <member>\n");
+                    return .replied;
+                }
+                if (!validToken(args[0]) or !validToken(args[1])) {
+                    try out.appendSlice(allocator, "-ERR bad key/member\n");
+                    return .replied;
+                }
+                const present = self.hasSetShard(shard.?, args[0], args[1]);
+                try out.appendSlice(allocator, if (present) ":1\n" else ":0\n");
+                return .replied;
+            },
+            .unknown, .empty, .too_many => {},
         }
 
         try out.appendSlice(allocator, "-ERR unknown command '");
-        try out.appendSlice(allocator, cmd);
+        try out.appendSlice(allocator, parsed.tokens[0]);
         try out.appendSlice(allocator, "'\n");
         return .replied;
     }
