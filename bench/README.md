@@ -34,7 +34,6 @@ limit as evidence.
 | `bench.cpp` | The harness: load generator, ramp, kill-test, failover, compare, dryrun reference server |
 | `run.sh` | Builds `bench/bench` with g++ if stale, then execs it |
 | `config.json` | Server start commands, default ports, defaults |
-| `compare.py` | Transitional CI shim only (workflow still calls it; see its header). No measurement logic |
 | `results/` | Timestamped comparison outputs (JSON + markdown) |
 
 ## The program under test
@@ -48,7 +47,7 @@ Each server prints exactly `listening on 0.0.0.0:<port>` on stdout when ready.
 ## How to run
 
 ```bash
-# headline comparison: zig-single, zig-multi, Erlang, 50k+ ramp
+# headline comparison: zig-single, zig-multi, zig-vm, Erlang, 50k+ ramp
 bash bench/run.sh compare
 bash bench/run.sh compare --ramp 50000,100000,200000 --duration 5 --workload mixed
 
@@ -63,10 +62,12 @@ bash bench/run.sh run --impl zig --connections 50000 --pipeline 32 \
 
 # crash-recovery test: SIGKILL, restart, check the key survived
 bash bench/run.sh run --impl zig --kill-test --port 5555 --data-dir /tmp/bench-zig
+bash bench/run.sh run --impl zig --vm --kill-test --port 5555 --data-dir /tmp/bench-zig-vm
 bash bench/run.sh run --impl erlang --kill-test --port 5556 --data-dir /tmp/bench-erl
 
 # failover test: two nodes, kill A, watch B serve the key
 bash bench/run.sh run --impl zig --failover --port 5555 --data-dir /tmp/bench-zig
+bash bench/run.sh run --impl zig --vm --failover --port 5555 --data-dir /tmp/bench-zig-vm
 bash bench/run.sh run --impl erlang --failover --port 5556 --data-dir /tmp/bench-erl
 
 # harness self-test against the built-in reference server

@@ -14,7 +14,8 @@
 //     ceiling report;
 //   * fixed mode: N connections, reconnect on failure, peak held;
 //   * kill-test and failover checks with the same JSON fields;
-//   * compare mode: zig-single, zig-multi, Erlang sequentially with
+//   * compare mode: zig-single, zig-multi, zig-vm, Erlang
+//     sequentially with
 //     identical parameters, results/<stamp>.json + .md, exit 2 if any
 //     impl is skipped/errored (no hollow green);
 //   * server RSS from /proc (VmHWM peak, VmRSS current), fd soft limit
@@ -34,7 +35,7 @@
 //                 [--workload mixed|ping] [--pipeline N]
 //   bench run --impl zig|erlang|dryrun [--ramp A,B,C]
 //             [--connections N] [--duration S] [--port P]
-//             --data-dir D [--workload W] [--workers W]
+//             --data-dir D [--workload W] [--workers W] [--vm]
 //             [--kill-test] [--failover] [--out FILE]
 //   bench dryrun-server --port P --data-dir D   (reference server)
 //
@@ -819,7 +820,8 @@ class Server {
  public:
   Server(const BenchConfig& cfg, std::string impl, int port,
          std::string data_dir, std::string peers = "",
-         std::string workers = "", bool has_workers = false)
+         std::string workers = "", bool has_workers = false,
+         std::string extra_args = "")
       : impl_(std::move(impl)), port_(port), data_dir_(std::move(data_dir)) {
     const Json* entry = cfg.impl_entry(impl_);
     std::string raw = entry ? entry->get("command")->as_string() : "";
@@ -828,6 +830,7 @@ class Server {
     raw = replace_all(raw, "{root}", cfg.root);
     if (!peers.empty()) raw += " --peers " + peers;
     if (has_workers && impl_ == "zig") raw += " --workers " + workers;
+    if (!extra_args.empty() && impl_ == "zig") raw += " " + extra_args;
     for (const std::string& tok : shlex_split(raw)) {
       // Leading VAR=value tokens become environment for the child
       // (e.g. ERL_FLAGS="+Q 1048576" so Erlang's port limit does not
@@ -2435,8 +2438,9 @@ Json run_fixed(Server& server, long connections, double duration,
 // ----------------------------------------------------- kill-test/failover
 
 Json run_kill_test(const BenchConfig& cfg, const std::string& impl, int port,
-                   const std::string& data_dir, double ready_timeout) {
-  Server server(cfg, impl, port, data_dir);
+                   const std::string& data_dir, double ready_timeout,
+                   const std::string& extra_args = "") {
+  Server server(cfg, impl, port, data_dir, "", "", false, extra_args);
   try {
     server.start(ready_timeout);
     std::string reply;
@@ -2481,12 +2485,15 @@ Json run_kill_test(const BenchConfig& cfg, const std::string& impl, int port,
 
 Json run_failover(const BenchConfig& cfg, const std::string& impl, int port,
                   const std::string& data_dir, double ready_timeout,
-                  double failover_timeout) {
+                  double failover_timeout,
+                  const std::string& extra_args = "") {
   int port_a = port, port_b = port + 1;
   Server node_a(cfg, impl, port_a, data_dir + "/node-a",
-                "127.0.0.1:" + std::to_string(port_b));
+                "127.0.0.1:" + std::to_string(port_b), "", false,
+                extra_args);
   Server node_b(cfg, impl, port_b, data_dir + "/node-b",
-                "127.0.0.1:" + std::to_string(port_a));
+                "127.0.0.1:" + std::to_string(port_a), "", false,
+                extra_args);
   try {
     node_a.start(ready_timeout);
     node_b.start(ready_timeout);
@@ -2546,6 +2553,7 @@ struct RunOptions {
   bool failover = false;
   std::string workers;
   bool has_workers = false;
+  bool vm = false;  // zig only: same binary with --vm (zwasm actors)
   ClientOptions client;
 };
 
@@ -2595,15 +2603,17 @@ std::pair<Json, int> run_impl(const BenchConfig& cfg, const RunOptions& o,
   for (long level : o.ramp) max_connections = std::max(max_connections, level);
   client.ensure_source_ips(max_connections);
 
+  const std::string extra_args = o.vm ? "--vm" : "";
   Json result;
   if (o.kill_test) {
-    result = run_kill_test(cfg, o.impl, port, o.data_dir, ready_timeout);
+    result = run_kill_test(cfg, o.impl, port, o.data_dir, ready_timeout,
+                           extra_args);
   } else if (o.failover) {
     result = run_failover(cfg, o.impl, port, o.data_dir, ready_timeout,
-                          failover_timeout);
+                          failover_timeout, extra_args);
   } else {
     Server server(cfg, o.impl, port, o.data_dir, "", o.workers,
-                  o.has_workers);
+                  o.has_workers, extra_args);
     server.start(ready_timeout);
     try {
       if (!o.ramp.empty()) {
@@ -2634,9 +2644,12 @@ std::pair<Json, int> run_impl(const BenchConfig& cfg, const RunOptions& o,
     server.stop();
   }
   result.set("port", Json(port));
-  if (o.impl == "zig")
-    result.set("workers",
-               Json(o.has_workers ? o.workers : "auto (server default)"));
+  if (o.impl == "zig") {
+    result.set("vm", Json(o.vm));
+    if (!o.vm)
+      result.set("workers",
+                 Json(o.has_workers ? o.workers : "auto (server default)"));
+  }
   result.set("harness", Json("cpp"));
   result.set("pipeline", Json(client.pipeline));
   result.set("client_threads", Json(client.threads()));
@@ -2854,18 +2867,22 @@ int compare_main(const BenchConfig& cfg, const RunOptions& base) {
     int port;
     std::string workers;
     bool has_workers;
+    bool vm;
     int source_ip_base;
   };
-  // Zig runs twice: --workers 1 (exact single-core path) and
+  // Zig runs three ways: --workers 1 (exact single-core path),
   // --workers auto (multi-core reactors, the fair fight against
-  // Erlang's all-scheduler BEAM). Erlang has no worker knob.
+  // Erlang's all-scheduler BEAM), and --vm (same binary, request
+  // execution inside zwasm WASM actors, single host thread).
+  // Erlang has no worker knob.
   // Each impl gets its own 127.<base>.x.y source range so TIME_WAIT
   // sockets from the previous impl cannot exhaust the next impl's
   // ephemeral-port space at 50k+ connections.
   std::vector<Entry> entries = {
-      {"zig-single", "zig", zig_port, "1", true, 0},
-      {"zig-multi", "zig", zig_port, "auto", true, 1},
-      {"erlang", "erlang", erlang_port, "", false, 2},
+      {"zig-single", "zig", zig_port, "1", true, false, 0},
+      {"zig-multi", "zig", zig_port, "auto", true, false, 1},
+      {"zig-vm", "zig", zig_port, "", false, true, 3},
+      {"erlang", "erlang", erlang_port, "", false, false, 2},
   };
   std::vector<std::pair<std::string, Json>> results;
   for (const Entry& e : entries) {
@@ -2880,6 +2897,7 @@ int compare_main(const BenchConfig& cfg, const RunOptions& base) {
     o.data_dir = data_dir;
     o.workers = e.workers;
     o.has_workers = e.has_workers;
+    o.vm = e.vm;
     if (o.client.source_ips.empty())
       o.client.source_ip_base = e.source_ip_base;
     Json result;
@@ -3014,7 +3032,7 @@ struct Args {
 bool parse_args(int argc, char** argv, int start, Args& args,
                 std::string& err) {
   static const std::set<std::string> bool_flags = {"kill-test", "failover",
-                                                   "help"};
+                                                   "vm", "help"};
   for (int i = start; i < argc; ++i) {
     std::string a = argv[i];
     if (a.rfind("--", 0) != 0) {
@@ -3101,7 +3119,7 @@ const char* kUsage =
     "                (default ramp: 50000,100000,200000, 5 s/level)\n"
     "  bench run --impl zig|erlang|dryrun [--ramp A,B,C]\n"
     "            [--connections N] [--duration S] [--port P]\n"
-    "            --data-dir D [--workload W] [--workers W]\n"
+    "            --data-dir D [--workload W] [--workers W] [--vm]\n"
     "            [--kill-test] [--failover] [--out FILE]\n"
     "            [--pipeline N] [--client-threads N] [--source-ips ...]\n"
     "            [--source-ip-base N]  (127.<base>.x.y auto aliases)\n"
@@ -3324,6 +3342,12 @@ int main(int argc, char** argv) {
   if (args.has("workers")) {
     o.workers = args.get("workers");
     o.has_workers = true;
+  }
+  o.vm = args.has("vm");
+  if (o.vm && o.impl != "zig") {
+    std::fprintf(stderr, "error: --vm only applies to --impl zig\n%s",
+                 kUsage);
+    return 2;
   }
   if (!o.kill_test && !o.failover) {
     long max_target = o.connections;
