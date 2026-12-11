@@ -109,10 +109,12 @@ and harness kill-test/failover.
 
 ## Honest limits
 
-- 500k connections: attempt wired into CI (kernel tuning + separate
-  500k ramps after the 200k compare), no held number claimed until a run
-  artifact proves it. 1M+ needs a large host and several load-generator
-  machines. Client+server sharing one 4 vCPU runner caps measurement first.
+- 500k connections: attempted on the free CI runner (kernel tuning,
+  5 iterations). Best proven: 450k held during connect (zig-multi and
+  zig-single), connect cliff at ~400k held / ~800k sockets both sides
+  on the shared 4 vCPU/16GB box — runner ceiling, not a server error.
+  No measured 500k ops number yet; that needs the load client on a
+  separate machine. 1M+ needs a large host + several load generators.
 - VM is an interpreter on one host thread (zwasm limit), bounded actor pool
   (default 16), ~23.6 MB binary vs ~5.8 MB raw. mTLS/`--threaded` don't
   combine with `--vm` yet. Detail: `docs/vm.md`.

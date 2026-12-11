@@ -70,6 +70,15 @@ not move the cliff — 375k held at 8.7 s, 400k at 19.7 s, 425k at
 FIRST on a fresh kernel, before the main compare leaves ~147k
 TIME_WAIT sockets + 200k conntrack entries behind.
 
+Iteration 5 (run 48889460043, success; main compare all four
+held 200k, 0 errors): fresh kernel, same cliff — 400k held at
+28 s, 425k at 405 s, cap hit. The ~400k-held / ~800k-socket
+connect cliff is deterministic on this runner across batch
+sizes, tuning, and kernel state. Best proven: 450k held during
+connect (iterations 2 and 4). Measured 500k needs the load
+client on a separate machine; the attempt stays wired in CI so
+any runner improvement shows up in artifacts.
+
 ## 2026-12-11 — run 48838924699 (commit `879f372`) ✅
 
 All four held 200k, 0 errors at every level. Erlang fixed (AI Studio
