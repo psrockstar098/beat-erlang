@@ -133,3 +133,22 @@ records both as skipped in `results/20261211-025227.*`.
   this VM; both hold 1000/1000 connections with 0 errors; both
   survive SIGKILL with data intact; both fail over a killed node
   with the key already replicated.
+
+## 2026-12-11 optimization + ramp update
+
+- Ramp mode added (`bench/ramp.py`, `--ramp` in run/compare):
+  cumulative levels, client-vs-server failure classification, fd
+  soft-limit raising, ceiling report. Local verification
+  100/500/1000 mixed 2 s/level on optimized code: zig held all,
+  20918.8/19840.5/21923.3 ops/s, RSS 18.4/21.7/25.0 MB; erlang held
+  all, 5527.5/5498.8/5255.5 ops/s, RSS 52.0/58.0/69.6 MB
+  (`bench/results/20261211-094550.*`).
+- Config paths are repo-relative now; compare.py exits 2 if either
+  impl is skipped (CI run #2 was hollow-green because absolute VM
+  paths did not exist on the runner).
+- First optimized mixed run collapsed (7 ops, 56419 errors):
+  pooled connection structs from `allocator.create` were used
+  without applying field defaults. Fixed in epoll and io_uring
+  paths; rerun is the headline result. Kept here, not hidden.
+- Headline after optimization: mixed 13177.2 vs 4590.0 ops/s,
+  ping 11711.3 vs 7880.0, 1000 conns/10 s, this VM.

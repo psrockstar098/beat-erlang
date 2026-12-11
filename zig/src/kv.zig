@@ -6,11 +6,13 @@
 //!   decimal string so GET sees the current total.
 //! * `sets` — OR-Set CRDTs (ADDSET/HASSET).
 //!
-//! Every mutation is WAL-logged (fsync) before it is visible, then
-//! replicated to peers through the `replicate` callback, then written
-//! through to the LSM backend when one is configured. The store is
-//! protected by a single mutex; this is the v1 design (documented in
-//! README — sharded locks are a later step, not a fake claim).
+//! Mutations are WAL-logged before they are visible, replicated to
+//! peers through the `replicate` callback, and written through to the
+//! LSM backend when configured. WAL durability is group-committed
+//! (see wal.zig): the serving loop writes the WAL batch before
+//! releasing replies and fdatasyncs at most every 2 ms. The store is
+//! protected by a single mutex; the optimized serving path is a
+//! single event loop, so request threads no longer contend on it.
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -26,7 +28,7 @@ pub const ReplicateFn = *const fn (ctx: *anyopaque, op_payload: []const u8) void
 pub const Store = struct {
     allocator: std.mem.Allocator,
     mutex: sys.Mutex = .{},
-    values: std.StringHashMap([]u8),
+    values: std.StringHashMap(std.ArrayList(u8)),
     counters: std.StringHashMap(crdt.GCounter),
     sets: std.StringHashMap(crdt.OrSet),
     wal: ?*wal_mod.Wal = null,
@@ -44,7 +46,7 @@ pub const Store = struct {
     ) Store {
         return .{
             .allocator = allocator,
-            .values = std.StringHashMap([]u8).init(allocator),
+            .values = std.StringHashMap(std.ArrayList(u8)).init(allocator),
             .counters = std.StringHashMap(crdt.GCounter).init(allocator),
             .sets = std.StringHashMap(crdt.OrSet).init(allocator),
             .wal = wal,
@@ -57,7 +59,7 @@ pub const Store = struct {
         var vit = self.values.iterator();
         while (vit.next()) |e| {
             self.allocator.free(e.key_ptr.*);
-            self.allocator.free(e.value_ptr.*);
+            e.value_ptr.deinit(self.allocator);
         }
         self.values.deinit();
         var cit = self.counters.iterator();
@@ -85,17 +87,19 @@ pub const Store = struct {
         const gop = try self.values.getOrPut(key);
         if (!gop.found_existing) {
             gop.key_ptr.* = try self.allocator.dupe(u8, key);
-            gop.value_ptr.* = try self.allocator.dupe(u8, value);
-        } else {
-            self.allocator.free(gop.value_ptr.*);
-            gop.value_ptr.* = try self.allocator.dupe(u8, value);
+            gop.value_ptr.* = .empty;
         }
+        // Reuse the existing value buffer's capacity. Repeated SET/INCR
+        // on a hot key therefore does not allocate once it has warmed up.
+        gop.value_ptr.clearRetainingCapacity();
+        try gop.value_ptr.appendSlice(self.allocator, value);
     }
 
     fn removeValueLocked(self: *Store, key: []const u8) void {
         if (self.values.fetchRemove(key)) |kv| {
             self.allocator.free(kv.key);
-            self.allocator.free(kv.value);
+            var value = kv.value;
+            value.deinit(self.allocator);
         }
     }
 
@@ -188,11 +192,24 @@ pub const Store = struct {
 
     /// Add a member to an OR-Set. Returns the unique tag used, for the WAL.
     pub fn addSet(self: *Store, key: []const u8, member: []const u8) ![]u8 {
+        var tag_buf: [128]u8 = undefined;
+        const tag = try self.addSetFast(key, member, &tag_buf);
+        return self.allocator.dupe(u8, tag);
+    }
+
+    /// Allocation-light ADDSET used by the wire path. The tag is
+    /// formatted into caller-owned stack storage; OrSet duplicates it
+    /// only because the tag itself is durable CRDT state.
+    pub fn addSetFast(
+        self: *Store,
+        key: []const u8,
+        member: []const u8,
+        tag_buf: []u8,
+    ) ![]const u8 {
         self.mutex.lock();
         defer self.mutex.unlock();
         const seq = self.tag_seq.fetchAdd(1, .monotonic);
-        const tag = try std.fmt.allocPrint(self.allocator, "{s}:{d}", .{ self.node_id, seq });
-        errdefer self.allocator.free(tag);
+        const tag = try std.fmt.bufPrint(tag_buf, "{s}:{d}", .{ self.node_id, seq });
         if (self.wal) |w| try w.appendAddSet(key, member, tag);
         const gop = try self.sets.getOrPut(key);
         if (!gop.found_existing) {
@@ -217,7 +234,35 @@ pub const Store = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         const v = self.values.get(key) orelse return null;
-        return try allocator.dupe(u8, v);
+        return try allocator.dupe(u8, v.items);
+    }
+
+    /// Append `$value` or `$-1` directly to a reusable output buffer.
+    pub fn getInto(
+        self: *Store,
+        key: []const u8,
+        out: *std.ArrayList(u8),
+    ) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.values.get(key)) |v| {
+            try out.append(self.allocator, '$');
+            try out.appendSlice(self.allocator, v.items);
+        } else {
+            try out.appendSlice(self.allocator, "$-1");
+        }
+    }
+
+    pub fn flushWalForReplies(self: *Store) !void {
+        if (self.wal) |w| try w.flushForReplies();
+    }
+
+    pub fn syncWalIfDue(self: *Store) !void {
+        if (self.wal) |w| try w.syncIfDue();
+    }
+
+    pub fn walHasUnsynced(self: *Store) bool {
+        return if (self.wal) |w| w.hasUnsynced() else false;
     }
 
     // -- apply a WAL / replication payload without re-logging --------------
@@ -274,7 +319,10 @@ pub const Store = struct {
     /// replicated write is durable here too), then apply it. Never
     /// re-replicates.
     pub fn applyReplicated(self: *Store, payload: []const u8) !void {
-        if (self.wal) |w| try w.append(payload);
+        if (self.wal) |w| {
+            try w.append(payload);
+            try w.flushForReplies();
+        }
         try self.applyPayload(payload);
     }
 
@@ -288,78 +336,189 @@ pub const Store = struct {
         return true;
     }
 
-    /// Execute one protocol line (without the trailing newline) and return
-    /// the reply line (without trailing newline). Caller owns the reply.
-    /// Returns `error.ActorCrashed` for CRASH so the connection actor can
-    /// die exactly like a crashed Erlang process.
-    pub fn execute(self: *Store, line: []const u8, allocator: std.mem.Allocator) ![]u8 {
-        const trimmed = std.mem.trim(u8, line, " \t\r");
-        if (trimmed.len == 0) return try allocator.dupe(u8, "-ERR empty command");
-        var it = std.mem.splitScalar(u8, trimmed, ' ');
-        const cmd = it.next().?;
-        // Collapse repeated spaces: splitScalar yields empty tokens.
-        var args: std.ArrayList([]const u8) = .empty;
-        defer args.deinit(allocator);
+    pub const ExecuteResult = enum { replied, quit };
+
+    /// Execute one protocol line and append the reply, including its
+    /// trailing newline, to a reusable output buffer.
+    ///
+    /// This is the optimized wire path: tokenization uses a fixed stack
+    /// array, fixed replies are copied from constants, GET copies the
+    /// value directly under the store lock, and numeric replies are
+    /// formatted into stack storage. The only allocations are durable
+    /// state growth (new keys/members/tags) and output-buffer growth.
+    ///
+    /// Durability contract: a mutation may still be in the WAL group-
+    /// commit buffer when this returns. The caller must call
+    /// `flushWalForReplies` before sending the appended reply.
+    pub fn executeInto(
+        self: *Store,
+        line: []const u8,
+        out: *std.ArrayList(u8),
+    ) !ExecuteResult {
+        const allocator = self.allocator;
+        var tokens: [4][]const u8 = undefined;
+        var token_count: usize = 0;
+        var it = std.mem.tokenizeAny(u8, line, " \t\r");
         while (it.next()) |tok| {
-            if (tok.len > 0) try args.append(allocator, tok);
+            if (token_count == tokens.len) {
+                try out.appendSlice(allocator, "-ERR too many arguments\n");
+                return .replied;
+            }
+            tokens[token_count] = tok;
+            token_count += 1;
+        }
+        if (token_count == 0) {
+            try out.appendSlice(allocator, "-ERR empty command\n");
+            return .replied;
         }
 
+        const cmd = tokens[0];
+        const args = tokens[1..token_count];
+
         if (std.mem.eql(u8, cmd, "PING")) {
-            if (args.items.len != 0) return try allocator.dupe(u8, "-ERR PING takes no arguments");
-            return try allocator.dupe(u8, "+PONG");
+            if (args.len != 0) {
+                try out.appendSlice(
+                    allocator,
+                    "-ERR PING takes no arguments\n",
+                );
+            } else {
+                try out.appendSlice(allocator, "+PONG\n");
+            }
+            return .replied;
         }
         if (std.mem.eql(u8, cmd, "QUIT")) {
-            return try allocator.dupe(u8, "+BYE");
+            try out.appendSlice(allocator, "+BYE\n");
+            return .quit;
         }
         if (std.mem.eql(u8, cmd, "CRASH")) {
             return error.ActorCrashed;
         }
         if (std.mem.eql(u8, cmd, "SET")) {
-            if (args.items.len != 2) return try allocator.dupe(u8, "-ERR SET needs <key> <value>");
-            if (!validToken(args.items[0]) or !validToken(args.items[1]))
-                return try allocator.dupe(u8, "-ERR key/value must be printable ASCII, max 256 bytes, no spaces");
-            try self.set(args.items[0], args.items[1]);
-            return try allocator.dupe(u8, "+OK");
+            if (args.len != 2) {
+                try out.appendSlice(allocator, "-ERR SET needs <key> <value>\n");
+                return .replied;
+            }
+            if (!validToken(args[0]) or !validToken(args[1])) {
+                try out.appendSlice(
+                    allocator,
+                    "-ERR key/value must be printable ASCII, max 256 bytes, no spaces\n",
+                );
+                return .replied;
+            }
+            try self.set(args[0], args[1]);
+            try out.appendSlice(allocator, "+OK\n");
+            return .replied;
         }
         if (std.mem.eql(u8, cmd, "GET")) {
-            if (args.items.len != 1) return try allocator.dupe(u8, "-ERR GET needs <key>");
-            if (!validToken(args.items[0])) return try allocator.dupe(u8, "-ERR bad key");
-            const v = try self.get(args.items[0], allocator);
-            if (v) |value| {
-                defer allocator.free(value);
-                return try std.fmt.allocPrint(allocator, "${s}", .{value});
+            if (args.len != 1) {
+                try out.appendSlice(allocator, "-ERR GET needs <key>\n");
+                return .replied;
             }
-            return try allocator.dupe(u8, "$-1");
+            if (!validToken(args[0])) {
+                try out.appendSlice(allocator, "-ERR bad key\n");
+                return .replied;
+            }
+            try self.getInto(args[0], out);
+            try out.append(allocator, '\n');
+            return .replied;
         }
         if (std.mem.eql(u8, cmd, "DEL")) {
-            if (args.items.len != 1) return try allocator.dupe(u8, "-ERR DEL needs <key>");
-            if (!validToken(args.items[0])) return try allocator.dupe(u8, "-ERR bad key");
-            const deleted = try self.del(args.items[0]);
-            return try std.fmt.allocPrint(allocator, ":{d}", .{@intFromBool(deleted)});
+            if (args.len != 1) {
+                try out.appendSlice(allocator, "-ERR DEL needs <key>\n");
+                return .replied;
+            }
+            if (!validToken(args[0])) {
+                try out.appendSlice(allocator, "-ERR bad key\n");
+                return .replied;
+            }
+            const deleted = try self.del(args[0]);
+            var buf: [8]u8 = undefined;
+            const reply = try std.fmt.bufPrint(
+                &buf,
+                ":{d}\n",
+                .{@intFromBool(deleted)},
+            );
+            try out.appendSlice(allocator, reply);
+            return .replied;
         }
         if (std.mem.eql(u8, cmd, "INCR")) {
-            if (args.items.len != 1) return try allocator.dupe(u8, "-ERR INCR needs <key>");
-            if (!validToken(args.items[0])) return try allocator.dupe(u8, "-ERR bad key");
-            const total = try self.incr(args.items[0]);
-            return try std.fmt.allocPrint(allocator, ":{d}", .{total});
+            if (args.len != 1) {
+                try out.appendSlice(allocator, "-ERR INCR needs <key>\n");
+                return .replied;
+            }
+            if (!validToken(args[0])) {
+                try out.appendSlice(allocator, "-ERR bad key\n");
+                return .replied;
+            }
+            const total = try self.incr(args[0]);
+            var buf: [32]u8 = undefined;
+            const reply = try std.fmt.bufPrint(&buf, ":{d}\n", .{total});
+            try out.appendSlice(allocator, reply);
+            return .replied;
         }
         if (std.mem.eql(u8, cmd, "ADDSET")) {
-            if (args.items.len != 2) return try allocator.dupe(u8, "-ERR ADDSET needs <key> <member>");
-            if (!validToken(args.items[0]) or !validToken(args.items[1]))
-                return try allocator.dupe(u8, "-ERR key/member must be printable ASCII, max 256 bytes, no spaces");
-            const tag = try self.addSet(args.items[0], args.items[1]);
-            self.allocator.free(tag);
-            return try allocator.dupe(u8, "+OK");
+            if (args.len != 2) {
+                try out.appendSlice(
+                    allocator,
+                    "-ERR ADDSET needs <key> <member>\n",
+                );
+                return .replied;
+            }
+            if (!validToken(args[0]) or !validToken(args[1])) {
+                try out.appendSlice(
+                    allocator,
+                    "-ERR key/member must be printable ASCII, max 256 bytes, no spaces\n",
+                );
+                return .replied;
+            }
+            var tag_buf: [128]u8 = undefined;
+            _ = try self.addSetFast(args[0], args[1], &tag_buf);
+            try out.appendSlice(allocator, "+OK\n");
+            return .replied;
         }
         if (std.mem.eql(u8, cmd, "HASSET")) {
-            if (args.items.len != 2) return try allocator.dupe(u8, "-ERR HASSET needs <key> <member>");
-            if (!validToken(args.items[0]) or !validToken(args.items[1]))
-                return try allocator.dupe(u8, "-ERR bad key/member");
-            const present = self.hasSet(args.items[0], args.items[1]);
-            return try std.fmt.allocPrint(allocator, ":{d}", .{@intFromBool(present)});
+            if (args.len != 2) {
+                try out.appendSlice(
+                    allocator,
+                    "-ERR HASSET needs <key> <member>\n",
+                );
+                return .replied;
+            }
+            if (!validToken(args[0]) or !validToken(args[1])) {
+                try out.appendSlice(allocator, "-ERR bad key/member\n");
+                return .replied;
+            }
+            const present = self.hasSet(args[0], args[1]);
+            var buf: [8]u8 = undefined;
+            const reply = try std.fmt.bufPrint(
+                &buf,
+                ":{d}\n",
+                .{@intFromBool(present)},
+            );
+            try out.appendSlice(allocator, reply);
+            return .replied;
         }
-        return try std.fmt.allocPrint(allocator, "-ERR unknown command '{s}'", .{cmd});
+
+        try out.appendSlice(allocator, "-ERR unknown command '");
+        try out.appendSlice(allocator, cmd);
+        try out.appendSlice(allocator, "'\n");
+        return .replied;
     }
+
+    /// Compatibility wrapper for threaded/TLS paths and tests. Unlike
+    /// `executeInto`, it flushes the WAL group-commit buffer before
+    /// returning the owned reply (without trailing newline).
+    pub fn execute(self: *Store, line: []const u8, allocator: std.mem.Allocator) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        _ = try self.executeInto(line, &out);
+        try self.flushWalForReplies();
+        if (out.items.len > 0 and out.items[out.items.len - 1] == '\n') {
+            out.shrinkRetainingCapacity(out.items.len - 1);
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
 };
 
 test "kv: protocol round trip in-memory" {

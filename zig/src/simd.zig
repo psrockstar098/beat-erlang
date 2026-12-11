@@ -171,3 +171,34 @@ test "openssl sha256 matches known vector" {
     try testing.expectEqual(sha256("abc"), sha256("abc"));
     try testing.expect(!std.mem.eql(u8, &(try sha256("abc")), &(try sha256("abd"))));
 }
+
+/// Find the first newline with a vector scan (std.simd helpers).
+/// This is on the serving hot path: every received chunk is scanned
+/// for complete protocol lines. Falls back to a scalar tail.
+pub fn indexOfNewline(data: []const u8) ?usize {
+    const lane_count = std.simd.suggestVectorLength(u8) orelse 16;
+    const Vec = @Vector(lane_count, u8);
+    const needles: Vec = @splat('\n');
+    var i: usize = 0;
+    while (i + lane_count <= data.len) : (i += lane_count) {
+        const chunk: Vec = data[i..][0..lane_count].*;
+        if (std.simd.firstTrue(chunk == needles)) |offset| {
+            return i + offset;
+        }
+    }
+    while (i < data.len) : (i += 1) {
+        if (data[i] == '\n') return i;
+    }
+    return null;
+}
+
+test "simd: indexOfNewline" {
+    const testing = std.testing;
+    try testing.expectEqual(@as(?usize, 4), indexOfNewline("PING\n"));
+    try testing.expectEqual(@as(?usize, null), indexOfNewline("PING"));
+    try testing.expectEqual(
+        @as(?usize, 42),
+        indexOfNewline("SET somekey somevalue-with-more-bytes-here\nGET k\n"),
+    );
+    try testing.expectEqual(@as(?usize, 0), indexOfNewline("\n"));
+}

@@ -8,6 +8,7 @@ pub const scheduler = @import("scheduler.zig");
 pub const lockfree = @import("lockfree.zig");
 pub const net = @import("net.zig");
 pub const uring = @import("uring.zig");
+pub const event_loop = @import("event_loop.zig");
 pub const wal = @import("wal.zig");
 pub const snapshot = @import("snapshot.zig");
 pub const kv = @import("kv.zig");

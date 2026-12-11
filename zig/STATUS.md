@@ -204,3 +204,30 @@ listening on 0.0.0.0:5555
   running path.
 - No benchmark numbers yet — this build is the program; benchmarking
   Erlang vs Zig is the parent's next step.
+
+## 2026-12-11 optimization pass
+
+- Serving: io_uring probed first; epoll event loop
+  (`src/event_loop.zig`) is the measured path here (io_uring_setup
+  EPERM). Round-robin fairness budgets, pooled connections/buffers,
+  backpressure, SIMD newline scan. `--threaded` keeps the old
+  actor-per-connection path; `--epoll` forces epoll.
+- WAL group commit: write before reply, fdatasync at most every
+  2 ms / 128 records / 64 KiB. Acknowledged writes survive SIGKILL
+  (kill-test + smoke prove it); power-loss window ~2 ms + fdatasync.
+  RocksDB write sync off; WAL is the durability barrier.
+- Request path: `Store.executeInto` (fixed tokens, reusable output),
+  capacity-retaining values, stack ADDSET tags, cached G-Counter
+  total, O(1) OR-Set contains, smp_allocator, ReleaseFast default.
+- std.Io audit (Dominic's direction): Future = snapshot task;
+  Select = snapshot watchdog race; Group = gossip anti-entropy
+  fan-out; Batch/Operation.net_send = gossip replicate fan-out;
+  MultiArrayList = gossip peer table (SoA); BitStack = per-peer ack
+  history; std.simd = newline scan; std.valgrind memcheck =
+  pooled-buffer annotations; std.posix = socket constants/options
+  in sys.zig. `std.Io.Evented` does not compile in Zig 0.17.1
+  (references missing `Operation.net_accept`) — verified locally;
+  fiber-per-connection also cannot reach 500k (60 MiB virtual stack
+  per fiber). Docs pages at ziglang.org returned 403 to the fetcher;
+  APIs were read from the installed 0.17.1 stdlib source.
+- Tests: 31/31 unit, smoke all pass. Bench: see README before/after.

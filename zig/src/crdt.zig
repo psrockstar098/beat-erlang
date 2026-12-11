@@ -17,6 +17,7 @@ const testing = std.testing;
 pub const GCounter = struct {
     entries: std.StringHashMap(i64),
     allocator: std.mem.Allocator,
+    cached_total: i64 = 0,
 
     pub fn init(allocator: std.mem.Allocator) GCounter {
         return .{ .entries = std.StringHashMap(i64).init(allocator), .allocator = allocator };
@@ -35,6 +36,7 @@ pub const GCounter = struct {
             gop.value_ptr.* = 0;
         }
         gop.value_ptr.* += delta;
+        self.cached_total += delta;
     }
 
     /// Idempotent set: the entry becomes max(current, value). This is
@@ -45,7 +47,9 @@ pub const GCounter = struct {
         if (!gop.found_existing) {
             gop.key_ptr.* = try self.allocator.dupe(u8, node_id);
             gop.value_ptr.* = value;
+            self.cached_total += value;
         } else if (value > gop.value_ptr.*) {
+            self.cached_total += value - gop.value_ptr.*;
             gop.value_ptr.* = value;
         }
     }
@@ -62,17 +66,16 @@ pub const GCounter = struct {
             if (!gop.found_existing) {
                 gop.key_ptr.* = try self.allocator.dupe(u8, entry.key_ptr.*);
                 gop.value_ptr.* = entry.value_ptr.*;
+                self.cached_total += entry.value_ptr.*;
             } else if (entry.value_ptr.* > gop.value_ptr.*) {
+                self.cached_total += entry.value_ptr.* - gop.value_ptr.*;
                 gop.value_ptr.* = entry.value_ptr.*;
             }
         }
     }
 
     pub fn total(self: *const GCounter) i64 {
-        var sum: i64 = 0;
-        var it = self.entries.valueIterator();
-        while (it.next()) |v| sum += v.*;
-        return sum;
+        return self.cached_total;
     }
 
     /// Serialize as `node:count,node:count` (used by WAL replay / gossip).
@@ -102,7 +105,9 @@ pub const GCounter = struct {
             if (!gop.found_existing) {
                 gop.key_ptr.* = try allocator.dupe(u8, node);
                 gop.value_ptr.* = value;
+                counter.cached_total += value;
             } else if (value > gop.value_ptr.*) {
+                counter.cached_total += value - gop.value_ptr.*;
                 gop.value_ptr.* = value;
             }
         }
@@ -112,22 +117,36 @@ pub const GCounter = struct {
 
 /// Observed-remove set. Tags are strings (normally `node:seq`).
 pub const OrSet = struct {
-    /// member -> set of add tags not yet removed
-    adds: std.StringHashMap(std.StringHashMap(void)),
+    pub const TagSet = struct {
+        tags: std.StringHashMap(void),
+        /// Add tags not tombstoned. Maintained incrementally so
+        /// contains() is O(1), not a scan over every historical tag.
+        live: usize = 0,
+    };
+
+    /// member -> add tags plus their live count
+    adds: std.StringHashMap(TagSet),
     /// member -> set of remove tags (tombstones)
     removes: std.StringHashMap(std.StringHashMap(void)),
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator) OrSet {
         return .{
-            .adds = std.StringHashMap(std.StringHashMap(void)).init(allocator),
+            .adds = std.StringHashMap(TagSet).init(allocator),
             .removes = std.StringHashMap(std.StringHashMap(void)).init(allocator),
             .allocator = allocator,
         };
     }
 
     pub fn deinit(self: *OrSet) void {
-        deinitTagMap(self.allocator, &self.adds);
+        var ait = self.adds.iterator();
+        while (ait.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            var tit = entry.value_ptr.tags.keyIterator();
+            while (tit.next()) |t| self.allocator.free(t.*);
+            entry.value_ptr.tags.deinit();
+        }
+        self.adds.deinit();
         deinitTagMap(self.allocator, &self.removes);
     }
 
@@ -147,10 +166,17 @@ pub const OrSet = struct {
         const gop = try self.adds.getOrPut(member);
         if (!gop.found_existing) {
             gop.key_ptr.* = try self.allocator.dupe(u8, member);
-            gop.value_ptr.* = std.StringHashMap(void).init(self.allocator);
+            gop.value_ptr.* = .{
+                .tags = std.StringHashMap(void).init(self.allocator),
+            };
         }
-        if (gop.value_ptr.contains(tag)) return; // already observed
-        try gop.value_ptr.*.put(try self.allocator.dupe(u8, tag), {});
+        if (gop.value_ptr.tags.contains(tag)) return; // already observed
+        try gop.value_ptr.tags.put(try self.allocator.dupe(u8, tag), {});
+        const tombstoned = if (self.removes.get(member)) |rtags|
+            rtags.contains(tag)
+        else
+            false;
+        if (!tombstoned) gop.value_ptr.live += 1;
     }
 
     /// Remove every tag of `member` that this replica has observed.
@@ -159,7 +185,8 @@ pub const OrSet = struct {
     pub fn remove(self: *OrSet, member: []const u8) ![][]u8 {
         var removed: std.ArrayList([]u8) = .empty;
         errdefer removed.deinit(self.allocator);
-        if (self.adds.getPtr(member)) |tags| {
+        if (self.adds.getPtr(member)) |tag_set| {
+            const tags = &tag_set.tags;
             var tit = tags.keyIterator();
             while (tit.next()) |t| {
                 const tag = t.*;
@@ -175,41 +202,60 @@ pub const OrSet = struct {
             var it = tags.keyIterator();
             while (it.next()) |t| self.allocator.free(t.*);
             tags.clearRetainingCapacity();
+            tag_set.live = 0;
         }
         return removed.toOwnedSlice(self.allocator);
     }
 
     pub fn contains(self: *const OrSet, member: []const u8) bool {
-        const tags = self.adds.get(member) orelse return false;
-        if (tags.count() == 0) return false;
-        // An add tag counts only if it is not tombstoned.
-        var it = tags.keyIterator();
-        while (it.next()) |tag| {
-            if (self.removes.get(member)) |rtags| {
-                if (rtags.contains(tag.*)) continue;
-            }
-            return true;
-        }
-        return false;
+        const tag_set = self.adds.get(member) orelse return false;
+        return tag_set.live > 0;
     }
 
     /// Merge another OR-Set into this one (union of tags, union of tombstones).
     pub fn merge(self: *OrSet, other: *const OrSet) !void {
-        try mergeTagMap(self.allocator, &self.adds, &other.adds);
+        try mergeAddTagMap(self.allocator, &self.adds, &other.adds);
         try mergeTagMap(self.allocator, &self.removes, &other.removes);
         // Drop add tags that are now tombstoned, keeping the map small.
         var it = self.adds.iterator();
         while (it.next()) |entry| {
             if (self.removes.get(entry.key_ptr.*)) |rtags| {
-                var tit = entry.value_ptr.keyIterator();
+                var tit = entry.value_ptr.tags.keyIterator();
                 var doomed: std.ArrayList([]const u8) = .empty;
                 defer doomed.deinit(self.allocator);
                 while (tit.next()) |t| {
                     if (rtags.contains(t.*)) try doomed.append(self.allocator, t.*);
                 }
                 for (doomed.items) |tag| {
-                    _ = entry.value_ptr.remove(tag);
+                    _ = entry.value_ptr.tags.remove(tag);
                     self.allocator.free(tag);
+                }
+            }
+            entry.value_ptr.live = entry.value_ptr.tags.count();
+        }
+    }
+
+    fn mergeAddTagMap(
+        allocator: std.mem.Allocator,
+        dst: *std.StringHashMap(TagSet),
+        src: *const std.StringHashMap(TagSet),
+    ) !void {
+        var it = src.iterator();
+        while (it.next()) |entry| {
+            const gop = try dst.getOrPut(entry.key_ptr.*);
+            if (!gop.found_existing) {
+                gop.key_ptr.* = try allocator.dupe(u8, entry.key_ptr.*);
+                gop.value_ptr.* = .{
+                    .tags = std.StringHashMap(void).init(allocator),
+                };
+            }
+            var tit = entry.value_ptr.tags.keyIterator();
+            while (tit.next()) |tag| {
+                if (!gop.value_ptr.tags.contains(tag.*)) {
+                    try gop.value_ptr.tags.put(
+                        try allocator.dupe(u8, tag.*),
+                        {},
+                    );
                 }
             }
         }

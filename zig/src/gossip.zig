@@ -44,6 +44,11 @@ pub const Peer = struct {
     status: PeerStatus = .alive,
     last_ack_ms: i64 = 0,
     last_seen_ms: i64 = 0,
+    /// Recent liveness outcomes as a compact bit stack: 1 for every
+    /// message heard from the peer, 0 for every tick it stayed silent
+    /// past the suspect timeout. One bit per sample (std.BitStack)
+    /// instead of a byte/bool history array.
+    ack_history: std.BitStack,
 };
 
 pub const Gossip = struct {
@@ -53,7 +58,14 @@ pub const Gossip = struct {
     gossip_port: u16,
     sock: sys.fd_t,
     tcp_listener: sys.fd_t = -1,
-    peers: std.ArrayList(Peer),
+    /// Peer table in struct-of-arrays layout (std.MultiArrayList):
+    /// the failure-detection tick scans only the last_seen/status
+    /// columns, and replication scans only status/addr, without
+    /// pulling host strings and ack histories into cache.
+    peers: std.MultiArrayList(Peer),
+    /// std.Io handle (Threaded in main) for Batch/Group fan-out.
+    /// Null in unit tests that do not provide one: sequential sends.
+    io: ?std.Io = null,
     mutex: sys.Mutex = .{},
     running: std.atomic.Value(bool) = .init(false),
     recv_thread: ?std.Thread = null,
@@ -75,6 +87,7 @@ pub const Gossip = struct {
         store: *kv_mod.Store,
         tcp_port: u16,
         peer_specs: []const []const u8,
+        io: ?std.Io,
     ) !*Gossip {
         const gossip_port = tcp_port + gossip_port_offset;
         const sock = try sys.socket(posix.AF.INET, posix.SOCK.DGRAM, 0);
@@ -91,6 +104,7 @@ pub const Gossip = struct {
             .gossip_port = gossip_port,
             .sock = sock,
             .peers = .empty,
+            .io = io,
         };
         errdefer {
             self.peers.deinit(self.allocator);
@@ -144,7 +158,8 @@ pub const Gossip = struct {
         while (self.tcp_conns.load(.acquire) > 0 and waited < 2000) : (waited += 10) {
             sys.sleepNs(10 * std.time.ns_per_ms);
         }
-        for (self.peers.items) |p| self.allocator.free(p.host);
+        for (self.peers.items(.host)) |host| self.allocator.free(host);
+        for (self.peers.items(.ack_history)) |*history| history.deinit();
         self.peers.deinit(self.allocator);
         self.allocator.destroy(self);
     }
@@ -166,6 +181,7 @@ pub const Gossip = struct {
             },
             .last_ack_ms = now,
             .last_seen_ms = now,
+            .ack_history = std.BitStack.init(allocator),
         };
     }
 
@@ -204,6 +220,12 @@ pub const Gossip = struct {
     }
 
     /// Broadcast a replicated mutation to every peer.
+    ///
+    /// Fan-out uses `std.Io.Batch` of `Operation.net_send` when an Io
+    /// handle is available and UDP is not blocked: all peer datagrams
+    /// are submitted together instead of one blocking sendto at a
+    /// time. Any batch failure falls back to the sequential
+    /// UDP-then-TCP path, so replication semantics do not change.
     pub fn replicate(self: *Gossip, op_payload: []const u8) void {
         var buf: [2048]u8 = undefined;
         const msg = std.fmt.bufPrint(&buf, "OP {s}", .{op_payload}) catch return;
@@ -213,18 +235,82 @@ pub const Gossip = struct {
         var addrs: std.ArrayList(sys.SockaddrIn) = .empty;
         defer addrs.deinit(self.allocator);
         self.mutex.lock();
-        for (self.peers.items) |*peer| {
-            if (peer.status != .dead) addrs.append(self.allocator, peer.addr) catch break;
+        const statuses = self.peers.items(.status);
+        const peer_addrs = self.peers.items(.addr);
+        for (statuses, peer_addrs) |status, addr| {
+            if (status != .dead) addrs.append(self.allocator, addr) catch break;
         }
         self.mutex.unlock();
+        if (addrs.items.len == 0) return;
+
+        if (self.io) |io| {
+            if (!self.udp_blocked.load(.acquire) and
+                self.replicateBatch(io, addrs.items, msg))
+            {
+                return;
+            }
+        }
         for (addrs.items) |*addr| self.sendToAddr(addr, msg);
+    }
+
+    /// Submit one net_send operation per peer as a single Io.Batch.
+    /// Returns false when the batch could not be used, so the caller
+    /// falls back to sequential sends (which also handle the
+    /// UDP-blocked TCP fallback and remember it).
+    fn replicateBatch(
+        self: *Gossip,
+        io: std.Io,
+        addrs: []const sys.SockaddrIn,
+        msg: []const u8,
+    ) bool {
+        const n = addrs.len;
+        const ip_addrs = self.allocator.alloc(std.Io.net.IpAddress, n) catch return false;
+        defer self.allocator.free(ip_addrs);
+        const messages = self.allocator.alloc(std.Io.net.OutgoingMessage, n) catch return false;
+        defer self.allocator.free(messages);
+        const storage = self.allocator.alloc(std.Io.Operation.Storage, n) catch return false;
+        defer self.allocator.free(storage);
+        for (addrs, 0..) |addr, i| {
+            ip_addrs[i] = .{ .ip4 = .{
+                .bytes = @bitCast(addr.addr),
+                .port = std.mem.bigToNative(u16, addr.port),
+            } };
+            messages[i] = .{
+                .address = &ip_addrs[i],
+                .data_ptr = msg.ptr,
+                .data_len = msg.len,
+            };
+        }
+        var batch: std.Io.Batch = .init(storage);
+        defer batch.cancel(io);
+        for (0..n) |i| {
+            _ = batch.add(.{ .net_send = .{
+                .socket_handle = self.sock,
+                .messages = messages[i .. i + 1],
+                .flags = .{},
+            } });
+        }
+        batch.awaitAsync(io) catch return false;
+        var completed: usize = 0;
+        var all_ok = true;
+        while (batch.next()) |completion| {
+            completed += 1;
+            switch (completion.result) {
+                .net_send => |result| {
+                    // Result is struct { ?Error, usize }.
+                    if (result[0] != null) all_ok = false;
+                },
+                else => all_ok = false,
+            }
+        }
+        return all_ok and completed == n;
     }
 
     pub fn peerStatus(self: *Gossip, tcp_port: u16) ?PeerStatus {
         self.mutex.lock();
         defer self.mutex.unlock();
-        for (self.peers.items) |*p| {
-            if (p.tcp_port == tcp_port) return p.status;
+        for (self.peers.items(.tcp_port), self.peers.items(.status)) |port, status| {
+            if (port == tcp_port) return status;
         }
         return null;
     }
@@ -315,15 +401,19 @@ pub const Gossip = struct {
 
         // Mark the sender alive (any message counts as liveness).
         self.mutex.lock();
-        for (self.peers.items) |*p| {
+        for (0..self.peers.len) |i| {
+            const peer_addr = self.peers.items(.addr)[i];
             const addr_match = if (tcp)
-                p.addr.addr == from.addr
+                peer_addr.addr == from.addr
             else
-                p.addr.addr == from.addr and p.addr.port == from.port;
+                peer_addr.addr == from.addr and peer_addr.port == from.port;
             if (addr_match) {
-                p.last_seen_ms = now;
-                p.last_ack_ms = now;
-                if (p.status != .alive) p.status = .alive;
+                self.peers.items(.last_seen_ms)[i] = now;
+                self.peers.items(.last_ack_ms)[i] = now;
+                if (self.peers.items(.status)[i] != .alive) {
+                    self.peers.items(.status)[i] = .alive;
+                }
+                pushAckSample(&self.peers.items(.ack_history)[i], 1);
             }
         }
         self.mutex.unlock();
@@ -361,7 +451,7 @@ pub const Gossip = struct {
         while (vit.next()) |e| {
             // Skip counter mirrors: counters are sent as INCR below.
             if (store.counters.contains(e.key_ptr.*)) continue;
-            const msg = std.fmt.bufPrint(&buf, "OP SET {s} {s}", .{ e.key_ptr.*, e.value_ptr.* }) catch continue;
+            const msg = std.fmt.bufPrint(&buf, "OP SET {s} {s}", .{ e.key_ptr.*, e.value_ptr.items }) catch continue;
             self.sendToAddr(to, msg);
         }
         var cit = store.counters.iterator();
@@ -376,7 +466,7 @@ pub const Gossip = struct {
         while (sit.next()) |e| {
             var ait = e.value_ptr.adds.iterator();
             while (ait.next()) |member_entry| {
-                var tit = member_entry.value_ptr.keyIterator();
+                var tit = member_entry.value_ptr.tags.keyIterator();
                 while (tit.next()) |tag| {
                     const msg = std.fmt.bufPrint(&buf, "OP ADDSET {s} {s} {s}", .{ e.key_ptr.*, member_entry.key_ptr.*, tag.* }) catch continue;
                     self.sendToAddr(to, msg);
@@ -395,25 +485,32 @@ pub const Gossip = struct {
             const now = sys.milliNow();
             self.mutex.lock();
             // Failure detection.
-            for (self.peers.items) |*p| {
-                const silent = now - p.last_seen_ms;
+            for (0..self.peers.len) |i| {
+                const silent = now - self.peers.items(.last_seen_ms)[i];
                 if (silent > dead_timeout_ms) {
-                    p.status = .dead;
+                    self.peers.items(.status)[i] = .dead;
+                    pushAckSample(&self.peers.items(.ack_history)[i], 0);
                 } else if (silent > suspect_timeout_ms) {
-                    p.status = .suspect;
+                    self.peers.items(.status)[i] = .suspect;
+                    pushAckSample(&self.peers.items(.ack_history)[i], 0);
                 }
             }
             // Pick the ping / sync targets under the lock, send after
             // releasing it (the TCP fallback does a blocking connect).
             var ping_addr: ?sys.SockaddrIn = null;
-            var sync_addr: ?sys.SockaddrIn = null;
-            if (self.peers.items.len > 0) {
-                const idx = rand.intRangeLessThan(usize, 0, self.peers.items.len);
-                ping_addr = self.peers.items[idx].addr;
+            var sync_addrs: std.ArrayList(sys.SockaddrIn) = .empty;
+            defer sync_addrs.deinit(self.allocator);
+            if (self.peers.len > 0) {
+                const idx = rand.intRangeLessThan(usize, 0, self.peers.len);
+                ping_addr = self.peers.items(.addr)[idx];
             }
-            if (tick % 10 == 0 and self.peers.items.len > 0) {
-                const idx = rand.intRangeLessThan(usize, 0, self.peers.items.len);
-                sync_addr = self.peers.items[idx].addr;
+            if (tick % 10 == 0) {
+                // Anti-entropy to every live peer, not one random
+                // peer: convergence does not wait for the random
+                // choice to visit everyone.
+                for (self.peers.items(.status), self.peers.items(.addr)) |status, addr| {
+                    if (status != .dead) sync_addrs.append(self.allocator, addr) catch break;
+                }
             }
             self.mutex.unlock();
             if (ping_addr) |addr| {
@@ -423,15 +520,40 @@ pub const Gossip = struct {
                     self.sendToAddr(&addr, msg);
                 } else |_| {}
             }
-            if (sync_addr) |addr| {
-                var msg_buf: [256]u8 = undefined;
-                if (std.fmt.bufPrint(&msg_buf, "SYNC_REQ {s}", .{self.node_id})) |msg| {
-                    self.sendToAddr(&addr, msg);
-                } else |_| {}
+            if (sync_addrs.items.len > 0) {
+                if (self.io) |io| {
+                    // One Io.Group task per peer: a dead peer's
+                    // blocking TCP-fallback connect cannot delay
+                    // SYNC_REQ to the others.
+                    var group: std.Io.Group = .init;
+                    for (sync_addrs.items) |addr| {
+                        group.async(io, sendSyncTask, .{ self, addr });
+                    }
+                    group.await(io) catch {};
+                } else {
+                    for (sync_addrs.items) |addr| sendSyncTask(self, addr);
+                }
             }
         }
     }
 };
+
+fn sendSyncTask(self: *Gossip, addr: sys.SockaddrIn) void {
+    var msg_buf: [256]u8 = undefined;
+    if (std.fmt.bufPrint(&msg_buf, "SYNC_REQ {s}", .{self.node_id})) |msg| {
+        self.sendToAddr(&addr, msg);
+    } else |_| {}
+}
+
+/// Record one liveness sample, keeping at most the last ~128 bits.
+fn pushAckSample(history: *std.BitStack, sample: u1) void {
+    if (history.bit_len >= 128) {
+        const allocator = history.bytes.allocator;
+        history.deinit();
+        history.* = std.BitStack.init(allocator);
+    }
+    history.push(sample) catch {};
+}
 
 fn resolveIpv4(host: []const u8) ?u32 {
     if (std.mem.eql(u8, host, "localhost")) return std.mem.nativeToBig(u32, 0x7f000001);
@@ -463,9 +585,9 @@ test "gossip: two nodes replicate a write within 5s" {
     defer store_b.deinit();
 
     // Use unusual ports to avoid clashing with a running server.
-    const gossip_a = try Gossip.start(alloc, "node-a", &store_a, 15555, &.{"127.0.0.1:15556"});
+    const gossip_a = try Gossip.start(alloc, "node-a", &store_a, 15555, &.{"127.0.0.1:15556"}, null);
     defer gossip_a.stop();
-    const gossip_b = try Gossip.start(alloc, "node-b", &store_b, 15556, &.{"127.0.0.1:15555"});
+    const gossip_b = try Gossip.start(alloc, "node-b", &store_b, 15556, &.{"127.0.0.1:15555"}, null);
     defer gossip_b.stop();
     store_a.setReplicator(replicateCallback, gossip_a);
     store_b.setReplicator(replicateCallback, gossip_b);

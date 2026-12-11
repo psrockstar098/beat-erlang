@@ -58,7 +58,11 @@ pub const Lsm = struct {
         }
         const read_options = @field(c, prefix ++ "_readoptions_create")();
         const write_options = @field(c, prefix ++ "_writeoptions_create")();
-        @field(c, prefix ++ "_writeoptions_set_sync")(write_options, 1);
+        // The hand-built WAL is the durability barrier and group-commits
+        // its fdatasync. Asking RocksDB to sync every write as well made
+        // each SET pay two storage syncs; process-kill durability still
+        // comes from the WAL write issued before the reply.
+        @field(c, prefix ++ "_writeoptions_set_sync")(write_options, 0);
         return .{
             .db = @ptrCast(db.?),
             .read_options = @ptrCast(read_options.?),

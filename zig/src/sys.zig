@@ -70,6 +70,8 @@ fn checked(ret: usize) !usize {
         .ISDIR => error.IsDir,
         .NOTDIR => error.NotDir,
         .BADF => error.InvalidFd,
+        .MFILE => error.ProcessFdQuotaExceeded,
+        .NFILE => error.SystemFdQuotaExceeded,
         else => posix.unexpectedErrno(err),
     };
 }
@@ -92,6 +94,56 @@ pub fn listen(fd: fd_t, backlog: u32) !void {
 
 pub fn accept(fd: fd_t, addr: ?*posix.sockaddr, len: ?*posix.socklen_t) !fd_t {
     return @intCast(try checked(linux.accept(fd, addr, len)));
+}
+
+
+pub fn accept4(fd: fd_t, flags: u32) !fd_t {
+    return @intCast(try checked(linux.accept4(fd, null, null, flags)));
+}
+
+pub fn setNonBlocking(fd: fd_t) !void {
+    const flags = try checked(linux.fcntl(fd, linux.F.GETFL, 0));
+    _ = try checked(linux.fcntl(
+        fd,
+        linux.F.SETFL,
+        flags | (@as(usize, 1) << @bitOffsetOf(linux.O, "NONBLOCK")),
+    ));
+}
+
+pub fn setTcpNoDelay(fd: fd_t) void {
+    const one: c_int = 1;
+    _ = linux.setsockopt(
+        fd,
+        posix.IPPROTO.TCP,
+        posix.TCP.NODELAY,
+        @ptrCast(&one),
+        @sizeOf(c_int),
+    );
+}
+
+pub const EpollEvent = linux.epoll_event;
+pub const EPOLL = linux.EPOLL;
+
+pub fn epollCreate() !fd_t {
+    return @intCast(try checked(linux.epoll_create1(EPOLL.CLOEXEC)));
+}
+
+pub fn epollCtl(epoll_fd: fd_t, op: u32, fd: fd_t, event: ?*EpollEvent) !void {
+    _ = try checked(linux.epoll_ctl(epoll_fd, op, fd, event));
+}
+
+pub fn epollWait(epoll_fd: fd_t, events: []EpollEvent, timeout_ms: i32) !usize {
+    while (true) {
+        const ret = linux.epoll_wait(
+            epoll_fd,
+            events.ptr,
+            @intCast(events.len),
+            timeout_ms,
+        );
+        const err = linux.errno(ret);
+        if (err == .INTR) continue;
+        return checked(ret);
+    }
 }
 
 pub fn connect(fd: fd_t, addr: *const posix.sockaddr, len: posix.socklen_t) !void {
@@ -259,6 +311,14 @@ pub const File = struct {
 
     pub fn sync(self: File) !void {
         const ret = linux.fsync(self.fd);
+        const err = linux.errno(ret);
+        if (err != .SUCCESS) return posix.unexpectedErrno(err);
+    }
+
+    /// fdatasync: flush data plus metadata required to read it back
+    /// (including file size), without unrelated timestamp metadata.
+    pub fn dataSync(self: File) !void {
+        const ret = linux.fdatasync(self.fd);
         const err = linux.errno(ret);
         if (err != .SUCCESS) return posix.unexpectedErrno(err);
     }

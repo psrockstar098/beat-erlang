@@ -16,12 +16,21 @@
 //! CLI:
 //!   beat-zig --port <n> --data-dir <path> [--peers host:port,...]
 //!            [--node <name>] [--tls-cert <f> --tls-key <f> --tls-ca <f>]
-//!            [--quic] [--no-uring] [--snapshot-secs <n>]
+//!            [--quic] [--no-uring] [--epoll] [--threaded] [--snapshot-secs <n>]
 //!
 //! Serving path selection (in order):
 //!   1. mTLS (OpenSSL) when --tls-cert/--tls-key/--tls-ca are given.
-//!   2. io_uring loop when the ring can be created, unless --no-uring.
-//!   3. Threaded std.Io server otherwise (logged as the fallback).
+//!   2. Hand-built io_uring loop when the ring can be created.
+//!      (std.Io.Evented is the intended modern path, but in Zig
+//!      0.17.1 its Uring implementation does not compile: it
+//!      references Operation.net_accept, which does not exist in
+//!      std.Io.Operation. Verified locally 2026-12-11. The std.Io
+//!      async primitives that do work — Future, Group, Select,
+//!      Batch/Operation on the Threaded implementation — are used
+//!      for snapshots and gossip fan-out.)
+//!   3. epoll event loop when io_uring is unavailable, --no-uring,
+//!      or --epoll.
+//!   4. Threaded std.Io server only when --threaded is explicit.
 //! QUIC (ngtcp2) is started best-effort in the background when --quic
 //! is given; it never takes over from TCP (see quic.zig for why).
 
@@ -38,6 +47,7 @@ const scheduler_mod = @import("scheduler.zig");
 const numa_mod = @import("numa.zig");
 const net_mod = @import("net.zig");
 const uring_mod = @import("uring.zig");
+const event_loop_mod = @import("event_loop.zig");
 const tls_mod = @import("tls.zig");
 const quic_mod = @import("quic.zig");
 const dpdk_mod = @import("dpdk.zig");
@@ -56,6 +66,8 @@ const Config = struct {
     tls_ca: ?[]const u8 = null,
     quic: bool = false,
     no_uring: bool = false,
+    threaded: bool = false,
+    epoll: bool = false,
     snapshot_secs: u64 = 300,
 };
 
@@ -63,7 +75,7 @@ fn usage() void {
     std.debug.print(
         \\usage: beat-zig [--port <n>] [--data-dir <path>] [--peers host:port,...]
         \\               [--node <name>] [--tls-cert <f> --tls-key <f> --tls-ca <f>]
-        \\               [--quic] [--no-uring] [--snapshot-secs <n>]
+        \\               [--quic] [--no-uring] [--epoll] [--threaded] [--snapshot-secs <n>]
         \\
     , .{});
 }
@@ -96,6 +108,10 @@ fn parseArgs(allocator: std.mem.Allocator, args: *std.process.Args.Iterator) !Co
             cfg.quic = true;
         } else if (std.mem.eql(u8, arg, "--no-uring")) {
             cfg.no_uring = true;
+        } else if (std.mem.eql(u8, arg, "--threaded")) {
+            cfg.threaded = true;
+        } else if (std.mem.eql(u8, arg, "--epoll")) {
+            cfg.epoll = true;
         } else if (std.mem.eql(u8, arg, "--snapshot-secs")) {
             const v = args.next() orelse return error.MissingValue;
             cfg.snapshot_secs = std.fmt.parseInt(u64, v, 10) catch return error.BadSnapshotSecs;
@@ -124,7 +140,9 @@ const SnapshotJob = struct {
 };
 
 pub fn main(init: std.process.Init) !void {
-    const allocator = init.gpa;
+    // Server hot paths use the SMP allocator. The previous GPA/debug
+    // allocator was part of the old per-request overhead.
+    const allocator = std.heap.smp_allocator;
     const io = init.io;
 
     var args_it = std.process.Args.Iterator.init(init.minimal.args);
@@ -234,7 +252,7 @@ pub fn main(init: std.process.Init) !void {
     // Gossip replication.
     var gossip: ?*gossip_mod.Gossip = null;
     if (cfg.peers.len > 0) {
-        if (gossip_mod.Gossip.start(allocator, cfg.node, &store, cfg.port, cfg.peers)) |g| {
+        if (gossip_mod.Gossip.start(allocator, cfg.node, &store, cfg.port, cfg.peers, io)) |g| {
             gossip = g;
         } else |err| {
             std.debug.print("beat-zig: gossip failed to start ({}); continuing without replication\n", .{err});
@@ -246,19 +264,48 @@ pub fn main(init: std.process.Init) !void {
     }
     defer if (gossip) |g| g.stop();
 
-    // Periodic snapshots via the scheduler (a timer thread submits).
+    // Periodic snapshots as a std.Io Future: one async task sleeping
+    // between saves, canceled at shutdown. (The work-stealing
+    // scheduler remains in the library and its tests; background
+    // timers are what Io.async/Future is for.)
     const snap_job = try allocator.create(SnapshotJob);
     defer allocator.destroy(snap_job);
     snap_job.* = .{ .store = &store, .path = snap_path };
-    const snap_thread = std.Thread.spawn(.{}, struct {
-        fn run(sched_ptr: *scheduler_mod.Scheduler, job: *SnapshotJob, secs: u64) void {
+    var snap_future = std.Io.async(io, struct {
+        fn run(job: *SnapshotJob, secs: u64, task_io: std.Io) void {
             while (true) {
-                sys_mod.sleepNs(secs * std.time.ns_per_s);
-                sched_ptr.submit(.{ .run = SnapshotJob.run, .ctx = job }) catch {};
+                std.Io.sleep(
+                    task_io,
+                    .fromNanoseconds(@intCast(secs * std.time.ns_per_s)),
+                    .awake,
+                ) catch return;
+                // Race the save against a 30 s watchdog with
+                // Io.Select: a snapshot that stalls (disk hang)
+                // is logged instead of silently blocking every
+                // later snapshot. The save itself is not canceled
+                // mid-write; cancelDiscard waits for it, but the
+                // stall is now visible in the log.
+                const SnapEvent = union(enum) { saved: void, slow: void };
+                var select_buffer: [2]SnapEvent = undefined;
+                var select = std.Io.Select(SnapEvent).init(task_io, &select_buffer);
+                select.async(.saved, SnapshotJob.run, .{job});
+                select.async(.slow, struct {
+                    fn run(sleep_io: std.Io) void {
+                        std.Io.sleep(sleep_io, .fromNanoseconds(30 * std.time.ns_per_s), .awake) catch {};
+                    }
+                }.run, .{task_io});
+                const event = select.await() catch {
+                    select.cancelDiscard();
+                    return;
+                };
+                if (event == .slow) {
+                    std.debug.print("snapshot: save taking over 30s (disk stall?)\n", .{});
+                }
+                select.cancelDiscard();
             }
         }
-    }.run, .{ &sched, snap_job, cfg.snapshot_secs }) catch null;
-    if (snap_thread) |t| t.detach();
+    }.run, .{ snap_job, cfg.snapshot_secs, io });
+    defer _ = snap_future.cancel(io);
 
     // QUIC: best effort, never fatal, never takes over from TCP.
     if (cfg.quic) {
@@ -289,22 +336,26 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    if (!cfg.no_uring) {
+    if (!cfg.no_uring and !cfg.threaded and !cfg.epoll) {
         if (uring_mod.UringServer.init(allocator, &store, cfg.port)) |us_val| {
             var us = us_val;
-            // run() loops forever; it only returns on error.
             const run_res = us.run(cfg.port);
             us.deinit();
             if (run_res) |_| {
-                std.debug.print("beat-zig: io_uring loop returned; falling back to threaded server\n", .{});
+                std.debug.print("beat-zig: io_uring loop returned; falling back to epoll event loop\n", .{});
             } else |err| {
-                std.debug.print("beat-zig: io_uring loop exited ({}); falling back to threaded server\n", .{err});
+                std.debug.print("beat-zig: io_uring loop exited ({}); falling back to epoll event loop\n", .{err});
             }
         } else |err| {
-            std.debug.print("beat-zig: io_uring unavailable ({}); falling back to threaded server\n", .{err});
+            std.debug.print("beat-zig: io_uring unavailable ({}); falling back to epoll event loop\n", .{err});
         }
     }
 
-    std.debug.print("net: threaded std.Io path active\n", .{});
-    try net_mod.serve(io, &store, &sup, cfg.port, allocator);
+    if (cfg.threaded) {
+        std.debug.print("net: threaded std.Io path active (explicit --threaded)\n", .{});
+        try net_mod.serve(io, &store, &sup, cfg.port, allocator);
+        return;
+    }
+
+    try event_loop_mod.serve(allocator, &store, cfg.port);
 }

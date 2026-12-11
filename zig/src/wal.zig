@@ -11,26 +11,48 @@
 //!   REMSET <key> <member> <tag...> <checksum>   (tags comma-joined)
 //!   CLEARSET <key> <checksum>                    (whole set deleted by DEL)
 //!
-//! Each append is followed by an fsync, so a record that returns from
-//! `append` is durable across a SIGKILL. Replay stops at the first
-//! corrupt / truncated line.
+//! Group commit: appends are formatted into one reusable pending
+//! buffer. The event loop writes that buffer to the kernel before it
+//! releases the corresponding replies, so an acknowledged mutation
+//! survives SIGKILL of this process. `fdatasync` is group-committed:
+//! at most every 2 ms, or immediately at 128 pending records / 64 KiB.
+//! Therefore the power-loss window for acknowledged writes is at most
+//! about 2 ms (plus one fdatasync duration), while process-kill
+//! durability has no such window. Replay stops at the first corrupt /
+//! truncated line.
 
 const std = @import("std");
 const simd = @import("simd.zig");
 const sys = @import("sys.zig");
 
+pub const group_commit_interval_ms: i64 = 2;
+pub const group_commit_max_records: usize = 128;
+pub const group_commit_max_bytes: usize = 64 * 1024;
+
 pub const Wal = struct {
     file: sys.File,
     path: []const u8,
     allocator: std.mem.Allocator,
+    mutex: sys.Mutex = .{},
+    pending: std.ArrayList(u8) = .empty,
+    pending_records: usize = 0,
+    unsynced_records: usize = 0,
+    last_sync_ms: i64 = 0,
 
     pub fn open(allocator: std.mem.Allocator, path: []const u8) !Wal {
         const file = try sys.File.openAppend(path);
         try file.seekEnd();
-        return .{ .file = file, .path = try allocator.dupe(u8, path), .allocator = allocator };
+        return .{
+            .file = file,
+            .path = try allocator.dupe(u8, path),
+            .allocator = allocator,
+            .last_sync_ms = sys.milliNow(),
+        };
     }
 
     pub fn close(self: *Wal) void {
+        self.flushAndSync() catch {};
+        self.pending.deinit(self.allocator);
         self.file.close();
         self.allocator.free(self.path);
     }
@@ -42,41 +64,125 @@ pub const Wal = struct {
         return out;
     }
 
-    /// Append one already-formatted record payload (without checksum).
-    /// The checksum covers the payload.
+    /// Buffer one already-formatted record payload (without checksum).
+    /// This does not by itself make the record visible to a restarted
+    /// process: callers must `flushForReplies` before acknowledging it.
     pub fn append(self: *Wal, payload: []const u8) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         const sum = checksumHex(payload);
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(self.allocator);
-        try buf.appendSlice(self.allocator, payload);
-        try buf.append(self.allocator, ' ');
-        try buf.appendSlice(self.allocator, &sum);
-        try buf.append(self.allocator, '\n');
-        try self.file.writeAll(buf.items);
-        try self.file.sync();
+        try self.pending.ensureUnusedCapacity(
+            self.allocator,
+            payload.len + sum.len + 2,
+        );
+        self.pending.appendSliceAssumeCapacity(payload);
+        self.pending.appendAssumeCapacity(' ');
+        self.pending.appendSliceAssumeCapacity(&sum);
+        self.pending.appendAssumeCapacity('\n');
+        self.pending_records += 1;
+        if (self.pending_records >= group_commit_max_records or
+            self.pending.items.len >= group_commit_max_bytes)
+        {
+            try self.flushAndSyncLocked();
+        }
+    }
+
+    /// Write all buffered records to the kernel. After this returns, a
+    /// SIGKILL of this process cannot lose them. fdatasync is performed
+    /// only when the group-commit interval has elapsed (or the batch
+    /// thresholds above forced it), bounding power-loss exposure to the
+    /// documented interval rather than paying a sync per mutation.
+    pub fn flushForReplies(self: *Wal) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.pending.items.len > 0) {
+            try self.file.writeAll(self.pending.items);
+            self.unsynced_records += self.pending_records;
+            self.pending.clearRetainingCapacity();
+            self.pending_records = 0;
+        }
+        try self.syncIfDueLocked();
+    }
+
+    pub fn syncIfDue(self: *Wal) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.syncIfDueLocked();
+    }
+
+    fn syncIfDueLocked(self: *Wal) !void {
+        if (self.pending_records == 0 and self.unsynced_records == 0) return;
+        const now = sys.milliNow();
+        if (now - self.last_sync_ms < group_commit_interval_ms and
+            self.pending_records + self.unsynced_records <
+                group_commit_max_records)
+        {
+            return;
+        }
+        if (self.pending.items.len > 0) {
+            try self.file.writeAll(self.pending.items);
+            self.unsynced_records += self.pending_records;
+            self.pending.clearRetainingCapacity();
+            self.pending_records = 0;
+        }
+        try self.file.dataSync();
+        self.unsynced_records = 0;
+        self.last_sync_ms = now;
+    }
+
+    pub fn flushAndSync(self: *Wal) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.flushAndSyncLocked();
+    }
+
+    fn flushAndSyncLocked(self: *Wal) !void {
+        if (self.pending.items.len > 0) {
+            try self.file.writeAll(self.pending.items);
+            self.unsynced_records += self.pending_records;
+            self.pending.clearRetainingCapacity();
+            self.pending_records = 0;
+        }
+        if (self.unsynced_records > 0) {
+            try self.file.dataSync();
+            self.unsynced_records = 0;
+            self.last_sync_ms = sys.milliNow();
+        }
+    }
+
+    pub fn hasUnsynced(self: *const Wal) bool {
+        return self.pending_records > 0 or self.unsynced_records > 0;
     }
 
     pub fn appendSet(self: *Wal, key: []const u8, value: []const u8) !void {
-        const text = try std.fmt.allocPrint(self.allocator, "SET {s} {s}", .{ key, value });
-        defer self.allocator.free(text);
+        var buf: [600]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buf, "SET {s} {s}", .{ key, value });
         try self.append(text);
     }
 
     pub fn appendDel(self: *Wal, key: []const u8) !void {
-        const text = try std.fmt.allocPrint(self.allocator, "DEL {s}", .{key});
-        defer self.allocator.free(text);
+        var buf: [320]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buf, "DEL {s}", .{key});
         try self.append(text);
     }
 
     pub fn appendIncr(self: *Wal, key: []const u8, node: []const u8, absolute: i64) !void {
-        const text = try std.fmt.allocPrint(self.allocator, "INCR {s} {s} {d}", .{ key, node, absolute });
-        defer self.allocator.free(text);
+        var buf: [640]u8 = undefined;
+        const text = try std.fmt.bufPrint(
+            &buf,
+            "INCR {s} {s} {d}",
+            .{ key, node, absolute },
+        );
         try self.append(text);
     }
 
     pub fn appendAddSet(self: *Wal, key: []const u8, member: []const u8, tag: []const u8) !void {
-        const text = try std.fmt.allocPrint(self.allocator, "ADDSET {s} {s} {s}", .{ key, member, tag });
-        defer self.allocator.free(text);
+        var buf: [960]u8 = undefined;
+        const text = try std.fmt.bufPrint(
+            &buf,
+            "ADDSET {s} {s} {s}",
+            .{ key, member, tag },
+        );
         try self.append(text);
     }
 
@@ -136,7 +242,7 @@ test "wal: append, kill-simulated reopen, replay" {
         try wal.appendIncr("ctr", "node-a", 5);
         try wal.appendAddSet("s", "m1", "node-a:1");
     }
-    // Simulate a crash: no close() flush ceremony beyond fsync-per-record
+    // Simulate a crash after the group-commit flush that precedes replies.
     // (already done). Reopen and replay.
     const Ctx = struct {
         seen: std.ArrayList([]u8),

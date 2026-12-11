@@ -20,7 +20,15 @@ fn headerExists(path: []const u8) bool {
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
-    const optimize = b.standardOptimizeOption(.{});
+    // This is a benchmark server: ReleaseFast is the default so a plain
+    // `zig build` cannot silently produce the Debug binary that made
+    // the first Zig numbers unrepresentative. -Doptimize=Debug still
+    // overrides it for debugging.
+    const optimize = b.option(
+        std.builtin.Optimize,
+        "optimize",
+        "Optimization mode (default ReleaseFast)",
+    ) orelse .fast;
 
     const have_openssl = headerExists("/usr/include/openssl/ssl.h");
     const have_rocksdb = headerExists("/usr/include/rocksdb/c.h");

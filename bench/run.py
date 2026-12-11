@@ -6,6 +6,8 @@ key-value/echo TCP service, with real numbers only. Stdlib only (asyncio).
 
 Modes:
   load (default): N concurrent connections, mixed/ping workload for S seconds.
+  --ramp A,B,C: cumulatively open and hold A, then B, then C connections,
+                measuring each level and reporting the connection ceiling.
   --kill-test:   write a key, SIGKILL the server, restart it, measure
                  time-to-first-PING and whether the key survived.
   --failover:    start two nodes of the same impl (ports P and P+1, --peers
@@ -15,6 +17,8 @@ Modes:
 Usage:
   python3 bench/run.py --impl zig --connections 1000 --duration 10 \
       --port 5555 --data-dir /tmp/bench-zig
+  python3 bench/run.py --impl zig --ramp 1000,5000,10000,25000,50000 \
+      --duration 5 --port 5555 --data-dir /tmp/bench-zig
   python3 bench/run.py --impl erlang --kill-test --port 5556 --data-dir /tmp/bench-erl
   python3 bench/run.py --impl zig --failover --port 5555 --data-dir /tmp/bench-zig
 
@@ -32,6 +36,9 @@ import statistics
 import sys
 import time
 
+from ramp import (MAX_CONNECTIONS, RampClient, ephemeral_port_range,
+                  parse_ramp, raise_fd_limit, validate_connection_count)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, "config.json")
 
@@ -41,8 +48,14 @@ def load_config():
         return json.load(f)
 
 
+ROOT = os.path.dirname(HERE)
+
+
 def expand(path):
-    return os.path.expanduser(os.path.expandvars(path))
+    expanded = os.path.expanduser(os.path.expandvars(path))
+    if not os.path.isabs(expanded):
+        expanded = os.path.join(ROOT, expanded)
+    return expanded
 
 
 def read_rss_mb(pid):
@@ -51,6 +64,18 @@ def read_rss_mb(pid):
         with open(f"/proc/{pid}/status") as f:
             for line in f:
                 if line.startswith("VmHWM:"):
+                    return int(line.split()[1]) / 1024.0
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def read_current_rss_mb(pid):
+    """Current RSS (VmRSS) of a live process, MB."""
+    try:
+        with open(f"/proc/{pid}/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
                     return int(line.split()[1]) / 1024.0
     except (OSError, ValueError, IndexError):
         pass
@@ -68,10 +93,11 @@ class Server:
         entry = config[impl]
         # Split the raw template first, then expand each token (paths with
         # spaces would break if we expanded before splitting).
-        raw = entry["command"].format(port=port, data_dir=data_dir)
+        raw = entry["command"].format(port=port, data_dir=data_dir, root=ROOT)
         if peers:
             raw += f" --peers {peers}"
-        self.argv = [expand(tok) for tok in shlex.split(raw)]
+        self.argv = [expand(tok) if "/" in tok else tok
+                     for tok in shlex.split(raw)]
         self.proc = None
         self.max_rss_mb = None
         self._reader_task = None
@@ -125,6 +151,15 @@ class Server:
                     self._ready.set()
         except asyncio.CancelledError:
             pass
+
+    def current_rss_mb(self):
+        if self.proc and self.proc.returncode is None:
+            rss = read_current_rss_mb(self.proc.pid)
+            return round(rss, 1) if rss is not None else None
+        return None
+
+    def alive(self):
+        return self.proc is not None and self.proc.returncode is None
 
     def poll_rss(self):
         if self.proc and self.proc.returncode is None:
@@ -316,6 +351,116 @@ async def run_load(server, connections, duration, workload):
     }
 
 
+
+# ---------------------------------------------------------- connection ramp
+
+def _limiting_factor(connect_errors, measure_errors, server_alive):
+    sides = {"client": 0, "server": 0, "ambiguous": 0}
+    for errors in (connect_errors, measure_errors):
+        for side, count in errors.get("by_side", {}).items():
+            sides[side] = sides.get(side, 0) + count
+    if not server_alive or sides["server"] > sides["client"]:
+        return "server"
+    if sides["client"] > 0 and sides["client"] >= sides["server"]:
+        return "client"
+    if sides["ambiguous"] > 0:
+        return "ambiguous"
+    return "none"
+
+
+def run_ramp(server, levels, duration, workload, fd_limit):
+    """Cumulative ramp. Runs in a worker thread from amain()."""
+    client = RampClient(server.port, workload, workload_commands)
+    level_results = []
+    highest_full_level = 0
+    max_held = 0
+    ceiling = None
+    try:
+        for target in levels:
+            server.max_rss_mb = None
+            server.poll_rss()
+            rss_before = server.current_rss_mb()
+            connect = client.connect_to(
+                target, server.alive, poll_rss=server.poll_rss)
+            max_held = max(max_held, connect["held_after_connect"])
+            if client.held and server.alive():
+                measure = client.measure(
+                    duration, server.alive, poll_rss=server.poll_rss)
+            else:
+                measure = {
+                    "held_before_measure": client.held,
+                    "held_after_measure": client.held,
+                    "ops_total": 0, "ops_sec": 0, "p50_ms": None,
+                    "p99_ms": None, "max_ms": None, "mean_ms": None,
+                    "latency_sample_size": 0,
+                    "errors": {"total": 0,
+                               "by_side": {"client": 0, "server": 0,
+                                           "ambiguous": 0},
+                               "by_category": {}},
+                    "in_flight_at_end": 0, "duration_s": 0,
+                }
+            server.poll_rss()
+            full = (connect["held_after_connect"] >= target
+                    and server.alive())
+            if full:
+                highest_full_level = target
+            limiting = _limiting_factor(
+                connect["connect_errors"], measure["errors"], server.alive())
+            level = {
+                "target_connections": target,
+                **connect,
+                **measure,
+                "connections_held": connect["held_after_connect"],
+                "server_rss_before_mb": rss_before,
+                "server_rss_after_mb": server.current_rss_mb(),
+                "server_max_rss_mb": (
+                    round(server.max_rss_mb, 1)
+                    if server.max_rss_mb is not None else None),
+                "server_alive_after_level": server.alive(),
+                "level_fully_held": full,
+                "limiting_factor": limiting,
+            }
+            level_results.append(level)
+            if not full:
+                ceiling = {
+                    "failed_target": target,
+                    "highest_fully_held_level": highest_full_level,
+                    "max_connections_held": max_held,
+                    "limiting_factor": limiting,
+                    "interpretation": (
+                        "client limit reached; this does not prove the "
+                        "server ceiling" if limiting == "client" else
+                        "server-side failure at this target"
+                        if limiting == "server" else
+                        "failure side is ambiguous from the observed errors"),
+                }
+                break
+    finally:
+        client.close()
+
+    if ceiling is None:
+        ceiling = {
+            "failed_target": None,
+            "highest_fully_held_level": highest_full_level,
+            "max_connections_held": max_held,
+            "limiting_factor": "none",
+            "interpretation": (
+                "every requested level was fully held; the ceiling is "
+                "above the largest requested level, not measured"),
+        }
+    return {
+        "levels": level_results,
+        "ceiling": ceiling,
+        "client_fd_limit": fd_limit,
+        "client_ephemeral_port_range": ephemeral_port_range(),
+        "client_note": (
+            "One load-generator process/source IP to one destination "
+            "IP:port is bounded by its fd limit and ephemeral ports. "
+            "A client-limited level must not be reported as a server "
+            "ceiling."),
+    }
+
+
 # ------------------------------------------------------------- kill test
 
 async def run_kill_test(config, impl, port, data_dir):
@@ -393,8 +538,16 @@ async def run_failover(config, impl, port, data_dir):
 async def amain():
     ap = argparse.ArgumentParser(description="beat-erlang benchmark harness")
     ap.add_argument("--impl", required=True, choices=["zig", "erlang", "dryrun"])
-    ap.add_argument("--connections", type=int, default=1000)
-    ap.add_argument("--duration", type=int, default=10)
+    ap.add_argument("--connections", type=validate_connection_count,
+                    default=1000,
+                    help=f"1..{MAX_CONNECTIONS}; large values need real "
+                         "hardware and multiple client IPs")
+    ap.add_argument("--duration", type=float, default=10,
+                    help="seconds per load run or per ramp level")
+    ap.add_argument("--ramp", type=parse_ramp, default=None,
+                    metavar="A,B,C",
+                    help="cumulative connection levels, e.g. "
+                         "1000,5000,10000,25000,50000")
     ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--data-dir", required=True)
     ap.add_argument("--workload", default="mixed", choices=["ping", "mixed"])
@@ -403,6 +556,7 @@ async def amain():
     ap.add_argument("--out", default=None, help="write JSON result here too")
     args = ap.parse_args()
 
+    fd_limit = raise_fd_limit()
     config = load_config()
     defaults = config["defaults"]
     port = args.port if args.port is not None else defaults[
@@ -427,12 +581,28 @@ async def amain():
             server = Server(config, args.impl, port, args.data_dir)
             await server.start(timeout=defaults["ready_timeout_s"])
             try:
-                result = await run_load(server, args.connections,
-                                        args.duration, args.workload)
+                if args.ramp:
+                    # Selector ramp runs in a thread so this event loop
+                    # keeps draining server stdout while it measures.
+                    result = await asyncio.to_thread(
+                        run_ramp, server, args.ramp, args.duration,
+                        args.workload, fd_limit)
+                    result = {"mode": "ramp", "impl": args.impl,
+                              "workload": args.workload,
+                              "requested_levels": args.ramp,
+                              "duration_per_level_s": args.duration,
+                              **result}
+                else:
+                    result = await run_load(server, args.connections,
+                                            args.duration, args.workload)
+                    result = {"mode": "load", "impl": args.impl,
+                              "workload": args.workload,
+                              "client_fd_limit": fd_limit,
+                              "client_ephemeral_port_range":
+                                  ephemeral_port_range(),
+                              **result}
             finally:
                 await server.stop()
-            result = {"mode": "load", "impl": args.impl,
-                      "workload": args.workload, **result}
     except RuntimeError as e:
         print(f"harness error: {e}", file=sys.stderr)
         return 1

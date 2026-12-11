@@ -88,3 +88,33 @@ python3 bench/run.py --impl dryrun --connections 200 --duration 5 \
   pretend replication happened.
 - `dryrun` is a reference implementation for harness verification only.
   Its numbers prove the harness measures; they are not a contender result.
+
+## Connection ramp mode
+
+```sh
+# cumulative levels: connections opened for one level stay open
+python3 bench/compare.py --ramp 100,500,1000 --duration 2 --workload mixed
+# CI-survivable levels on a GitHub runner
+python3 bench/compare.py --ramp 1000,5000,10000,20000 --duration 5 --workload mixed
+# --connections and ramp levels accept up to 1,000,000 for real hardware
+python3 bench/compare.py --connections 500000 --duration 30 --workload mixed
+```
+
+Each level reports held connections, ops/sec, p50/p99/max latency,
+connect errors, measure errors, server RSS, and a limiting factor.
+Failures are classified client-side (fd exhaustion `EMFILE`/`ENFILE`,
+ephemeral-port exhaustion `EADDRNOTAVAIL`) vs server-side
+(`ECONNREFUSED`/`ECONNRESET`, process exit, `-ERR` replies) vs
+ambiguous timeouts. When the client is the limit, the output says so;
+a client-limited level does not prove the server ceiling. The harness
+raises its own fd soft limit toward the hard limit where possible and
+reports both, plus the ephemeral-port range.
+
+Honest limits: one load-generator process/source IP to one
+destination IP:port is bounded by fd limits and ~28k ephemeral ports
+(32768-60999). GitHub runners (4 vCPU / 16 GB) cannot hold 500k-1M
+connections; CI ramps to 20000 and reports the ceiling reached. A
+true 500k-1M run needs a large server host, multiple client IPs or
+load-generator machines, raised fd limits, and sysctl tuning
+(ephemeral ports, somaxconn, TCP memory, TIME_WAIT, conntrack, NIC
+queues) on both sides.

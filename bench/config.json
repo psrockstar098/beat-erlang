@@ -1,1 +1,27 @@
-{"defaults":{"connections":1000,"duration_s":10,"erlang_port":5556,"failover_timeout_s":30,"ready_timeout_s":30,"workload":"mixed","zig_port":5555},"dryrun":{"binary":"~/workspace/beat-erlang-src/bench/dryrun_server.py","command":"python3 ~/workspace/beat-erlang-src/bench/dryrun_server.py --port {port} --data-dir {data_dir}","missing_message":"dryrun server missing"},"erlang":{"binary":"~/workspace/beat-erlang-src/apps/erlang/run.sh","command":"bash ~/workspace/beat-erlang-src/apps/erlang/run.sh --port {port} --data-dir {data_dir}","missing_message":"erlang server not available"},"notes":"compare.py runs one impl at a time (sequentially) so the two impls never fight over a port. The default ports above are only used when run.py is invoked without an explicit --port.","zig":{"binary":"~/workspace/beat-erlang-src/zig/zig-out/bin/beat-zig","command":"~/workspace/beat-erlang-src/zig/zig-out/bin/beat-zig --port {port} --data-dir {data_dir}","missing_message":"zig server not built"}}
+{
+  "defaults": {
+    "connections": 1000,
+    "duration_s": 10,
+    "erlang_port": 5556,
+    "failover_timeout_s": 30,
+    "ready_timeout_s": 30,
+    "workload": "mixed",
+    "zig_port": 5555
+  },
+  "dryrun": {
+    "binary": "bench/dryrun_server.py",
+    "command": "python3 {root}/bench/dryrun_server.py --port {port} --data-dir {data_dir}",
+    "missing_message": "dryrun server missing"
+  },
+  "erlang": {
+    "binary": "apps/erlang/run.sh",
+    "command": "bash {root}/apps/erlang/run.sh --port {port} --data-dir {data_dir}",
+    "missing_message": "erlang server not available"
+  },
+  "notes": "Paths are repo-relative and resolved from the checkout root, so the same config works on this VM and GitHub Actions. compare.py runs one impl at a time (sequentially) so the two impls never fight over a port. The default ports above are only used when run.py is invoked without an explicit --port.",
+  "zig": {
+    "binary": "zig/zig-out/bin/beat-zig",
+    "command": "{root}/zig/zig-out/bin/beat-zig --port {port} --data-dir {data_dir}",
+    "missing_message": "zig server not built"
+  }
+}

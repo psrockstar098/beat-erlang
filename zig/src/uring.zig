@@ -10,7 +10,8 @@
 //! keeps serving everyone else. A partial send is re-submitted from its
 //! offset. `UringServer.init` returns an error when io_uring cannot be
 //! created (seccomp, old kernel, ...), and the caller falls back to
-//! net.zig — that is the runtime fallback the brief asks for.
+//! the epoll event loop. Replies use the same allocation-light
+//! executeInto path and WAL group-commit barrier as epoll.
 
 const std = @import("std");
 const posix = std.posix;
@@ -18,10 +19,11 @@ const linux = std.os.linux;
 const sys = @import("sys.zig");
 const IoUring = linux.IoUring;
 const kv_mod = @import("kv.zig");
+const simd_mod = @import("simd.zig");
 
 const Store = kv_mod.Store;
 
-const Op = enum(u32) { accept = 1, recv = 2, send = 3 };
+const Op = enum(u32) { accept = 1, recv = 2, send = 3, timeout = 4 };
 
 fn userData(op: Op, fd: i32) u64 {
     return (@as(u64, @intFromEnum(op)) << 32) | @as(u32, @bitCast(fd));
@@ -29,7 +31,7 @@ fn userData(op: Op, fd: i32) u64 {
 
 const Conn = struct {
     fd: sys.fd_t,
-    recv_buf: [4096]u8 = undefined,
+    recv_buf: [2048]u8 = undefined,
     line_buf: std.ArrayList(u8),
     out_buf: std.ArrayList(u8),
     send_off: usize = 0,
@@ -43,6 +45,9 @@ pub const UringServer = struct {
     ring: IoUring,
     listen_fd: sys.fd_t,
     conns: std.AutoHashMap(sys.fd_t, *Conn),
+    pool: std.ArrayList(*Conn) = .empty,
+    timeout_pending: bool = false,
+    timeout_ts: linux.kernel_timespec = .{ .sec = 0, .nsec = 2_000_000 },
     crashes: std.atomic.Value(u64) = .init(0),
 
     /// Create the listen socket and the ring. Fails when io_uring is
@@ -53,9 +58,9 @@ pub const UringServer = struct {
         try posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1)));
         const addr = sys.ipv4Any(port);
         try sys.bind(fd, @ptrCast(&addr), @sizeOf(sys.SockaddrIn));
-        try sys.listen(fd, 128);
+        try sys.listen(fd, 4096);
 
-        var ring = IoUring.init(256, 0) catch |err| {
+        var ring = IoUring.init(8192, 0) catch |err| {
             sys.close(fd);
             return err;
         };
@@ -79,6 +84,12 @@ pub const UringServer = struct {
             self.allocator.destroy(conn.*);
         }
         self.conns.deinit();
+        for (self.pool.items) |conn| {
+            conn.line_buf.deinit(self.allocator);
+            conn.out_buf.deinit(self.allocator);
+            self.allocator.destroy(conn);
+        }
+        self.pool.deinit(self.allocator);
         self.ring.deinit();
         sys.close(self.listen_fd);
     }
@@ -127,48 +138,83 @@ pub const UringServer = struct {
         if (self.conns.fetchRemove(fd)) |kv| {
             const conn = kv.value;
             sys.close(conn.fd);
-            conn.line_buf.deinit(self.allocator);
-            conn.out_buf.deinit(self.allocator);
-            self.allocator.destroy(conn);
+            conn.fd = -1;
+            conn.line_buf.clearRetainingCapacity();
+            conn.out_buf.clearRetainingCapacity();
+            conn.send_off = 0;
+            conn.send_pending = false;
+            conn.close_after_send = false;
+            if (self.pool.items.len < 8192) {
+                self.pool.append(self.allocator, conn) catch {
+                    conn.line_buf.deinit(self.allocator);
+                    conn.out_buf.deinit(self.allocator);
+                    self.allocator.destroy(conn);
+                };
+            } else {
+                conn.line_buf.deinit(self.allocator);
+                conn.out_buf.deinit(self.allocator);
+                self.allocator.destroy(conn);
+            }
         }
     }
 
+    fn maybeSubmitWalTimeout(self: *UringServer) void {
+        if (self.timeout_pending or !self.store.walHasUnsynced()) return;
+        _ = self.ring.timeout(
+            userData(.timeout, 0),
+            &self.timeout_ts,
+            0,
+            0,
+        ) catch return;
+        self.timeout_pending = true;
+    }
+
     /// Process received bytes: split into lines, execute, queue replies.
+    /// At most 32 commands are executed per completion for fairness;
+    /// buffered lines continue after the queued replies are sent.
     /// Returns false when the connection must die (CRASH).
     fn onRecvData(self: *UringServer, conn: *Conn, data: []const u8) bool {
-        conn.line_buf.appendSlice(self.allocator, data) catch return true;
-        while (std.mem.indexOfScalar(u8, conn.line_buf.items, '\n')) |nl| {
+        conn.line_buf.appendSlice(self.allocator, data) catch return false;
+        var commands: usize = 0;
+        while (commands < 32) {
+            const nl = simd_mod.indexOfNewline(conn.line_buf.items) orelse break;
             const line = conn.line_buf.items[0..nl];
-            const owned_line = self.allocator.dupe(u8, line) catch return true;
-            // Remove the consumed line (+ newline) from the buffer.
-            const rest = conn.line_buf.items[nl + 1 ..];
-            std.mem.copyForwards(u8, conn.line_buf.items[0..rest.len], rest);
-            conn.line_buf.shrinkRetainingCapacity(rest.len);
-
-            const reply = self.store.execute(owned_line, self.allocator) catch |err| {
-                self.allocator.free(owned_line);
+            const result = blk: {
+                break :blk self.store.executeInto(line, &conn.out_buf) catch |err| {
                 if (err == error.ActorCrashed) {
                     _ = self.crashes.fetchAdd(1, .monotonic);
                     std.debug.print("uring: connection actor crashed (fd {d}); server continues\n", .{conn.fd});
                     return false;
                 }
-                conn.out_buf.appendSlice(self.allocator, "-ERR internal error\n") catch return true;
-                return true;
+                conn.out_buf.appendSlice(self.allocator, "-ERR internal error\n") catch return false;
+                break :blk kv_mod.Store.ExecuteResult.replied;
+                };
             };
-            self.allocator.free(owned_line);
-            const quit = std.mem.eql(u8, reply, "+BYE");
-            conn.out_buf.appendSlice(self.allocator, reply) catch {
-                self.allocator.free(reply);
-                return true;
-            };
-            conn.out_buf.append(self.allocator, '\n') catch {
-                self.allocator.free(reply);
-                return true;
-            };
-            self.allocator.free(reply);
-            if (quit) conn.close_after_send = true;
+            const rest_len = conn.line_buf.items.len - (nl + 1);
+            std.mem.copyForwards(
+                u8,
+                conn.line_buf.items[0..rest_len],
+                conn.line_buf.items[nl + 1 ..],
+            );
+            conn.line_buf.shrinkRetainingCapacity(rest_len);
+            commands += 1;
+            if (result == .quit) {
+                conn.close_after_send = true;
+                break;
+            }
+        }
+        if (conn.line_buf.items.len > 8192 and
+            simd_mod.indexOfNewline(conn.line_buf.items) == null)
+        {
+            conn.out_buf.appendSlice(self.allocator, "-ERR line too long\n") catch return false;
+            conn.line_buf.clearRetainingCapacity();
+            conn.close_after_send = true;
         }
         return true;
+    }
+
+    fn hasBufferedLine(conn: *const Conn) bool {
+        return simd_mod.indexOfNewline(conn.line_buf.items) != null;
     }
 
     /// Run the event loop forever. Prints the listening line first.
@@ -178,9 +224,10 @@ pub const UringServer = struct {
         std.debug.print("listening on 0.0.0.0:{d}\n", .{port});
         std.debug.print("net: io_uring path active\n", .{});
 
-        var cqes: [64]linux.io_uring_cqe = undefined;
+        var cqes: [512]linux.io_uring_cqe = undefined;
         while (true) {
             // Submit anything queued, then wait for at least one CQE.
+            self.maybeSubmitWalTimeout();
             _ = self.ring.submit() catch |err| {
                 std.debug.print("uring: submit failed: {}\n", .{err});
                 continue;
@@ -201,16 +248,26 @@ pub const UringServer = struct {
                             continue;
                         }
                         const conn_fd: sys.fd_t = @intCast(res);
-                        const conn = self.allocator.create(Conn) catch {
-                            sys.close(conn_fd);
-                            self.submitAccept() catch {};
-                            continue;
+                        sys.setTcpNoDelay(conn_fd);
+                        const conn = if (self.pool.pop()) |pooled| pooled else blk: {
+                            const fresh = self.allocator.create(Conn) catch {
+                                sys.close(conn_fd);
+                                self.submitAccept() catch {};
+                                continue;
+                            };
+                            fresh.* = .{
+                                .fd = conn_fd,
+                                .line_buf = .empty,
+                                .out_buf = .empty,
+                            };
+                            break :blk fresh;
                         };
-                        conn.* = .{
-                            .fd = conn_fd,
-                            .line_buf = .empty,
-                            .out_buf = .empty,
-                        };
+                        conn.fd = conn_fd;
+                        conn.line_buf.clearRetainingCapacity();
+                        conn.out_buf.clearRetainingCapacity();
+                        conn.send_off = 0;
+                        conn.send_pending = false;
+                        conn.close_after_send = false;
                         self.conns.put(conn_fd, conn) catch {
                             conn.line_buf.deinit(self.allocator);
                             conn.out_buf.deinit(self.allocator);
@@ -236,7 +293,11 @@ pub const UringServer = struct {
                             self.closeConn(fd);
                             continue;
                         }
-                        // Flush queued replies.
+                        // WAL group-commit barrier before replies.
+                        self.store.flushWalForReplies() catch {
+                            self.closeConn(fd);
+                            continue;
+                        };
                         if (!conn.send_pending and conn.send_off < conn.out_buf.items.len) {
                             self.submitSend(conn) catch {
                                 self.closeConn(fd);
@@ -274,6 +335,24 @@ pub const UringServer = struct {
                             conn.send_off = 0;
                             if (conn.close_after_send) {
                                 self.closeConn(fd);
+                            } else if (hasBufferedLine(conn)) {
+                                if (!self.onRecvData(conn, "")) {
+                                    self.closeConn(fd);
+                                    continue;
+                                }
+                                self.store.flushWalForReplies() catch {
+                                    self.closeConn(fd);
+                                    continue;
+                                };
+                                if (conn.send_off < conn.out_buf.items.len) {
+                                    self.submitSend(conn) catch {
+                                        self.closeConn(fd);
+                                    };
+                                } else {
+                                    self.submitRecv(conn) catch {
+                                        self.closeConn(fd);
+                                    };
+                                }
                             } else {
                                 self.submitRecv(conn) catch {
                                     self.closeConn(fd);
@@ -281,8 +360,13 @@ pub const UringServer = struct {
                             }
                         }
                     },
+                    .timeout => {
+                        self.timeout_pending = false;
+                        self.store.syncWalIfDue() catch {};
+                    },
                 }
             }
+            self.store.syncWalIfDue() catch {};
         }
     }
 };

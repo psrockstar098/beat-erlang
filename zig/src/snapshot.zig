@@ -32,7 +32,7 @@ pub fn save(store: *Store, path: []const u8) !void {
 
     var vit = store.values.iterator();
     while (vit.next()) |e| {
-        try w.print("K {s} {s}\n", .{ e.key_ptr.*, e.value_ptr.* });
+        try w.print("K {s} {s}\n", .{ e.key_ptr.*, e.value_ptr.items });
     }
     var cit = store.counters.iterator();
     while (cit.next()) |e| {
@@ -45,7 +45,7 @@ pub fn save(store: *Store, path: []const u8) !void {
         const key = e.key_ptr.*;
         var ait = e.value_ptr.adds.iterator();
         while (ait.next()) |member_entry| {
-            var tit = member_entry.value_ptr.keyIterator();
+            var tit = member_entry.value_ptr.tags.keyIterator();
             while (tit.next()) |tag| {
                 try w.print("S {s} {s} {s}\n", .{ key, member_entry.key_ptr.*, tag.* });
             }
@@ -140,11 +140,10 @@ pub fn load(store: *Store, path: []const u8) !usize {
             const vop = try store.values.getOrPut(key);
             if (!vop.found_existing) {
                 vop.key_ptr.* = try allocator.dupe(u8, key);
-                vop.value_ptr.* = try allocator.dupe(u8, num);
-            } else {
-                allocator.free(vop.value_ptr.*);
-                vop.value_ptr.* = try allocator.dupe(u8, num);
+                vop.value_ptr.* = .empty;
             }
+            vop.value_ptr.clearRetainingCapacity();
+            try vop.value_ptr.appendSlice(allocator, num);
             applied += 1;
         } else if (std.mem.eql(u8, kind, "S") or std.mem.eql(u8, kind, "R")) {
             const member = it.next() orelse continue;
