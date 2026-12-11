@@ -68,7 +68,7 @@ listen(gen_tcp, Port, _DataDir) ->
                          {packet, line},
                          {active, false},
                          {reuseaddr, true},
-                         {backlog, 4096},
+                         {backlog, 65535},
                          {buffer, 2048},
                          {nodelay, true}]);
 listen(ssl, Port, DataDir) ->
@@ -77,7 +77,7 @@ listen(ssl, Port, DataDir) ->
                       {packet, line},
                       {active, false},
                       {reuseaddr, true},
-                      {backlog, 4096},
+                      {backlog, 65535},
                          {buffer, 2048},
                       {nodelay, true} | SSLOpts]).
 

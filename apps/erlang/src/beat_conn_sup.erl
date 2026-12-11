@@ -1,20 +1,51 @@
-%% @doc simple_one_for_one supervisor for per-connection actors.
+%% @doc Sharded simple_one_for_one supervisors for connection actors.
+%%
 %% Children are temporary: a crashed connection actor is NOT
-%% restarted (there is no socket to resume), the supervisor itself
-%% stays up and keeps accepting new connections.
+%% restarted (there is no socket to resume), the supervisors
+%% themselves stay up and keep accepting new connections.
+%%
+%% Why sharded: supervisor:start_child/2 is a synchronous call, so
+%% a single supervisor serialises every accept handoff. During a
+%% connect burst the acceptors all queue behind that one process,
+%% the listen queue drains slowly, SYNs overflow it and get
+%% dropped, and clients time out on retransmit backoff (seen in
+%% CI: 11 of the first 500 connects timed out, ramp aborted at
+%% 489 held). Sixteen shard supervisors let handoffs run in
+%% parallel; each acceptor sticks to one shard via phash2(self()).
 -module(beat_conn_sup).
 -behaviour(supervisor).
 
--export([start_link/0, start_conn/2]).
+-export([start_link/0, start_link_shard/1, start_conn/2]).
 -export([init/1]).
 
+-define(SHARDS, 16).
+
 start_link() ->
-    supervisor:start_link({local, ?MODULE}, ?MODULE, []).
+    supervisor:start_link({local, ?MODULE}, ?MODULE, top).
+
+start_link_shard(I) ->
+    supervisor:start_link({local, shard_name(I)}, ?MODULE, shard).
 
 start_conn(Socket, Transport) ->
-    supervisor:start_child(?MODULE, [Socket, Transport]).
+    Shard = shard_name(erlang:phash2(self(), ?SHARDS) + 1),
+    supervisor:start_child(Shard, [Socket, Transport]).
 
-init([]) ->
+shard_name(I) ->
+    list_to_atom("beat_conn_sup_" ++ integer_to_list(I)).
+
+init(top) ->
+    SupFlags = #{strategy => one_for_one,
+                 intensity => 5,
+                 period => 10},
+    Children = [#{id => {beat_conn_sup_shard, I},
+                  start => {?MODULE, start_link_shard, [I]},
+                  restart => permanent,
+                  shutdown => 5000,
+                  type => supervisor,
+                  modules => [?MODULE]}
+                || I <- lists:seq(1, ?SHARDS)],
+    {ok, {SupFlags, Children}};
+init(shard) ->
     SupFlags = #{strategy => simple_one_for_one,
                  intensity => 10,
                  period => 60},
