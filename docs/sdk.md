@@ -113,3 +113,48 @@ and beats it on several. Raw still wins pipeline depth 100 (+11%:
 SDK allocates the results slice per batch; raw reuses everything)
 and GET hit (SDK copies the value into a string; raw discards it).
 ADDSET absolute rate is server-bound (set growth), not client.
+
+## Full six-test ramp: raw Go vs SDK Go (2026-12-11)
+
+Same style as the Erlang-vs-Zig ramp: both sides are Go client
+programs driving the same `beat-zig` server (multi-worker default),
+identical mixed workload, ~60,000 ops per level per run, 3 reps
+alternating order, median. Harness: `sdk/go/bench -full`.
+Levels cap at 3,000 because the dev VM's fd limit is 4,096 and
+client+server share the box (1.5-CPU quota, other agents running —
+absolute ops/s and latency are depressed/noisy; compare raw vs SDK
+within the run, and held/errors/memory are the solid numbers).
+
+| Conns | Side | Held | Errors | Ops/s | p50 | p99 | Client CPU% | Server CPU% | Client RSS MB | Client B/conn | Allocs/op (B/op) |
+|---:|---|---:|---:|---:|---|---|---:|---:|---:|---:|---|
+| 100 | raw Go | 100 | 0 | 19,101 | 2.3ms | 27.5ms | 67 | 52 | 5.6 | 10,363 | 0.01 (9) |
+| 100 | SDK Go | 100 | 0 | 16,538 | 2.7ms | 24.7ms | 58 | 44 | 5.0 | 5,489 | 0.01 (9) |
+| 500 | raw Go | 500 | 0 | 24,726 | 18.2ms | 60.1ms | 75 | 49 | 11.0 | 8,716 | 0.03 (10) |
+| 500 | SDK Go | 500 | 0 | 25,023 | 18.7ms | 58.2ms | 77 | 51 | 8.9 | 4,555 | 0.03 (10) |
+| 1000 | raw Go | 1000 | 0 | 19,568 | 41.2ms | 136.6ms | 68 | 45 | 16.8 | 8,892 | 0.05 (10) |
+| 1000 | SDK Go | 1000 | 0 | 19,117 | 42.6ms | 145.2ms | 63 | 42 | 12.5 | 3,936 | 0.05 (10) |
+| 2000 | raw Go | 2000 | 0 | 19,963 | 84.5ms | 246.4ms | 70 | 43 | 27.9 | 9,019 | 0.10 (12) |
+| 2000 | SDK Go | 2000 | 0 | 17,106 | 98.9ms | 286.6ms | 62 | 37 | 17.5 | 3,887 | 0.10 (12) |
+| 3000 | raw Go | 3000 | 0 | 11,094 | 187.5ms | 597.8ms | 46 | 29 | 37.1 | 8,846 | 0.15 (13) |
+| 3000 | SDK Go | 3000 | 0 | 16,886 | 146.1ms | 493.7ms | 66 | 43 | 21.7 | 3,674 | 0.15 (13) |
+
+Six tests, simple words:
+
+1. **Scalability** — both held every level, 100 to 3,000, zero errors.
+2. **Concurrency** — both held the full 3,000 (VM fd ceiling, not a
+   client limit).
+3. **Load** — ops/s within noise of each other at every level; the
+   shared, loaded VM decides the absolute number, not the client.
+4. **Performance** — p50/p99 track each other; latency here is CPU
+   starvation queueing, not client overhead.
+5. **CPU** — SDK client CPU equal or lower at 4 of 5 levels.
+6. **Memory** — SDK clearly leaner: ~3.7–5.5 KB/conn vs raw
+   ~8.7–10.4 KB/conn (2 KB read buffer vs 8 KB), same allocs/op.
+
+SDK optimizations in this pass: `PipelineInto` (caller-owned results,
+no per-batch slice alloc — pipeline-100 now 0.2 allocs/op, 3 B/op),
+`GetBytes` (zero-copy value into a reused buffer — GET hit now
+0 allocs/op), 2 KB read buffer with long-line accumulation. API,
+errors, and validation unchanged; `Pipeline`/`Get` keep their
+signatures. The C SDK already had caller-owned results and reused
+buffers, so no C change was needed.

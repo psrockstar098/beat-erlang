@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -165,24 +166,33 @@ func (w rawWrap) pipelineMixed(depth int) error {
 }
 func (w rawWrap) close() { w.c.close() }
 
-type sdkWrap struct{ c *beat.Client }
+type sdkWrap struct {
+	c       *beat.Client
+	cmds    []beat.Cmd
+	results []beat.Result
+	buf     []byte
+}
 
-func (w sdkWrap) ping() error    { return w.c.Ping() }
-func (w sdkWrap) getHit() error  { _, _, err := w.c.Get("benchkey"); return err }
-func (w sdkWrap) getMiss() error { _, _, err := w.c.Get("benchmiss"); return err }
-func (w sdkWrap) set() error     { return w.c.Set("benchkey", "benchvalue") }
-func (w sdkWrap) del(i int) error {
+func (w *sdkWrap) ping() error { return w.c.Ping() }
+func (w *sdkWrap) getHit() error {
+	var err error
+	w.buf, _, err = w.c.GetBytes("benchkey", w.buf[:0])
+	return err
+}
+func (w *sdkWrap) getMiss() error { _, _, err := w.c.Get("benchmiss"); return err }
+func (w *sdkWrap) set() error     { return w.c.Set("benchkey", "benchvalue") }
+func (w *sdkWrap) del(i int) error {
 	_, err := w.c.Del("delkey" + strconv.Itoa(i))
 	return err
 }
-func (w sdkWrap) incrSame() error { _, err := w.c.Incr("benchcounter"); return err }
-func (w sdkWrap) incrDistinct(i int) error {
+func (w *sdkWrap) incrSame() error { _, err := w.c.Incr("benchcounter"); return err }
+func (w *sdkWrap) incrDistinct(i int) error {
 	_, err := w.c.Incr("inckey" + strconv.Itoa(i))
 	return err
 }
-func (w sdkWrap) addSet() error { return w.c.AddSet("benchset", "member1") }
-func (w sdkWrap) hasSet() error { _, err := w.c.HasSet("benchset", "member1"); return err }
-func (w sdkWrap) mixed(i int) error {
+func (w *sdkWrap) addSet() error { return w.c.AddSet("benchset", "member1") }
+func (w *sdkWrap) hasSet() error { _, err := w.c.HasSet("benchset", "member1"); return err }
+func (w *sdkWrap) mixed(i int) error {
 	switch i % 5 {
 	case 0:
 		return w.ping()
@@ -202,15 +212,20 @@ var mixedCmds = []beat.Cmd{
 	beat.Incr("benchcounter"), beat.HasSet("benchset", "member1"),
 }
 
-func (w sdkWrap) pipelineMixed(depth int) error {
-	cmds := make([]beat.Cmd, depth)
+func (w *sdkWrap) pipelineMixed(depth int) error {
+	if cap(w.cmds) < depth {
+		w.cmds = make([]beat.Cmd, depth)
+		w.results = make([]beat.Result, depth)
+	}
+	cmds := w.cmds[:depth]
 	for i := range cmds {
 		cmds[i] = mixedCmds[i%len(mixedCmds)]
 	}
-	_, err := w.c.Pipeline(cmds)
+	var err error
+	w.results, err = w.c.PipelineInto(cmds, w.results)
 	return err
 }
-func (w sdkWrap) close() { _ = w.c.Close() }
+func (w *sdkWrap) close() { _ = w.c.Close() }
 
 // ---------- measurement ----------
 
@@ -354,7 +369,7 @@ func connect(addr string, sdk bool) (clientIface, error) {
 		if err != nil {
 			return nil, err
 		}
-		return sdkWrap{c}, nil
+		return &sdkWrap{c: c, buf: make([]byte, 0, 256)}, nil
 	}
 	c, err := rawConnect(addr)
 	if err != nil {
@@ -397,11 +412,214 @@ func median(rs []result, pick func(result) float64) float64 {
 	return vals[len(vals)/2]
 }
 
+// ---------- full six-test ramp (raw vs SDK, Erlang-vs-Zig style) ----------
+//
+// For each connection level: connect all clients, verify each with a
+// PING (held count), then every connection runs mixed ops in parallel.
+// Reports held/errors (scalability+concurrency), ops/s (load),
+// p50/p99 (performance), client+server CPU% (CPU), client RSS and
+// allocs/op (memory). Server CPU needs -server-pid (Linux /proc).
+
+type rampResult struct {
+	held, connErrs, opErrs int
+	opsPerSec              float64
+	p50, p99               time.Duration
+	clientCPU, serverCPU   float64
+	rssMB, bytesPerConn    float64
+	allocsOp, bytesOp      float64
+}
+
+func rssBytes() int64 {
+	b, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return 0
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(line, "VmRSS:") {
+			f := strings.Fields(line)
+			if len(f) >= 2 {
+				kb, _ := strconv.ParseInt(f[1], 10, 64)
+				return kb * 1024
+			}
+		}
+	}
+	return 0
+}
+
+// procCPU returns utime+stime of pid (USER_HZ=100 on Linux x86_64).
+func procCPU(pid int) time.Duration {
+	if pid <= 0 {
+		return 0
+	}
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return 0
+	}
+	s := string(b)
+	i := strings.LastIndex(s, ")")
+	if i < 0 {
+		return 0
+	}
+	f := strings.Fields(s[i+1:])
+	if len(f) < 13 {
+		return 0
+	}
+	ut, _ := strconv.ParseInt(f[11], 10, 64) // field 14 overall
+	st, _ := strconv.ParseInt(f[12], 10, 64) // field 15 overall
+	return time.Duration(ut+st) * 10 * time.Millisecond
+}
+
+func runRamp(addr string, sdk bool, conns, totalOps, serverPid int) rampResult {
+	debug.FreeOSMemory()
+	rss0 := rssBytes()
+	clients := make([]clientIface, 0, conns)
+	connErrs := 0
+	for i := 0; i < conns; i++ {
+		c, err := connect(addr, sdk)
+		if err != nil {
+			connErrs++
+			continue
+		}
+		if err := c.ping(); err != nil {
+			connErrs++
+			c.close()
+			continue
+		}
+		clients = append(clients, c)
+	}
+	held := len(clients)
+	runtime.GC()
+	rssHeld := rssBytes()
+	opsPerConn := totalOps / max(held, 1)
+	if opsPerConn < 20 {
+		opsPerConn = 20
+	}
+	lat := make([][]time.Duration, held)
+	opErrs := make([]int, held)
+	var m0, m1 runtime.MemStats
+	runtime.ReadMemStats(&m0)
+	cpu0 := cpuTime()
+	srv0 := procCPU(serverPid)
+	start := time.Now()
+	var wg sync.WaitGroup
+	for i := range clients {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			lat[i] = make([]time.Duration, 0, opsPerConn)
+			for j := 0; j < opsPerConn; j++ {
+				t0 := time.Now()
+				if err := clients[i].mixed(j); err != nil {
+					opErrs[i]++
+					continue
+				}
+				lat[i] = append(lat[i], time.Since(t0))
+			}
+		}(i)
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	cpu := cpuTime() - cpu0
+	srv := procCPU(serverPid) - srv0
+	runtime.ReadMemStats(&m1)
+	for _, c := range clients {
+		c.close()
+	}
+	all := make([]time.Duration, 0, held*opsPerConn)
+	errs := 0
+	for i, l := range lat {
+		all = append(all, l...)
+		errs += opErrs[i]
+	}
+	sort.Slice(all, func(a, b int) bool { return all[a] < all[b] })
+	r := rampResult{held: held, connErrs: connErrs, opErrs: errs,
+		rssMB: float64(rssHeld) / 1e6}
+	if held > 0 {
+		r.bytesPerConn = float64(rssHeld-rss0) / float64(held)
+	}
+	if len(all) > 0 {
+		r.opsPerSec = float64(len(all)) / elapsed.Seconds()
+		r.p50 = all[len(all)/2]
+		r.p99 = all[int(float64(len(all))*0.99)]
+		r.allocsOp = float64(m1.Mallocs-m0.Mallocs) / float64(len(all))
+		r.bytesOp = float64(m1.TotalAlloc-m0.TotalAlloc) / float64(len(all))
+	}
+	r.clientCPU = 100 * float64(cpu) / float64(elapsed)
+	if serverPid > 0 {
+		r.serverCPU = 100 * float64(srv) / float64(elapsed)
+	}
+	return r
+}
+
+func runFull(addr string, reps, serverPid int) {
+	levels := []int{100, 500, 1000, 2000, 3000}
+	fmt.Printf("Full ramp: mixed ops, ~60000 ops/level/run, %d reps alternating, median. Client fd limit caps levels (see docs).\n\n", reps)
+	fmt.Printf("| Conns | Side | Held | Errors (conn+op) | Ops/s | p50 | p99 | Client CPU%% | Server CPU%% | Client RSS MB | Client B/conn | Allocs/op (B/op) |\n")
+	fmt.Printf("|---:|---|---:|---:|---:|---|---|---:|---:|---:|---:|---|\n")
+	for _, conns := range levels {
+		var rawRes, sdkRes []rampResult
+		for rep := 0; rep < reps; rep++ {
+			order := []bool{false, true}
+			if rep%2 == 1 {
+				order = []bool{true, false}
+			}
+			for _, sdk := range order {
+				r := runRamp(addr, sdk, conns, 60000, serverPid)
+				if sdk {
+					sdkRes = append(sdkRes, r)
+				} else {
+					rawRes = append(rawRes, r)
+				}
+				time.Sleep(300 * time.Millisecond) // let sockets drain
+			}
+		}
+		for _, side := range []struct {
+			name string
+			res  []rampResult
+		}{{"raw Go", rawRes}, {"SDK Go", sdkRes}} {
+			rs := side.res
+			pick := func(f func(rampResult) float64) float64 {
+				vals := make([]float64, len(rs))
+				for i, r := range rs {
+					vals[i] = f(r)
+				}
+				sort.Float64s(vals)
+				return vals[len(vals)/2]
+			}
+			fmt.Printf("| %d | %s | %.0f | %.0f | %.0f | %v | %v | %.0f | %.0f | %.1f | %.0f | %.2f (%.0f) |\n",
+				conns, side.name,
+				pick(func(r rampResult) float64 { return float64(r.held) }),
+				pick(func(r rampResult) float64 { return float64(r.connErrs + r.opErrs) }),
+				pick(func(r rampResult) float64 { return r.opsPerSec }),
+				time.Duration(pick(func(r rampResult) float64 { return float64(r.p50) })).Round(time.Microsecond),
+				time.Duration(pick(func(r rampResult) float64 { return float64(r.p99) })).Round(time.Microsecond),
+				pick(func(r rampResult) float64 { return r.clientCPU }),
+				pick(func(r rampResult) float64 { return r.serverCPU }),
+				pick(func(r rampResult) float64 { return r.rssMB }),
+				pick(func(r rampResult) float64 { return r.bytesPerConn }),
+				pick(func(r rampResult) float64 { return r.allocsOp }),
+				pick(func(r rampResult) float64 { return r.bytesOp }),
+			)
+		}
+	}
+}
+
 func main() {
 	addr := flag.String("addr", "127.0.0.1:5555", "server address")
 	reps := flag.Int("reps", 5, "repetitions per workload (alternating order)")
 	ops := flag.Int("ops", 20000, "operations per single-connection run")
+	only := flag.String("only", "", "comma-separated workload names to run (default all)")
+	full := flag.Bool("full", false, "full six-test connection ramp instead of per-command workloads")
+	serverPid := flag.Int("server-pid", 0, "server PID for server CPU% in -full mode")
 	flag.Parse()
+	if *full {
+		if err := seed(*addr, 0); err != nil {
+			fmt.Fprintln(os.Stderr, "seed:", err)
+			os.Exit(1)
+		}
+		runFull(*addr, *reps, *serverPid)
+		return
+	}
 
 	type workload struct {
 		name string
@@ -479,6 +697,19 @@ func main() {
 		os.Exit(1)
 	}
 
+	if *only != "" {
+		want := map[string]bool{}
+		for _, n := range strings.Split(*only, ",") {
+			want[n] = true
+		}
+		filtered := workloads[:0]
+		for _, wl := range workloads {
+			if want[wl.name] {
+				filtered = append(filtered, wl)
+			}
+		}
+		workloads = filtered
+	}
 	fmt.Printf("| Workload | Raw ops/s | SDK ops/s | SDK overhead | Raw p50/p99 | SDK p50/p99 | Raw allocs/op (B/op) | SDK allocs/op (B/op) | Raw CPU%% | SDK CPU%% |\n")
 	fmt.Printf("|---|---:|---:|---:|---|---|---|---|---:|---:|\n")
 	for _, wl := range workloads {

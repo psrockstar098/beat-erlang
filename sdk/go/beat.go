@@ -38,6 +38,7 @@ type Client struct {
 	conn       net.Conn
 	r          *bufio.Reader
 	wbuf       []byte
+	lineBuf    []byte // only for replies longer than the read buffer
 	timeout    time.Duration
 	deadlineAt time.Time
 	closed     bool
@@ -55,8 +56,11 @@ func Connect(addr string, timeout time.Duration) (*Client, error) {
 		_ = tcp.SetNoDelay(true)
 	}
 	return &Client{
-		conn:    conn,
-		r:       bufio.NewReaderSize(conn, 8192),
+		conn: conn,
+		// Small read buffer: replies are short (values <=256 bytes).
+		// Longer lines (only -ERR can approach the 8192 cap) are
+		// accumulated by readLine into a reused buffer.
+		r:       bufio.NewReaderSize(conn, 2048),
 		wbuf:    make([]byte, 0, 512),
 		timeout: timeout,
 	}, nil
@@ -237,11 +241,39 @@ func parseInt(b []byte) (int64, bool) {
 	return n, true
 }
 
+// readLine returns one reply line without the trailing '\n'. The
+// slice aliases internal buffers: valid only until the next read.
+func (c *Client) readLine() ([]byte, error) {
+	line, err := c.r.ReadSlice('\n')
+	if err == bufio.ErrBufferFull {
+		c.lineBuf = append(c.lineBuf[:0], line...)
+		for err == bufio.ErrBufferFull {
+			line, err = c.r.ReadSlice('\n')
+			c.lineBuf = append(c.lineBuf, line...)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return c.lineBuf[:len(c.lineBuf)-1], nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return line[:len(line)-1], nil
+}
+
 // Pipeline sends all commands in one write and reads replies in order
 // (server guarantees per-connection FIFO). Invalid token anywhere =>
 // nothing is sent. On IO failure it returns results received so far
 // plus the error; the connection is then unusable.
 func (c *Client) Pipeline(cmds []Cmd) ([]Result, error) {
+	return c.PipelineInto(cmds, make([]Result, len(cmds)))
+}
+
+// PipelineInto is Pipeline with caller-owned results storage: pass a
+// reused slice (len >= len(cmds), or nil) to avoid allocating per
+// batch. Returns the filled prefix of results.
+func (c *Client) PipelineInto(cmds []Cmd, results []Result) ([]Result, error) {
 	if c.closed {
 		return nil, ErrClosed
 	}
@@ -260,14 +292,18 @@ func (c *Client) Pipeline(cmds []Cmd) ([]Result, error) {
 		c.closed = true
 		return nil, err
 	}
-	results := make([]Result, len(cmds))
+	if cap(results) < len(cmds) {
+		results = make([]Result, len(cmds))
+	} else {
+		results = results[:len(cmds)]
+	}
 	for i, cmd := range cmds {
-		line, err := c.r.ReadSlice('\n')
+		line, err := c.readLine()
 		if err != nil {
 			c.closed = true
 			return results[:i], err
 		}
-		results[i] = parseReply(cmd.kind, line[:len(line)-1])
+		results[i] = parseReply(cmd.kind, line)
 	}
 	return results, nil
 }
@@ -286,12 +322,12 @@ func (c *Client) one(cmd Cmd) (Result, error) {
 		c.closed = true
 		return Result{}, err
 	}
-	line, err := c.r.ReadSlice('\n')
+	line, err := c.readLine()
 	if err != nil {
 		c.closed = true
 		return Result{}, err
 	}
-	res := parseReply(cmd.kind, line[:len(line)-1])
+	res := parseReply(cmd.kind, line)
 	return res, res.Err
 }
 
@@ -304,6 +340,40 @@ func (c *Client) Ping() error {
 func (c *Client) Get(key string) (string, bool, error) {
 	r, err := c.one(Get(key))
 	return r.Value, r.Found, err
+}
+
+// GetBytes is Get without the string copy: the value is appended to
+// buf (pass buf[:0] with spare capacity to reuse it) and the extended
+// slice returned. On a miss buf is returned unchanged, found=false.
+func (c *Client) GetBytes(key string, buf []byte) ([]byte, bool, error) {
+	if c.closed {
+		return buf, false, ErrClosed
+	}
+	wbuf, err := appendCmd(c.wbuf[:0], Get(key))
+	c.wbuf = wbuf
+	if err != nil {
+		return buf, false, err
+	}
+	c.refreshDeadline()
+	if _, err := c.conn.Write(wbuf); err != nil {
+		c.closed = true
+		return buf, false, err
+	}
+	line, err := c.readLine()
+	if err != nil {
+		c.closed = true
+		return buf, false, err
+	}
+	if len(line) >= 4 && string(line[:4]) == "-ERR" {
+		return buf, false, parseReply(kindGet, line).Err
+	}
+	if string(line) == "$-1" {
+		return buf, false, nil
+	}
+	if len(line) > 0 && line[0] == '$' && len(line)-1 <= 256 {
+		return append(buf, line[1:]...), true, nil
+	}
+	return buf, false, parseReply(kindGet, line).Err
 }
 
 func (c *Client) Set(key, value string) error {

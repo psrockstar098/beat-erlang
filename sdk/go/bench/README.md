@@ -23,3 +23,13 @@ cd sdk/go && go run ./bench -addr 127.0.0.1:15555 -reps 5 -ops 20000
 Results and verdict: see "Benchmark: raw Go vs SDK Go" in
 `docs/sdk.md`. Numbers from a shared VM are noisy; compare raw vs SDK
 within the same run, not across runs/machines.
+
+Full six-test ramp (scalability/concurrency/load/performance/CPU/
+memory, raw vs SDK side by side, connection levels 100–3000):
+
+```sh
+cd sdk/go && go run ./bench -full -addr 127.0.0.1:15555 -reps 3 -server-pid <beat-zig pid>
+```
+
+Levels are capped by the client machine's fd limit (4096 on the dev
+VM, so 3000 is the top level there; server+client share the box).

@@ -77,4 +77,29 @@ func TestIntegration(t *testing.T) {
 		res[2].Value != "one" || res[3].Err != nil {
 		t.Fatalf("pipeline FIFO results: %+v", res)
 	}
+
+	// GetBytes: zero-copy into a reused buffer; miss leaves buf unchanged.
+	buf := make([]byte, 0, 64)
+	buf, found, err := c.GetBytes("sdk-p", buf)
+	if err != nil || !found || string(buf) != "one" {
+		t.Fatalf("getbytes: %q found=%v err=%v", buf, found, err)
+	}
+	buf, found, err = c.GetBytes("sdk-missing", buf[:0])
+	if err != nil || found || len(buf) != 0 {
+		t.Fatalf("getbytes miss: %q found=%v err=%v", buf, found, err)
+	}
+	if _, _, err := c.GetBytes("bad key", buf); !errors.Is(err, beat.ErrInvalidToken) {
+		t.Fatalf("getbytes invalid token: %v", err)
+	}
+
+	// PipelineInto: caller-owned results reused across batches.
+	results := make([]beat.Result, 2)
+	for round := 0; round < 2; round++ {
+		results, err = c.PipelineInto([]beat.Cmd{
+			beat.Set("sdk-p", "two"), beat.Get("sdk-p"),
+		}, results)
+		if err != nil || len(results) != 2 || results[1].Value != "two" {
+			t.Fatalf("pipelineinto round %d: %+v err=%v", round, results, err)
+		}
+	}
 }

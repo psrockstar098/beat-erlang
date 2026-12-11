@@ -14,7 +14,10 @@ total, err := c.Incr("visits")
 ```
 
 Pipelining: `c.Pipeline([]beat.Cmd{beat.Set(...), beat.Get(...)})` —
-one write, per-command `Result`s in order. Errors are typed:
+one write, per-command `Result`s in order. Hot paths can avoid
+allocations: `c.PipelineInto(cmds, results)` reuses caller-owned
+results storage, and `c.GetBytes(key, buf[:0])` appends the value to a
+reused buffer instead of copying it into a string. Errors are typed:
 `ErrInvalidToken`, `*ServerError` (message preserved), `ErrClosed`,
 `ErrProtocol`, plus net errors.
 
