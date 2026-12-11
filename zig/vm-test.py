@@ -70,6 +70,20 @@ def main():
         check("HASSET miss", c.cmd("HASSET s m2"), ":0")
         check("VERSION v1", c.cmd("VERSION"), "+VM1")
         check("unknown", c.cmd("BOGUS x"), "-ERR unknown command 'BOGUS'")
+        # H-prefixed non-HOTSWAP lines still reach the guest.
+        check("HOTSWAPX unknown", c.cmd("HOTSWAPX"),
+              "-ERR unknown command 'HOTSWAPX'")
+        # Token validation edges (guest SWAR validToken): boundary
+        # bytes 0x21/0x7e valid at word-crossing lengths, 0x7f and
+        # control bytes and >256-byte tokens rejected, same replies.
+        check("SET boundary token", c.cmd("SET !~!~!~!~ v"), "+OK")
+        check("GET boundary token", c.cmd("GET !~!~!~!~"), "$v")
+        check("SET 9-char token", c.cmd("SET 123456789 abcdefghi"), "+OK")
+        check("GET 9-char token", c.cmd("GET 123456789"), "$abcdefghi")
+        check("SET DEL byte in key", c.cmd("SET bad\x7fkey v"), "-ERR key/value must be printable ASCII, max 256 bytes, no spaces")
+        check("SET ctrl byte in value", c.cmd("SET k bad\x01value"), "-ERR key/value must be printable ASCII, max 256 bytes, no spaces")
+        check("SET 257-char key", c.cmd("SET " + "a" * 257 + " v"), "-ERR key/value must be printable ASCII, max 256 bytes, no spaces")
+        check("GET bad key", c.cmd("GET bad\x7fkey"), "-ERR bad key")
 
         # Spawn + send between actors.
         spawned = c.cmd("SPAWN")
@@ -88,6 +102,11 @@ def main():
         check("HOTSWAP", c.cmd("HOTSWAP"), "+OK hot-swapped generation 2")
         check("VERSION v2", c.cmd("VERSION"), "+VM2")
         check("store survives swap", c.cmd("GET k1"), "$hello")
+        # Whitespace-padded HOTSWAP still host-intercepted (trim
+        # semantics preserved by the short-circuit).
+        check("padded HOTSWAP", c.cmd("  HOTSWAP  "),
+              "+OK hot-swapped generation 3")
+        check("VERSION back to v1", c.cmd("VERSION"), "+VM1")
 
         # Trap isolation: CRASH closes only this connection.
         c.sock.sendall(b"CRASH\n")

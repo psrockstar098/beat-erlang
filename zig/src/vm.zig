@@ -22,7 +22,7 @@
 //! * One instance per connection does not scale to 50k+ held
 //!   connections (each instance carries at least a 64 KiB linear
 //!   memory), so connections are pinned round-robin onto a bounded
-//!   actor pool (--vm-actors, default 64). Per-connection FIFO
+//!   actor pool (--vm-actors, default 16). Per-connection FIFO
 //!   holds because dispatch is synchronous in the epoll loop.
 //!   Spawned actors beyond the pool are real extra instances.
 //!
@@ -63,13 +63,17 @@ const Caller = zwasm.Caller;
 pub const guest_v1 = @embedFile("vm_guest_v1");
 pub const guest_v2 = @embedFile("vm_guest_v2");
 
-/// Pool of 64: dispatch is synchronous on one host thread, so the
-/// pool bounds distinct actor state, not throughput. 64 instances
-/// x 64 KiB guest memory = 4 MiB, and the interpreter working set
-/// (dispatch table + hot instances) stays L3-resident far better
-/// than at 128; 64 is still far more state isolation than one
-/// thread can execute concurrently. --vm-actors overrides.
-pub const default_actors = 64;
+/// Pool of 16: dispatch is synchronous on one host thread, so the
+/// pool bounds distinct actor state, not throughput. Measured
+/// per-instance RSS is ~0.30 MiB (64 KiB guest memory plus zwasm
+/// instance/decoded-code state; idle RSS 10.9/15.7/25.2 MiB at
+/// 16/32/64 actors), while local throughput was flat across
+/// 16/32/64 in interleaved sweeps — so the smaller pool is pure
+/// memory saving (~14 MiB vs 64, at any connection count) and a
+/// hotter interpreter working set. 16 is still far more state
+/// isolation than one thread can execute concurrently.
+/// --vm-actors overrides.
+pub const default_actors = 16;
 pub const default_fuel: u64 = 1_000_000;
 pub const max_actors = 4096;
 const mailbox_cap = 1024;
@@ -106,6 +110,14 @@ const Actor = struct {
     /// Points at &actor.inst; Actor is heap-allocated and never
     /// moves, and the cache is refreshed on every instantiate.
     handle_fn: ?HandleFn = null,
+    /// Cached memory view. zwasm.Memory wraps the instance's
+    /// *Runtime and slice() reloads rt.memory on every call, so
+    /// the cached view stays correct across memory.grow reallocs
+    /// — only the slice must be refreshed, never held across a
+    /// guest call. Saves inst.memory() (a len check + wrap) twice
+    /// per deliver; refreshed on every instantiate, cleared with
+    /// handle_fn on restart.
+    mem: ?zwasm.Memory = null,
     mailbox: std.ArrayList([]u8) = .empty,
     restarts: u64 = 0,
     msg_ptr: u32 = 0,
@@ -242,6 +254,7 @@ pub const Vm = struct {
         try inst.typedFunc(fn () void, "init").call(.{});
         actor.inst = inst;
         actor.alive = true;
+        actor.mem = mem;
         actor.msg_ptr = @intCast(msg_ptr);
         actor.out_ptr = @intCast(out_ptr);
         actor.handle_fn = actor.inst.typedFunc(fn (i32, i32, i32, i32) i64, "handle");
@@ -278,6 +291,7 @@ pub const Vm = struct {
             actor.inst.deinit();
             actor.alive = false;
             actor.handle_fn = null;
+            actor.mem = null;
         }
         self.pending_msgs -= actor.mailbox.items.len;
         self.clearPendingBit(actor.id);
@@ -353,7 +367,7 @@ pub const Vm = struct {
             self.restart(actor);
             if (!actor.alive) return .crashed;
         }
-        const mem = actor.inst.memory() orelse return error.NoGuestMemory;
+        const mem = actor.mem orelse return error.NoGuestMemory;
         const slice = mem.slice();
         if (actor.msg_ptr + line.len > slice.len or actor.out_ptr + out_cap > slice.len)
             return error.GuestBufferOutOfRange;
@@ -389,9 +403,9 @@ pub const Vm = struct {
             self.restart(actor);
             return .crashed;
         }
-        // Refresh the slice: a host import may have grown memory.
-        const mem2 = actor.inst.memory() orelse return error.NoGuestMemory;
-        const slice2 = mem2.slice();
+        // Refresh the slice (not the cached view): the guest may
+        // have grown memory during handle, reallocating rt.memory.
+        const slice2 = mem.slice();
         if (actor.out_ptr + reply_len > slice2.len) {
             self.restart(actor);
             return .crashed;
@@ -449,8 +463,18 @@ pub const Vm = struct {
     /// HOTSWAP is host-intercepted (VM mode only); everything else
     /// runs inside the pinned WASM actor.
     pub fn execute(self: *Vm, conn_id: u32, line: []const u8, out: *std.ArrayList(u8)) !Outcome {
-        const trimmed = std.mem.trim(u8, line, " \t\r");
-        if (std.mem.eql(u8, trimmed, "HOTSWAP")) {
+        // HOTSWAP short-circuit: only a line whose first
+        // non-blank byte is 'H' can trim to "HOTSWAP", so the
+        // trim+eql runs for HASSET/HOTSWAP-shaped lines only,
+        // not every command. Semantics unchanged (exact match
+        // after the same trim).
+        var start: usize = 0;
+        while (start < line.len and
+            (line[start] == ' ' or line[start] == '\t' or line[start] == '\r')) : (start += 1)
+        {}
+        if (start < line.len and line[start] == 'H' and
+            std.mem.eql(u8, std.mem.trim(u8, line, " \t\r"), "HOTSWAP"))
+        {
             try self.hotSwapCommand(out);
             return .replied;
         }
@@ -531,24 +555,40 @@ pub fn serveVm(
 // running while a host import executes, so the slices cannot
 // move under the store.
 
-fn guestSlice(caller: *Caller, ptr: i32, len: i32) []const u8 {
+/// The caller's live linear memory, or null. Fetched once per
+/// host import and shared by its slice checks below: the guest
+/// is not running during a host import, so the slice cannot move
+/// or grow between the checks. Bounds semantics are unchanged —
+/// every guest pointer/length is still validated against it.
+fn guestMem(caller: *Caller) ?[]u8 {
+    const mem = caller.memory() orelse return null;
+    return mem.slice();
+}
+
+fn sliceFrom(slice: []const u8, ptr: i32, len: i32) []const u8 {
     if (ptr < 0 or len < 0) return &.{};
-    const mem = caller.memory() orelse return &.{};
-    const slice = mem.slice();
     const p: usize = @intCast(ptr);
     const n: usize = @intCast(len);
     if (p > slice.len or n > slice.len - p) return &.{};
     return slice[p..][0..n];
 }
 
-fn guestOutSlice(caller: *Caller, ptr: i32, len: i32) ?[]u8 {
+fn outFrom(slice: []u8, ptr: i32, len: i32) ?[]u8 {
     if (ptr < 0 or len < 0) return null;
-    const mem = caller.memory() orelse return null;
-    const slice = mem.slice();
     const p: usize = @intCast(ptr);
     const n: usize = @intCast(len);
     if (p > slice.len or n > slice.len - p) return null;
     return slice[p..][0..n];
+}
+
+fn guestSlice(caller: *Caller, ptr: i32, len: i32) []const u8 {
+    const slice = guestMem(caller) orelse return &.{};
+    return sliceFrom(slice, ptr, len);
+}
+
+fn guestOutSlice(caller: *Caller, ptr: i32, len: i32) ?[]u8 {
+    const slice = guestMem(caller) orelse return null;
+    return outFrom(slice, ptr, len);
 }
 
 fn hostSelfId(caller: *Caller) i32 {
@@ -590,8 +630,9 @@ fn hostSpawn(caller: *Caller, module_id: i32) i32 {
 
 fn hostKvGet(caller: *Caller, kp: i32, kl: i32, op: i32, oc: i32) i32 {
     const vm = caller.data(Vm);
-    const key = guestSlice(caller, kp, kl);
-    const out = guestOutSlice(caller, op, oc) orelse return -1;
+    const mem = guestMem(caller) orelse return -1;
+    const key = sliceFrom(mem, kp, kl);
+    const out = outFrom(mem, op, oc) orelse return -1;
     // Returns the full value length; > out.len means truncated.
     const n = vm.store.getIntoSlice(key, out) orelse return -1;
     return @intCast(@min(n, std.math.maxInt(i32)));
@@ -599,7 +640,8 @@ fn hostKvGet(caller: *Caller, kp: i32, kl: i32, op: i32, oc: i32) i32 {
 
 fn hostKvSet(caller: *Caller, kp: i32, kl: i32, vp: i32, vl: i32) i32 {
     const vm = caller.data(Vm);
-    vm.store.set(guestSlice(caller, kp, kl), guestSlice(caller, vp, vl)) catch return -1;
+    const mem = guestMem(caller) orelse return -1;
+    vm.store.set(sliceFrom(mem, kp, kl), sliceFrom(mem, vp, vl)) catch return -1;
     return 0;
 }
 
@@ -619,10 +661,11 @@ fn hostKvIncr(caller: *Caller, kp: i32, kl: i32, out_ptr: i32) i32 {
 
 fn hostKvAddSet(caller: *Caller, kp: i32, kl: i32, mp: i32, ml: i32) i32 {
     const vm = caller.data(Vm);
+    const mem = guestMem(caller) orelse return -1;
     var tag_buf: [128]u8 = undefined;
     _ = vm.store.addSetFast(
-        guestSlice(caller, kp, kl),
-        guestSlice(caller, mp, ml),
+        sliceFrom(mem, kp, kl),
+        sliceFrom(mem, mp, ml),
         &tag_buf,
     ) catch return -1;
     return 0;
@@ -630,8 +673,9 @@ fn hostKvAddSet(caller: *Caller, kp: i32, kl: i32, mp: i32, ml: i32) i32 {
 
 fn hostKvHasSet(caller: *Caller, kp: i32, kl: i32, mp: i32, ml: i32) i32 {
     const vm = caller.data(Vm);
-    const key = guestSlice(caller, kp, kl);
-    const member = guestSlice(caller, mp, ml);
+    const mem = guestMem(caller) orelse return 0;
+    const key = sliceFrom(mem, kp, kl);
+    const member = sliceFrom(mem, mp, ml);
     return if (vm.store.hasSet(key, member)) 1 else 0;
 }
 
