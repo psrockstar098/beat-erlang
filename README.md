@@ -110,7 +110,7 @@ kill-test/failover. CI runs all of it on every push to main.
 - 500k–1M connections untested: needs a large host and several load-generator
   machines. Client+server sharing one 4 vCPU runner caps measurement first.
 - VM is an interpreter on one host thread (zwasm limit), bounded actor pool
-  (default 64), ~23.6 MB binary vs ~5.8 MB raw. mTLS/`--threaded` don't
+  (default 16), ~23.6 MB binary vs ~5.8 MB raw. mTLS/`--threaded` don't
   combine with `--vm` yet. Detail: `docs/vm.md`.
 - GPU and eBPF are planned, not built. QUIC handshake and DPDK packet I/O are
   blocked in this environment; TCP carries the real traffic.
