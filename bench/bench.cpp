@@ -1829,6 +1829,10 @@ Json idle_baseline(Server& server) {
 // CPU/memory derived fields shared by ramp levels and fixed runs.
 // cpu_pct is normalized so 100% = one core saturated; cpu_cores is
 // cores consumed; ops_per_core = ops_sec / server cores consumed.
+// bytes_per_conn divides by peak held connections (established for
+// the level), not survivors after errors: the memory was allocated
+// serving the peak, and dividing by survivors would inflate the
+// figure for a server that drops connections.
 void add_cpu_fields(Json& j, double server_cpu_delta, bool have_server_cpu,
                     double client_cpu_delta, double elapsed, double ops_sec,
                     Json rss_after_mb, const Json& idle, long held) {
@@ -2039,7 +2043,7 @@ Json run_ramp(Server& server, const std::vector<long>& levels,
     level.set("server_max_rss_mb", server.max_rss_mb());
     add_cpu_fields(level, server_cpu1 - server_cpu0, have_server_cpu,
                    client_cpu1 - client_cpu0, elapsed, ops_sec, rss_after,
-                   idle, held_after);
+                   idle, held_after_connect);
     level.set("server_alive_after_level", Json(server.alive()));
     level.set("level_fully_held", Json(full));
     level.set("limiting_factor", Json(limiting));
@@ -2812,11 +2816,12 @@ std::vector<std::string> load_md_lines(
   }
   lines.push_back("");
   lines.push_back(
-      "Honest limits: a single client process/source IP cannot open "
-      "500k-1M connections to one server IP:port; ephemeral ports and "
-      "file descriptors stop it first. Use --ramp to find the ceiling "
-      "on the current hardware, and multiple client IPs/machines for "
-      "a true 500k-1M run.");
+      "Honest limits: above 20k connections the client binds across "
+      "127/8 loopback aliases (one source IP caps ~28k ephemeral "
+      "ports); client and server share this machine, so CPU columns "
+      "show who saturates first. A true 500k-1M test needs a large "
+      "server host, multiple load-generator machines, and sysctl/fd "
+      "tuning on both sides.");
   return lines;
 }
 
@@ -3175,6 +3180,65 @@ bool fill_common_options(const Args& args, RunOptions& o, std::string& err) {
 
 }  // namespace
 
+// A 100k/200k ramp needs fd headroom above the target for BOTH the
+// client and the server child (which inherits our limits). CI
+// runners cap the hard limit at 65536, which client-limits the ramp
+// at 65529 held (seen 2026-12-11) without proving any server
+// ceiling. If the target exceeds the hard limit, raise it: direct
+// setrlimit first (root/CAP_SYS_RESOURCE), else re-exec under
+// `sudo prlimit` when passwordless sudo exists (GitHub runners).
+// Fail-soft: if neither works, run capped — results record the fd
+// limit and the limiting factor says client, honestly.
+void maybe_reexec_for_fd_limit(int argc, char** argv, long max_target) {
+  if (max_target <= 0 || std::getenv("BENCH_FD_RAISED")) return;
+  struct rlimit rl;
+  if (::getrlimit(RLIMIT_NOFILE, &rl) != 0) return;
+  long need = std::min<long>(max_target + 8192, 1048576);
+  if (rl.rlim_max == RLIM_INFINITY ||
+      (long)rl.rlim_max >= max_target + 1024)
+    return;
+  struct rlimit want = rl;
+  want.rlim_cur = want.rlim_max = (rlim_t)need;
+  if (::setrlimit(RLIMIT_NOFILE, &want) == 0) {
+    std::fprintf(stderr, "fd hard limit raised to %ld (target %ld)\n",
+                 need, max_target);
+    return;
+  }
+  if (::geteuid() == 0 ||
+      std::system("sudo -n true 2>/dev/null") != 0 ||
+      std::system("command -v prlimit >/dev/null 2>&1") != 0) {
+    std::fprintf(stderr,
+                 "note: fd hard limit %lld < needed %ld for %ld "
+                 "connections and it cannot be raised here; ramp "
+                 "will client-limit at the fd cap\n",
+                 (long long)rl.rlim_max, need, max_target);
+    return;
+  }
+  char exe[4096];
+  ssize_t n = ::readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+  if (n <= 0) return;
+  exe[n] = '\0';
+  std::fprintf(stderr,
+               "re-exec under sudo prlimit --nofile=%ld:%ld "
+               "(fd hard limit %lld, target %ld)\n",
+               need, need, (long long)rl.rlim_max, max_target);
+  std::fflush(stderr);
+  ::setenv("BENCH_FD_RAISED", "1", 1);
+  std::string nofile =
+      "--nofile=" + std::to_string(need) + ":" + std::to_string(need);
+  std::vector<char*> new_argv;
+  new_argv.push_back((char*)"sudo");
+  new_argv.push_back((char*)"prlimit");
+  new_argv.push_back((char*)nofile.c_str());
+  new_argv.push_back(exe);
+  for (int i = 1; i < argc; i++) new_argv.push_back(argv[i]);
+  new_argv.push_back(nullptr);
+  ::execvp("sudo", new_argv.data());
+  std::fprintf(stderr, "note: sudo prlimit re-exec failed: %s; "
+                       "running capped\n",
+               std::strerror(errno));
+}
+
 int main(int argc, char** argv) {
   std::signal(SIGPIPE, SIG_IGN);
   std::string subcommand = "run";
@@ -3224,6 +3288,9 @@ int main(int argc, char** argv) {
     if (!args.has("ramp") && !args.has("connections"))
       o.ramp = {50000, 100000, 200000};
     if (!args.has("duration")) o.duration = 5;
+    long max_target = o.connections;
+    for (long level : o.ramp) max_target = std::max(max_target, level);
+    maybe_reexec_for_fd_limit(argc, argv, max_target);
     return compare_main(cfg, o);
   }
   if (subcommand != "run") {
@@ -3259,6 +3326,11 @@ int main(int argc, char** argv) {
   if (args.has("workers")) {
     o.workers = args.get("workers");
     o.has_workers = true;
+  }
+  if (!o.kill_test && !o.failover) {
+    long max_target = o.connections;
+    for (long level : o.ramp) max_target = std::max(max_target, level);
+    maybe_reexec_for_fd_limit(argc, argv, max_target);
   }
 
   Json fd_limit = raise_fd_limit();

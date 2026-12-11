@@ -191,3 +191,24 @@ records both as skipped in `results/20261211-025227.*`.
   workflow line via GitHub web UI to
   `bash bench/run.sh compare --ramp 50000,100000,200000 --duration 5 --workload mixed`
   and delete the shim.
+- First CI 50k+ ramp (run 48787313714, commit 269c835): zig-single
+  50000 held, 46232.4 ops/s, p50 843.17 ms, p99 1100.837 ms, RSS
+  293.9 MB, server CPU 84.7%, client 196.0%, 6048 B/conn, 0 errors.
+  zig-multi 50000 held, 67524.0 ops/s, p50 498.458 ms, p99
+  1231.566 ms, RSS 95.4 MB, server CPU 152.0%, client 150.5%,
+  1873 B/conn, 0 errors. Erlang 50000 held but 41881 measure errors
+  (server_connection_reset), 7424.0 ops/s, p99 4180.389 ms, RSS
+  812.7 MB, server CPU 201.7%, client 69.0%; at the 100000 target
+  it collapsed to 9800 held / 220.0 ops/s / RSS peak 3205.1 MB.
+  Multi-IP alias binding proven on the runner (50k > ~28k one-IP
+  cap). 100k/200k for Zig client-limited at 65529 held: runner fd
+  hard limit is 65536 for client and server alike (471
+  client_fd_limit connect errors, 0 measure errors, still
+  44375.2/47719.8 ops/s at 65529 held).
+- Fixes after that run: bytes_per_conn now divides by peak held,
+  not survivors after errors (Erlang 50k read 97096 B/conn off
+  8119 survivors; correct figure (812.7-60.9)MB/50000 = 15765).
+  Harness raises the fd hard limit when the target exceeds it
+  (direct setrlimit, else re-exec under sudo prlimit where
+  passwordless sudo exists; fail-soft capped with the limit
+  recorded) so 100k/200k can run on CI.

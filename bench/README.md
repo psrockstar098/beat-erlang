@@ -20,7 +20,12 @@ impl cannot exhaust the next impl's port space. Erlang is launched
 with `ERL_FLAGS="+Q 1048576"` (see `config.json`) so OTP's default
 65536-port limit does not cap the ramp before the server does; Zig
 raises its own fd limit. The harness raises its fd soft limit
-toward the hard limit and reports both.
+toward the hard limit and reports both; when the target exceeds
+the hard limit (CI runners cap it at 65536) it raises the hard
+limit directly or re-execs under `sudo prlimit` where passwordless
+sudo exists, so client and server children inherit the headroom.
+Where neither works it runs capped and the results record the fd
+limit as evidence.
 
 ## Files
 
@@ -81,7 +86,7 @@ bash bench/run.sh run --impl dryrun --connections 200 --duration 3 \
 | `connect_errors` / `errors` | Failures split client vs server vs ambiguous, by category |
 | `server_max_rss_mb` | Peak server RSS (`VmHWM`), sampled every 250 ms |
 | `idle_baseline` | Server RSS + CPU at 0 connections, 1 s window before the run |
-| `bytes_per_conn` | (RSS after measure − idle RSS) / held connections |
+| `bytes_per_conn` | (RSS after measure − idle RSS) / peak held connections |
 | `server_cpu_pct` / `client_cpu_pct` | CPU over the measure window from `/proc/<pid>/stat` / getrusage; 100% = one core |
 | `ops_per_core` | ops/sec divided by server cores consumed |
 | `recovery_ms` | Kill-test: restart to first successful `PING` |
