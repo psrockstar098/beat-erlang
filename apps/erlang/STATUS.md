@@ -7,11 +7,18 @@ against. Plain `erlc` + Make, no rebar3.
 
 - eunit **11/11** (CI and local)
 - Fair-fight design (2026-12-11): ETS direct reads, 32 writer shards by key
-  hash with group commit (one `disk_log:sync` per batch, same SIGKILL
-  guarantee as Zig), acceptor pool, hibernate, broadcast skipped when no
-  peers. The first version funnelled everything through one gen_server with
-  sync-per-mutation and collapsed under load — that was our bug, not
-  Erlang's.
+  hash, broadcast skipped when no peers. The first version funnelled
+  everything through one gen_server with sync-per-mutation and collapsed
+  under load — that was our bug, not Erlang's.
+- AI Studio review applied (2026-12-11): per-shard raw WAL files matched
+  to Zig's durability point (write-to-kernel before reply, fdatasync
+  ~2 ms behind; was one shared `disk_log` with sync-per-batch — stronger
+  than Zig and a serialisation point), idempotent counter WAL records,
+  64 acceptors pinned to 64 conn-supervisor shards, `{active, 64}`,
+  hibernate-after-5s-idle (was per-request), TLS handshake in the
+  connection actor, gossip connect backoff, fast-path command parse.
+  Local 3k-conn bench is CPU-quota-bound and cannot discriminate;
+  the CI ramp is the measure.
 - Kill-test recovery and failover verified locally; data survives SIGKILL.
 
 ## Benchmark state — read carefully

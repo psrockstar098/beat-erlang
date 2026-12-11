@@ -43,6 +43,14 @@
 -define(DEAD_MISSES, 3).
 -define(GOSSIP_PORT_OFFSET, 1000).
 -define(TCP_CONNECT_TIMEOUT_MS, 1000).
+%% A dead peer must not block this gen_server: connect attempts
+%% back off exponentially (500ms doubling to 10s) instead of
+%% paying a 1s connect timeout on EVERY broadcast, and sends on
+%% an established conn time out instead of blocking forever.
+%% Dropped broadcasts during backoff are covered by anti-entropy.
+-define(CONNECT_BACKOFF_MIN_MS, 500).
+-define(CONNECT_BACKOFF_MAX_MS, 10000).
+-define(TCP_SEND_TIMEOUT_MS, 1000).
 
 -record(peer, {node_id :: binary() | undefined,
                addr :: inet:ip_address(),
@@ -61,6 +69,8 @@
                 gossip_port :: pos_integer(),
                 peers :: #{term() => #peer{}},
                 conns :: #{term() => port()},
+                %% {Ip, Port} -> {NextTryMonotonicMs, Failures}
+                connect_backoff = #{} :: #{term() => {integer(), non_neg_integer()}},
                 seq :: non_neg_integer(),
                 pending :: #{non_neg_integer() => {term(), reference()}}}).
 
@@ -156,14 +166,13 @@ init({TcpPort, DataDir, Peers}) ->
                tcp_acceptor = TcpAcceptor, node_id = NodeId, tcp_port = TcpPort,
                gossip_port = GossipPort, peers = PeerMap, conns = #{},
                seq = 0, pending = #{}},
-    %% Announce ourselves to every configured peer.
-    S2 = lists:foldl(fun(P, Acc) ->
-                             {_, Acc2} = send_msg(Acc, P, {join, NodeId, TcpPort, GossipPort}),
-                             Acc2
-                     end, S, maps:values(PeerMap)),
+    %% Announce ourselves to every configured peer — deferred out
+    %% of init: gossip starts BEFORE the acceptor now, and a dead
+    %% peer's connect timeout in init would delay the listener.
+    erlang:send_after(0, self(), join_tick),
     erlang:send_after(?PING_INTERVAL_MS, self(), ping_tick),
     erlang:send_after(?ANTI_ENTROPY_MS, self(), anti_entropy_tick),
-    {ok, S2}.
+    {ok, S}.
 
 handle_call(members, _From, S) ->
     {reply, maps:values(S#state.peers), S};
@@ -173,8 +182,9 @@ handle_cast({broadcast, Op}, S) ->
     %% Broadcast to every known peer, including dead ones: a
     %% "dead" peer may only be dead over UDP (or may have come back
     %% since), and send_msg routes dead peers over TCP, so skipping
-    %% them would silently drop mutations. A connect to a truly
-    %% dead peer fails fast (1s timeout) and is ignored.
+    %% them would silently drop mutations. A truly dead peer is
+    %% connect-backoff limited (see connect_and_send), so this
+    %% fold never blocks on it for long.
     S2 = lists:foldl(fun(P, Acc) ->
                              {_, Acc2} = send_msg(Acc, P, {kv_op, Op}),
                              Acc2
@@ -184,6 +194,15 @@ handle_cast({tcp_msg, Term, PeerIp}, S) ->
     {noreply, handle_tcp_msg(Term, PeerIp, S)};
 handle_cast(_Msg, S) -> {noreply, S}.
 
+handle_info(join_tick, S) ->
+    S2 = lists:foldl(
+           fun(P, Acc) ->
+                   {_, Acc2} = send_msg(Acc, P, {join, S#state.node_id,
+                                                 S#state.tcp_port,
+                                                 S#state.gossip_port}),
+                   Acc2
+           end, S, maps:values(S#state.peers)),
+    {noreply, S2};
 handle_info(ping_tick, S) ->
     S2 = maybe_ping(S),
     erlang:send_after(?PING_INTERVAL_MS, self(), ping_tick),
@@ -466,18 +485,42 @@ send_tcp(S, Ip, Port, Term) ->
     end.
 
 connect_and_send(S, Key, Ip, Port, Bin) ->
-    case gen_tcp:connect(Ip, Port, [binary, {packet, 4}, {active, false}],
-                         ?TCP_CONNECT_TIMEOUT_MS) of
-        {ok, Sock} ->
-            case gen_tcp:send(Sock, Bin) of
-                ok -> {ok, S#state{conns = maps:put(Key, Sock, S#state.conns)}};
+    Now = erlang:monotonic_time(millisecond),
+    case maps:find(Key, S#state.connect_backoff) of
+        {ok, {NextTry, _Failures}} when Now < NextTry ->
+            %% Dead peer, still backing off: drop this message
+            %% (anti-entropy converges the peer later) instead of
+            %% blocking the gossip server on another connect.
+            {{error, connect_backoff}, S};
+        _ ->
+            Opts = [binary, {packet, 4}, {active, false},
+                    {send_timeout, ?TCP_SEND_TIMEOUT_MS},
+                    {send_timeout_close, true}],
+            case gen_tcp:connect(Ip, Port, Opts, ?TCP_CONNECT_TIMEOUT_MS) of
+                {ok, Sock} ->
+                    S1 = S#state{connect_backoff =
+                                     maps:remove(Key, S#state.connect_backoff)},
+                    case gen_tcp:send(Sock, Bin) of
+                        ok -> {ok, S1#state{conns = maps:put(Key, Sock, S1#state.conns)}};
+                        {error, Reason} ->
+                            catch gen_tcp:close(Sock),
+                            {{error, Reason}, note_connect_failure(S1, Key)}
+                    end;
                 {error, Reason} ->
-                    catch gen_tcp:close(Sock),
-                    {{error, Reason}, S}
-            end;
-        {error, Reason} ->
-            {{error, Reason}, S}
+                    {{error, Reason}, note_connect_failure(S, Key)}
+            end
     end.
+
+note_connect_failure(S, Key) ->
+    Failures = case maps:find(Key, S#state.connect_backoff) of
+                   {ok, {_NextTry, F}} -> F + 1;
+                   error -> 1
+               end,
+    Backoff = min(?CONNECT_BACKOFF_MAX_MS,
+                  ?CONNECT_BACKOFF_MIN_MS bsl min(Failures - 1, 5)),
+    NextTry = erlang:monotonic_time(millisecond) + Backoff,
+    S#state{connect_backoff =
+                maps:put(Key, {NextTry, Failures}, S#state.connect_backoff)}.
 
 %% ------------------------------------------------------------------
 %% TCP gossip listener
@@ -486,7 +529,8 @@ connect_and_send(S, Key, Ip, Port, Bin) ->
 accept_tcp(Listen, Server) ->
     case gen_tcp:accept(Listen) of
         {ok, Sock} ->
-            spawn(fun() -> tcp_reader(Sock, Server) end),
+            Reader = spawn(fun() -> tcp_reader(Sock, Server) end),
+            _ = gen_tcp:controlling_process(Sock, Reader),
             accept_tcp(Listen, Server);
         {error, closed} ->
             exit(normal);
@@ -495,16 +539,23 @@ accept_tcp(Listen, Server) ->
             accept_tcp(Listen, Server)
     end.
 
+%% Resolve the peer address ONCE: peername per message could
+%% crash the reader ({error, einval} after the peer closed) and
+%% was pointless work on every frame.
 tcp_reader(Sock, Server) ->
+    case inet:peername(Sock) of
+        {ok, {PeerIp, _}} -> tcp_reader_loop(Sock, Server, PeerIp);
+        {error, _} -> catch gen_tcp:close(Sock), ok
+    end.
+
+tcp_reader_loop(Sock, Server, PeerIp) ->
     case gen_tcp:recv(Sock, 0) of
         {ok, Bin} ->
             case (catch binary_to_term(Bin)) of
                 {'EXIT', _} -> ok;
-                Term ->
-                    {ok, {PeerIp, _}} = inet:peername(Sock),
-                    gen_server:cast(Server, {tcp_msg, Term, PeerIp})
+                Term -> gen_server:cast(Server, {tcp_msg, Term, PeerIp})
             end,
-            tcp_reader(Sock, Server);
+            tcp_reader_loop(Sock, Server, PeerIp);
         _ ->
             catch gen_tcp:close(Sock),
             ok

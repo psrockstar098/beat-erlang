@@ -1,27 +1,44 @@
 %% @doc TCP (or TLS) listener + acceptor pool.
 %%
 %% Listens on 0.0.0.0:<port>, prints exactly
-%% "listening on 0.0.0.0:<port>" when ready, and runs a small pool
-%% of acceptor processes. Each accepted socket is handed to a
+%% "listening on 0.0.0.0:<port>" when ready, and runs a pool of
+%% acceptor processes. Each accepted socket is handed to a
 %% beat_conn actor under beat_conn_sup.
 %%
 %% The acceptor processes are spawn_link'd and the gen_server traps
-%% exits: a dead acceptor is replaced in place instead of taking
-%% the whole listener down.
+%% exits: a dead acceptor is replaced in place (same index)
+%% instead of taking the whole listener down.
+%%
+%% Pool size: every handoff is a synchronous supervisor
+%% start_child, so an acceptor is NOT parked in accept() while it
+%% hands off. With only ~16 acceptors a connect burst can leave
+%% zero processes accepting, the listen queue fills, SYNs drop and
+%% clients time out on retransmit backoff (seen in CI). 64
+%% acceptors, each pinned to its own conn-supervisor shard by
+%% index, keep the queue draining through the burst. Idle
+%% acceptors cost one blocked process each — nothing.
+%%
+%% TLS: acceptors do transport_accept only. The ssl handshake
+%% runs in the connection actor with a timeout, so stalled
+%% clients cannot deadlock the listener.
 -module(beat_acceptor).
 -behaviour(gen_server).
 
 -export([start_link/3]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
-%% Ranch-style acceptor pool: enough acceptors that connect
-%% bursts never serialise on one process (ranch defaults to 10).
--define(ACCEPTORS, max(10, min(64, erlang:system_info(schedulers_online) * 4))).
+-define(ACCEPTORS, 64).
+%% Longest legal line: "ADDSET " + 256 + " " + 256 + CRLF = 522.
+%% packet_size alone does not bound line packets (the driver
+%% chunks instead); beat_conn enforces the cap. Kept as a hint
+%% for OTP versions that do enforce it.
+-define(PACKET_SIZE, 2048).
 
 -record(state, {listen :: port() | ssl:sslsocket(),
                 transport :: gen_tcp | ssl,
+                ssl_opts :: list() | undefined,
                 port :: pos_integer(),
-                acceptors :: [pid()]}).
+                acceptors :: [{pid(), pos_integer()}]}).
 
 start_link(Port, DataDir, Tls) ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, {Port, DataDir, Tls}, []).
@@ -29,27 +46,36 @@ start_link(Port, DataDir, Tls) ->
 init({Port, DataDir, Tls}) ->
     process_flag(trap_exit, true),
     Transport = case Tls of true -> ssl; false -> gen_tcp end,
-    case listen(Transport, Port, DataDir) of
+    SslOpts = case Tls of
+                  true -> beat_tls:ssl_options(DataDir);
+                  false -> undefined
+              end,
+    case listen(Transport, Port, SslOpts) of
         {ok, Listen} ->
             io:format("listening on 0.0.0.0:~p~n", [Port]),
-            Acceptors = [spawn_link(fun() -> accept_loop(Listen, Transport) end)
-                         || _ <- lists:seq(1, ?ACCEPTORS)],
+            Acceptors = [{spawn_acceptor(Listen, Transport, SslOpts, I), I}
+                         || I <- lists:seq(1, ?ACCEPTORS)],
             {ok, #state{listen = Listen, transport = Transport,
-                        port = Port, acceptors = Acceptors}};
+                        ssl_opts = SslOpts, port = Port,
+                        acceptors = Acceptors}};
         {error, Reason} ->
             {stop, {listen_failed, Reason}}
     end.
 
+spawn_acceptor(Listen, Transport, SslOpts, Idx) ->
+    spawn_link(fun() -> accept_loop(Listen, Transport, SslOpts, Idx) end).
+
 handle_call(_Req, _From, S) -> {reply, ok, S}.
 handle_cast(_Msg, S) -> {noreply, S}.
 
-handle_info({'EXIT', Pid, _Reason}, #state{listen = Listen, transport = Transport,
-                                           acceptors = Acc} = S) ->
-    case lists:member(Pid, Acc) of
-        true ->
+handle_info({'EXIT', Pid, _Reason},
+            #state{listen = Listen, transport = Transport,
+                   ssl_opts = SslOpts, acceptors = Acc} = S) ->
+    case lists:keyfind(Pid, 1, Acc) of
+        {Pid, Idx} ->
             %% Replace a dead acceptor; the listener stays up.
-            New = spawn_link(fun() -> accept_loop(Listen, Transport) end),
-            {noreply, S#state{acceptors = [New | Acc -- [Pid]]}};
+            New = spawn_acceptor(Listen, Transport, SslOpts, Idx),
+            {noreply, S#state{acceptors = [{New, Idx} | lists:keydelete(Pid, 1, Acc)]}};
         false ->
             {noreply, S}
     end;
@@ -63,61 +89,77 @@ terminate(_Reason, #state{listen = Listen, transport = Transport}) ->
 %% Listener
 %% ------------------------------------------------------------------
 
-listen(gen_tcp, Port, _DataDir) ->
+listen(gen_tcp, Port, _SslOpts) ->
     gen_tcp:listen(Port, [binary,
                          {packet, line},
+                         {packet_size, ?PACKET_SIZE},
                          {active, false},
                          {reuseaddr, true},
                          {backlog, 65535},
                          {buffer, 2048},
                          {nodelay, true}]);
-listen(ssl, Port, DataDir) ->
-    SSLOpts = beat_tls:ssl_options(DataDir),
+listen(ssl, Port, SslOpts) ->
     ssl:listen(Port, [binary,
                       {packet, line},
+                      {packet_size, ?PACKET_SIZE},
                       {active, false},
                       {reuseaddr, true},
                       {backlog, 65535},
-                         {buffer, 2048},
-                      {nodelay, true} | SSLOpts]).
+                      {buffer, 2048},
+                      {nodelay, true} | SslOpts]).
 
 %% ------------------------------------------------------------------
 %% Accept loop
 %% ------------------------------------------------------------------
 
-accept_loop(Listen, gen_tcp) ->
+accept_loop(Listen, gen_tcp, _SslOpts, Idx) ->
     case gen_tcp:accept(Listen) of
         {ok, Socket} ->
-            handoff(Socket, gen_tcp),
-            accept_loop(Listen, gen_tcp);
+            handoff(Socket, gen_tcp, Idx),
+            accept_loop(Listen, gen_tcp, undefined, Idx);
         {error, closed} ->
             exit(normal);
         {error, _Reason} ->
             timer:sleep(100),
-            accept_loop(Listen, gen_tcp)
+            accept_loop(Listen, gen_tcp, undefined, Idx)
     end;
-accept_loop(Listen, ssl) ->
+accept_loop(Listen, ssl, SslOpts, Idx) ->
     case ssl:transport_accept(Listen) of
         {ok, Socket} ->
-            case ssl:handshake(Socket) of
-                {ok, SSLSocket} ->
-                    handoff(SSLSocket, ssl);
-                {error, _Reason} ->
-                    ssl:close(Socket)
-            end,
-            accept_loop(Listen, ssl);
+            %% Handshake happens in beat_conn (with timeout), not
+            %% here: a stalled client must not park an acceptor.
+            handoff(Socket, {ssl, SslOpts}, Idx),
+            accept_loop(Listen, ssl, SslOpts, Idx);
         {error, closed} ->
             exit(normal);
         {error, _Reason} ->
             timer:sleep(100),
-            accept_loop(Listen, ssl)
+            accept_loop(Listen, ssl, SslOpts, Idx)
     end.
 
-handoff(Socket, Transport) ->
-    case beat_conn_sup:start_conn(Socket, Transport) of
+handoff(Socket, Transport, Idx) ->
+    case beat_conn_sup:start_conn(Socket, Transport, Idx) of
         {ok, Pid} ->
-            ok = Transport:controlling_process(Socket, Pid),
-            gen_server:cast(Pid, go);
+            %% transport_accept returns an sslsocket even before
+            %% the handshake, so ownership/close go through ssl:
+            %% for TLS, gen_tcp: for plain.
+            Ctrl = case Transport of
+                       gen_tcp -> gen_tcp;
+                       {ssl, _} -> ssl
+                   end,
+            case Ctrl:controlling_process(Socket, Pid) of
+                ok ->
+                    gen_server:cast(Pid, go);
+                {error, _Reason} ->
+                    %% Conn died or socket already gone: clean up
+                    %% both sides, never crash the acceptor.
+                    catch Ctrl:close(Socket),
+                    exit(Pid, shutdown)
+            end;
         {error, _Reason} ->
-            catch Transport:close(Socket)
+            Ctrl = case Transport of
+                       gen_tcp -> gen_tcp;
+                       {ssl, _} -> ssl
+                   end,
+            catch Ctrl:close(Socket)
     end.

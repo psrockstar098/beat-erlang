@@ -15,7 +15,11 @@ TLS=0
 i=0
 while [ "$i" -lt "${#ARGS[@]}" ]; do
   case "${ARGS[$i]}" in
-    --data-dir) DATA_DIR="${ARGS[$((i+1))]}"; i=$((i+2));;
+    --data-dir)
+      # Trailing --data-dir with no value must not crash set -u;
+      # beat_main reports the bad argument properly.
+      if [ $((i+1)) -lt "${#ARGS[@]}" ]; then DATA_DIR="${ARGS[$((i+1))]}"; fi
+      i=$((i+2));;
     --tls) TLS=1; i=$((i+1));;
     *) i=$((i+1));;
   esac
@@ -53,7 +57,11 @@ fi
 
 # VM flags a production Erlang service would run with: process and
 # port headroom for 200k+ connections (defaults 262144/65536 cap
-# the ramp before the server does), async thread pool for file IO.
-exec erl -noshell -pa ebin +P 524288 +Q 1048576 +A 64 \
+# the ramp before the server does). +IOt/+IOp: IO + poll threads
+# for socket churn (default +IOt 1 serialises accept/connect
+# handling). No +A async pool: WAL file IO is raw mode, which
+# runs in the calling process and never touches the async pool.
+# (+IOp needs OTP 25+; CI runs ubuntu-24.04 apt Erlang, OTP 26.)
+exec erl -noshell -pa ebin +P 524288 +Q 1048576 +IOt 4 +IOp 4 \
   -eval 'beat_main:main(init:get_plain_arguments()).' \
   -extra "${ARGS[@]}"

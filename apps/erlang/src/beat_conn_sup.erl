@@ -11,14 +11,16 @@
 %% dropped, and clients time out on retransmit backoff (seen in
 %% CI: 11 of the first 500 connects timed out, ramp aborted at
 %% 489 held). Sixteen shard supervisors let handoffs run in
-%% parallel; each acceptor sticks to one shard via phash2(self()).
+%% parallel. 64 shards, one per acceptor index (deterministic:
+%% phash2(self()) left ~1/3 of shards unused and doubled up on
+%% others, re-serialising part of the burst).
 -module(beat_conn_sup).
 -behaviour(supervisor).
 
--export([start_link/0, start_link_shard/1, start_conn/2]).
+-export([start_link/0, start_link_shard/1, start_conn/3]).
 -export([init/1]).
 
--define(SHARDS, 16).
+-define(SHARDS, 64).
 
 start_link() ->
     supervisor:start_link({local, ?MODULE}, ?MODULE, top).
@@ -26,8 +28,10 @@ start_link() ->
 start_link_shard(I) ->
     supervisor:start_link({local, shard_name(I)}, ?MODULE, shard).
 
-start_conn(Socket, Transport) ->
-    Shard = shard_name(erlang:phash2(self(), ?SHARDS) + 1),
+%% Acceptor Idx (1..64) always hands off through its own shard,
+%% so no two acceptors ever queue on the same supervisor.
+start_conn(Socket, Transport, AcceptorIdx) ->
+    Shard = shard_name((AcceptorIdx - 1) rem ?SHARDS + 1),
     supervisor:start_child(Shard, [Socket, Transport]).
 
 shard_name(I) ->

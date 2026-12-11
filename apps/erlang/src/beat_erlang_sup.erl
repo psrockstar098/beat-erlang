@@ -1,9 +1,12 @@
 %% @doc Top supervisor: one_for_one.
-%% Children (start order matters: kv first, gossip last):
+%% Children (start order matters):
 %%   beat_kv        - ETS store + WAL + snapshots
 %%   beat_conn_sup  - simple_one_for_one supervisor for connections
-%%   beat_acceptor  - TCP/TLS listener + acceptor pool
 %%   beat_gossip    - SWIM-lite UDP gossip + replication
+%%   beat_acceptor  - TCP/TLS listener + acceptor pool (LAST: no
+%%                    client write is accepted before gossip is up
+%%                    to broadcast it, and the join state dump can
+%%                    land before the first read is served)
 -module(beat_erlang_sup).
 -behaviour(supervisor).
 
@@ -35,7 +38,7 @@ init([]) ->
                start => {beat_gossip, start_link, [Port, DataDir, Peers]},
                restart => permanent, shutdown => 5000,
                type => worker, modules => [beat_gossip]},
-    {ok, {SupFlags, [Kv, ConnSup, Acceptor, Gossip]}}.
+    {ok, {SupFlags, [Kv, ConnSup, Gossip, Acceptor]}}.
 
 app_env(Key, Default) ->
     case application:get_env(beat_erlang, Key) of

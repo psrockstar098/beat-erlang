@@ -6,10 +6,11 @@
 %%     read_concurrency + write_concurrency.
 %%   * Mutations route by phash2(Key) to one of N writer shards
 %%     (beat_kv_shard), each a gen_server serialising its keys and
-%%     group-committing the WAL: one disk_log:sync per batch,
-%%     replies only after the sync. Same durability guarantee as
-%%     the Zig side (acknowledged writes survive SIGKILL; sync is
-%%     batched, not per-write).
+%%     group-committing its OWN raw WAL file: one file:write per
+%%     batch, replies only after the write reaches the kernel,
+%%     fdatasync batched ~2ms behind on a background process.
+%%     That is exactly the Zig side's durability point
+%%     (zig/src/wal.zig) — no stronger, no weaker.
 %%   * This coordinator process owns the ETS table, WAL
 %%     open/replay, shard startup, and snapshots. A snapshot pauses
 %%     every shard (flush + queue), dumps ETS, rotates the WAL,
@@ -27,11 +28,12 @@
 %%   {counter, Key} -> GCounter map       (INCR, beat_crdt)
 %%   {orset, Key}   -> {Adds, Removes}    (ADDSET, beat_crdt)
 %%
-%% WAL entries (disk_log terms, replayed in order on start):
+%% WAL entries (framed terms in per-shard wal-<I>.log files,
+%% replayed on start; every term idempotent under re-replay over
+%% a snapshot that already contains it):
 %%   {set, Key, Value}
 %%   {del, Key}
-%%   {incr, Key, NodeId, Delta}
-%%   {counter, Key, MergedMap}            (remote counter merge)
+%%   {counter, Key, MergedMap}            (INCR + remote merge)
 %%   {addset, Key, Member, Tag}
 %%   {orset, Key, MergedAdds, MergedRemoves} (remote OR-Set merge)
 -module(beat_kv).
@@ -43,12 +45,10 @@
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -define(TABLE, beat_kv_store).
--define(LOG, beat_wal).
 -define(SNAPSHOT_INTERVAL_MS, 60000).
 -define(DEFAULT_SHARDS, 32).
 
 -record(state, {data_dir :: string(),
-                log_file :: string(),
                 snap_file :: string(),
                 node_id :: binary(),
                 shards :: [pid()]}).
@@ -123,18 +123,26 @@ init(DataDir) ->
     persistent_term:put(beat_kv_node_id, NodeId),
     _ = ets:new(?TABLE, [named_table, public, set,
                          {read_concurrency, true},
-                         {write_concurrency, true}]),
-    LogFile = filename:join(DataDir, "wal.log"),
+                         {write_concurrency, true},
+                         {decentralized_counters, true}]),
     SnapFile = filename:join(DataDir, "snapshot.term"),
     ok = load_snapshot(SnapFile),
-    ok = open_log(LogFile),
-    ok = replay_log(),
     N = application:get_env(beat_erlang, kv_shards, ?DEFAULT_SHARDS),
+    %% Replay every shard WAL. A key always routes to the same
+    %% shard, so per-file order is the only order that matters and
+    %% files can replay in any sequence. (Changing kv_shards
+    %% across restarts on existing data is unsupported.)
+    lists:foreach(
+      fun(I) -> ok = beat_kv_shard:replay_file(
+                       beat_kv_shard:wal_file(DataDir, I),
+                       fun apply_replay/1)
+      end, lists:seq(1, N)),
     persistent_term:put(beat_kv_shards, N),
-    Shards = [begin {ok, Pid} = beat_kv_shard:start_link(I, NodeId), Pid end
+    Shards = [begin {ok, Pid} = beat_kv_shard:start_link(I, NodeId, DataDir),
+                    Pid end
               || I <- lists:seq(1, N)],
     erlang:send_after(?SNAPSHOT_INTERVAL_MS, self(), snapshot),
-    {ok, #state{data_dir = DataDir, log_file = LogFile,
+    {ok, #state{data_dir = DataDir,
                 snap_file = SnapFile, node_id = NodeId, shards = Shards}}.
 
 handle_call(snapshot, _From, S) ->
@@ -151,11 +159,9 @@ handle_info(snapshot, S) ->
 handle_info(_Info, S) -> {noreply, S}.
 
 terminate(_Reason, #state{shards = Shards}) ->
-    %% Stop writers first (each flushes its batch on terminate),
-    %% then close the WAL they were appending to.
+    %% Stop writers (each flushes its batch, datasyncs and closes
+    %% its own WAL file on terminate).
     lists:foreach(fun(Pid) -> catch gen_server:stop(Pid) end, Shards),
-    catch disk_log:sync(?LOG),
-    catch disk_log:close(?LOG),
     ok.
 
 %% ------------------------------------------------------------------
@@ -168,61 +174,41 @@ do_snapshot(S) ->
     lists:foreach(fun(Name) -> ok = gen_server:call(Name, pause, infinity) end,
                   ShardNames),
     try
-        Kv = [{K, V} || {{kv, K}, V} <- ets:tab2list(?TABLE)],
-        Counters = [{K, M} || {{counter, K}, M} <- ets:tab2list(?TABLE)],
-        OrSets = [{K, St} || {{orset, K}, St} <- ets:tab2list(?TABLE)],
+        %% One pass over ETS, not three tab2list scans.
+        {Kv, Counters, OrSets} =
+            ets:foldl(fun({{kv, K}, V}, {A, B, C}) -> {[{K, V} | A], B, C};
+                         ({{counter, K}, M}, {A, B, C}) -> {A, [{K, M} | B], C};
+                         ({{orset, K}, St}, {A, B, C}) -> {A, B, [{K, St} | C]}
+                      end, {[], [], []}, ?TABLE),
         Term = #{kv => Kv, counters => Counters, orsets => OrSets},
         Tmp = S#state.snap_file ++ ".tmp",
-        ok = file:write_file(Tmp, term_to_binary(Term)),
+        {ok, Fd} = file:open(Tmp, [write, raw, binary]),
+        ok = file:write(Fd, term_to_binary(Term)),
+        %% Sync BEFORE rename: a power loss must not leave a
+        %% renamed-but-empty snapshot with the WALs rotated away.
+        ok = file:sync(Fd),
+        ok = file:close(Fd),
         ok = file:rename(Tmp, S#state.snap_file),
-        %% Snapshot now holds everything: rotate the WAL away.
-        ok = disk_log:sync(?LOG),
-        ok = disk_log:close(?LOG),
-        _ = file:delete(S#state.log_file),
-        ok = open_log(S#state.log_file),
+        %% Snapshot now holds everything: rotate every shard WAL.
+        %% A crash before rotation replays the old WALs over the
+        %% snapshot — safe, every WAL term is idempotent.
+        lists:foreach(
+          fun(Name) -> ok = gen_server:call(Name, rotate_wal, infinity) end,
+          ShardNames),
         ok
     after
         lists:foreach(fun(Name) -> gen_server:cast(Name, resume) end, ShardNames)
     end.
 
 build_dump() ->
-    Kv = [{set, K, V} || {{kv, K}, V} <- ets:tab2list(?TABLE)],
-    Counters = [{counter, K, M} || {{counter, K}, M} <- ets:tab2list(?TABLE)],
-    OrSets = [{orset, K, A, R} || {{orset, K}, {A, R}} <- ets:tab2list(?TABLE)],
-    Kv ++ Counters ++ OrSets.
+    ets:foldl(fun({{kv, K}, V}, Acc) -> [{set, K, V} | Acc];
+                 ({{counter, K}, M}, Acc) -> [{counter, K, M} | Acc];
+                 ({{orset, K}, {A, R}}, Acc) -> [{orset, K, A, R} | Acc]
+              end, [], ?TABLE).
 
 %% ------------------------------------------------------------------
-%% WAL open / replay / snapshot load (startup only, single-threaded)
+%% WAL replay / snapshot load (startup only, single-threaded)
 %% ------------------------------------------------------------------
-
-open_log(LogFile) ->
-    %% After an unclean shutdown (SIGKILL) the log needs repair:
-    %% disk_log:open then returns {repaired, Log, Recovered,
-    %% BadBytes} instead of {ok, Log}. Both are a working log.
-    case disk_log:open([{name, ?LOG},
-                        {file, LogFile},
-                        {type, halt},
-                        {format, internal},
-                        {repair, true}]) of
-        {ok, _Log} -> ok;
-        {repaired, _Log, _Recovered, _BadBytes} -> ok;
-        {error, Reason} -> error({wal_open_failed, Reason})
-    end.
-
-replay_log() ->
-    replay_chunk(start).
-
-replay_chunk(Cont) ->
-    case disk_log:chunk(?LOG, Cont) of
-        eof -> ok;
-        {error, Reason} -> error({wal_replay_failed, Reason});
-        {NewCont, Terms} ->
-            lists:foreach(fun apply_replay/1, Terms),
-            replay_chunk(NewCont);
-        {NewCont, Terms, _BadBytes} ->
-            lists:foreach(fun apply_replay/1, Terms),
-            replay_chunk(NewCont)
-    end.
 
 apply_replay({set, Key, Value}) ->
     ets:insert(?TABLE, {{kv, Key}, Value});
@@ -345,8 +331,8 @@ snapshot_restore_test() ->
     _ = os:cmd("rm -rf " ++ Dir).
 
 %% Kill -9 equivalent for the store process: no terminate/2, no
-%% disk_log:close. The next start must repair the WAL and still
-%% recover every logged op (this is the SIGKILL-restart path).
+%% WAL close. The next start must replay the shard WALs (torn
+%% tail ignored) and recover every logged op.
 wal_repair_after_kill_test() ->
     Dir = tmpdir("wal-kill"),
     {ok, Pid} = start_link(Dir),

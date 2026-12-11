@@ -29,11 +29,16 @@ Flags: `--port`, `--data-dir`, `--peers h:p,...` (gossip UDP = TCP port +
 
 ## How it works
 
-- Reads go straight to ETS. Writes go to 32 writer shards (by key hash)
-  that group-commit: append to `disk_log` WAL, one sync per batch, apply,
-  reply. State survives `kill -9`; snapshots every 60 s rotate the WAL.
-- One process per connection under a `simple_one_for_one` supervisor;
-  crashed connections are not restarted, everyone else keeps serving.
+- Reads go straight to ETS. Writes go to 32 writer shards (by key hash),
+  each with its own raw WAL file, group-committed: one `file:write` per
+  batch reaches the kernel before any reply, `fdatasync` batches ~2 ms
+  behind on a background process — the same durability point as the Zig
+  side. State survives `kill -9`; snapshots every 60 s rotate the WALs.
+- One process per connection under sharded `simple_one_for_one`
+  supervisors (64 acceptor/shard pairs); crashed connections are not
+  restarted, everyone else keeps serving. Idle connections hibernate
+  after 5 s. TLS handshakes run in the connection actor with a timeout,
+  so stalled clients cannot block the listener.
 - Replication: gossip broadcast to peers (SWIM-lite liveness, anti-entropy
   sync every 5 s). UDP primary, TCP fallback where UDP is blocked.
 - mTLS: `--tls` generates a self-signed CA + server/client certs into

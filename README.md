@@ -55,7 +55,7 @@ runs) — compare within one run only. History, including bad runs:
 |---|---|---|
 | Actors + supervision | Hand-built; VM variant = WASM actors | Built-in OTP |
 | Multi-core | SO_REUSEPORT reactors, key-sharded store, work-stealing | Built-in schedulers |
-| Storage | WAL (group commit) + snapshots + RocksDB LSM | WAL (`disk_log`, group commit) + snapshots + ETS |
+| Storage | WAL (group commit) + snapshots + RocksDB LSM | per-shard WAL files (group commit) + snapshots + ETS |
 | Replication | Gossip (SWIM-lite), CRDTs (G-Counter, OR-Set) | Gossip, CRDTs |
 | mTLS | OpenSSL 3.0, tested live | OTP `ssl`, tested live |
 | SIMD | `@Vector` hash, OpenSSL SHA-256 (asm) | — |
