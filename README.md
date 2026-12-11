@@ -11,27 +11,28 @@ snapshots, gossip replication on both sides.
 
 ## Results — CI connection ramp (2026-12-11)
 
-Run [48768627727](https://github.com/psrockstar098/beat-erlang/actions/runs/48768627727)
-(commit `42670b9`): mixed workload, 5 s per level, connections
-cumulative, both sides identical parameters. Both held every level.
+Run [48771821914](https://github.com/psrockstar098/beat-erlang/actions/runs/48771821914)
+(commit `4e2cf5f`, AI Studio/Gemini 4 Hydrogen review applied):
+mixed workload, 5 s per level, connections cumulative, both sides
+identical parameters. Both held every level.
 
 | Held | Zig ops/s | Zig p99 | Zig RSS | Zig errors | Erlang ops/s | Erlang p99 | Erlang RSS | Erlang errors |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1000 | 42241.3 | 34.491 ms | 20.8 MB | 0 | 8152.9 | 291.302 ms | 84.2 MB | 0 |
-| 5000 | 41031.0 | 178.507 ms | 61.2 MB | 0 | 4359.8 | 2074.629 ms | 140.6 MB | 0 |
-| 10000 | 40933.1 | 367.417 ms | 97.9 MB | 0 | 6835.9 | 4392.661 ms | 189.6 MB | 0 |
-| 20000 | 39659.7 | 745.344 ms | 172.2 MB | 0 | 2787.9 | 5233.537 ms | 890.8 MB | 13905 |
+| 1000 | 77818.6 | 19.55 ms | 23.2 MB | 0 | 6614.6 | 416.385 ms | 78.7 MB | 0 |
+| 5000 | 62556.8 | 96.767 ms | 62.2 MB | 0 | 3591.4 | 2532.71 ms | 128.8 MB | 0 |
+| 10000 | 61401.6 | 237.373 ms | 106.0 MB | 0 | 4422.6 | 4822.131 ms | 439.6 MB | 4653 |
+| 20000 | 58921.2 | 509.293 ms | 185.7 MB | 0 | 3727.1 | 4890.077 ms | 1235.8 MB | 14973 |
 
-Zig throughput is flat (~40-42k ops/s) with 0 errors at every level;
-Erlang held 20,000 connections but broke under load there (13,905
-measure errors, server-limited). The previous ramp run measured
-~51k Zig ops/s; both sides moved down together this run, so the
-difference is runner variance, not a code change either way.
-Earlier: the first Zig build lost badly (1841.3 mixed ops/s at 1000 connections, local VM); after
-optimization (epoll event loop, WAL group commit, ReleaseFast) it
-reached 13177.2 vs Erlang 4590.0 locally, and 42633 vs 17039.7
-ops/s in CI at fixed 1000 connections (run
-[48757413507](https://github.com/psrockstar098/beat-erlang/actions/runs/48757413507)).
+Zig: 0 errors at every level. The jump from the previous ramp
+(42,241 -> 77,819 ops/s at 1000; 39,660 -> 58,921 at 20,000, run
+[48768627727](https://github.com/psrockstar098/beat-erlang/actions/runs/48768627727))
+is the WAL fix: `append` no longer fdatasyncs mid-batch (was every
+128 records, a ~51k ops/s ceiling); sync is coalesced on the same
+2 ms window, write-before-reply unchanged. Erlang did not move up
+with it, so this is not a fast runner. Erlang broke under load at
+10,000+ (server-limited errors). Earlier: the first Zig build lost
+badly (1841.3 mixed ops/s at 1000 connections, local VM); after
+optimization it reached 13177.2 vs Erlang 4590.0 locally.
 Kill-test recovery: Zig 204.8 ms, Erlang 507.9 ms, data survived
 both. Full result files in `bench/results/`.
 
