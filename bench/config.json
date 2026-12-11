@@ -15,7 +15,7 @@
   },
   "erlang": {
     "binary": "apps/erlang/run.sh",
-    "command": "ERL_FLAGS=\"+Q 1048576\" bash {root}/apps/erlang/run.sh --port {port} --data-dir {data_dir}",
+    "command": "ERL_FLAGS=\"+P 2097152 +Q 2097152\" bash {root}/apps/erlang/run.sh --port {port} --data-dir {data_dir}",
     "missing_message": "erlang server not available"
   },
   "notes": "Paths are repo-relative and resolved from the checkout root, so the same config works on this VM and GitHub Actions. The C++ harness (bench/bench.cpp, via bench/run.sh) runs one impl at a time (sequentially) so impls never fight over a port. The default ports above are only used when run mode is invoked without an explicit --port.",

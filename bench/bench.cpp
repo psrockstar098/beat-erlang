@@ -1387,6 +1387,14 @@ int make_client_socket(const ClientOptions& opts, long attempt_index,
   }
   int one = 1;
   ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  // Small client socket buffers (kernel doubles these): at 500k
+  // connections the client holds as many sockets as the server,
+  // and autotuned buffers waste kernel memory / trip tcp_mem
+  // pressure. Replies are tiny and pipeline depth is 1, so 4 KiB
+  // costs nothing measurable. Same for every impl.
+  int buf = 4096;
+  ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
+  ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
   if (!opts.source_ips.empty()) {
     const std::string& ip =
         opts.source_ips[(size_t)(attempt_index %
@@ -1660,13 +1668,22 @@ void measure_worker(std::vector<Conn*> partition, MeasureShared& shared,
 
   std::vector<epoll_event> events(4096);
   char buf[65536];
+  double last_awaiting_scan = 0;
+  long awaiting_cached = 1;
   while (alive_conns > 0) {
     double now = now_s();
     if (now >= shared.drain_deadline) break;
-    long awaiting = 0;
-    for (Conn* conn : partition)
-      if (!conn->dead) awaiting += (long)conn->awaiting();
-    if (now >= shared.deadline && awaiting == 0) break;
+    // Scanning every partition conn to count awaiting replies is
+    // O(n) per epoll loop — at 500k conns that burns client CPU
+    // that should be generating load. Rescan at most every 50 ms;
+    // the deadline/drain semantics are unchanged within 50 ms.
+    if (now >= shared.deadline || now - last_awaiting_scan >= 0.05) {
+      awaiting_cached = 0;
+      for (Conn* conn : partition)
+        if (!conn->dead) awaiting_cached += (long)conn->awaiting();
+      last_awaiting_scan = now;
+    }
+    if (now >= shared.deadline && awaiting_cached == 0) break;
 
     int timeout_ms = (int)(std::min(0.1, std::max(0.0, shared.drain_deadline - now)) * 1000);
     int n = ::epoll_wait(ep, events.data(), (int)events.size(), timeout_ms);

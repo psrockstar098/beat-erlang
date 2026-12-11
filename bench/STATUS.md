@@ -4,6 +4,23 @@ Newest first. Bad runs stay listed; that is the point. Compare numbers
 within one run only — CI runner variance is 20–40% between runs.
 Full JSON/markdown per run: `bench/results/` and CI artifacts.
 
+## 2026-12-11 — 500k attempt wired into CI (results pending)
+
+Goal ladder: 500k → 1M → 5M → 10M. Step one runs on the free
+4-vCPU/16GB runner. Caps found: fd hard limit 208,192 (harness
+already re-execs under `sudo prlimit` to raise it), and a connect
+cliff above ~50k (run 48838924699: 50k connects in 0.7 s, next
+50k ~35 s, next 100k ~255 s, same for every impl — kernel/client,
+not server). `bench/tune.sh` now best-effort raises somaxconn,
+SYN/netdev backlogs, conntrack max, tcp_mem thresholds, file-max,
+TIME_WAIT buckets and the ephemeral range, logging before/after
+to `bench/results/ci-env.txt`. Client sockets get 4 KiB buffers.
+After the main 50k/100k/200k compare, CI runs separate 500k
+single-impl ramps (zig-multi first, then VM/single/Erlang while
+the 45-min job budget allows), logged to
+`bench/results/500k-<label>.log/.json`. No 500k number is claimed
+until a run artifact shows held/errors.
+
 ## 2026-12-11 — run 48838924699 (commit `879f372`) ✅
 
 All four held 200k, 0 errors at every level. Erlang fixed (AI Studio
