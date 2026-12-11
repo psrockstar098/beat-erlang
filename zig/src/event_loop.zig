@@ -86,8 +86,8 @@ const read_pause_bytes = 64 * 1024;
 const read_resume_bytes = 16 * 1024;
 /// Reply slab retained-capacity caps (see reply_slab below): a
 /// freak round must not pin its peak slab for the process life.
-const max_slab_retained_bytes = 4 * 1024 * 1024;
-const max_slab_retained_segs = 16384;
+const max_slab_retained_bytes = 512 * 1024;
+const max_slab_retained_segs = 4096;
 const scratch_len = 32 * 1024;
 /// Idle connections hold no heap I/O buffers: drained in/out buffers
 /// go back to this bounded pool and are re-obtained on next use, so
@@ -97,7 +97,7 @@ const max_pooled_bufs = 4096;
 const max_pooled_buf_bytes = 16 * 1024;
 /// Total pooled capacity retained per reactor. Count x per-buffer
 /// caps alone allowed 4096 x 128 KiB = 512 MiB idle retained.
-const max_pooled_bytes = 8 * 1024 * 1024;
+const max_pooled_bytes = 2 * 1024 * 1024;
 
 const chunk_slots = 4096;
 const no_buf: u32 = std.math.maxInt(u32);
@@ -241,7 +241,7 @@ pub const Cluster = struct {
     };
 
     pub fn init(allocator: std.mem.Allocator, workers: usize) !Cluster {
-        const ring_cap: usize = if (workers <= 8) 1024 else 512;
+        const ring_cap: usize = 64; // direct shard execution (pass 5) leaves rings idle; retained small for revert/future dispatch
         const req_rings = try allocator.alloc(lockfree.SpscRing(Request), workers * workers);
         errdefer allocator.free(req_rings);
         var req_done: usize = 0;
@@ -386,6 +386,14 @@ pub const EpollServer = struct {
     pooled_bufs: usize = 0,
     pooled_bytes: usize = 0,
     accepts_paused: bool = false,
+    /// Listen socket may have pending connects: set by the listen
+    /// epoll event (level-triggered) and when acceptReady stops
+    /// on its budget instead of EAGAIN; cleared on EAGAIN. Gates
+    /// acceptReady so idle rounds pay no guaranteed-EAGAIN
+    /// accept4 syscall, without losing pass 4's anti-starvation
+    /// property: while connects remain, this stays true and
+    /// every round accepts.
+    listen_pending: bool = true,
     /// Shared recv scratch: complete lines execute directly from
     /// here; only leftovers are copied into a pooled buffer.
     scratch_in: []u8,
@@ -1308,6 +1316,7 @@ pub const EpollServer = struct {
 
     fn resumeAccepts(self: *EpollServer) void {
         self.accepts_paused = false;
+        self.listen_pending = true;
         var event = sys.EpollEvent{
             .events = sys.EPOLL.IN,
             .data = .{ .ptr = listen_ref },
@@ -1324,7 +1333,10 @@ pub const EpollServer = struct {
                 self.listen_fd,
                 posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC,
             ) catch |err| {
-                if (err == error.WouldBlock) return;
+                if (err == error.WouldBlock) {
+                    self.listen_pending = false;
+                    return;
+                }
                 if (err == error.ProcessFdQuotaExceeded or
                     err == error.SystemFdQuotaExceeded)
                 {
@@ -1352,6 +1364,10 @@ pub const EpollServer = struct {
             };
             slot.flags.interest_read = true;
         }
+        // Budget exhausted with the backlog possibly non-empty:
+        // listen_pending stays true so the next round accepts
+        // again without waiting for a fresh listen event.
+        self.listen_pending = true;
     }
 
     // -- queues --------------------------------------------------------------
@@ -1492,32 +1508,32 @@ pub const EpollServer = struct {
         // hint so execution does not hash the key again.
         const parsed = Store.parseCommand(line);
         var shard_hint: ?usize = null;
-        if (self.cluster != null) {
-            // Invalid arg counts never route cross-core: the
-            // error reply is produced locally (still sequenced
-            // behind in-flight work below for FIFO).
-            if (parsed.args_valid) {
-                if (parsed.key) |key| {
-                const owner = self.store.ownerIndex(key);
-                shard_hint = owner;
-                if (owner != self.worker_id) {
-                    // Reads with nothing in flight execute locally
-                    // under the shard mutex instead of paying the
-                    // cross-core hop: with inFlight == 0 no earlier
-                    // command from this connection is pending, so
-                    // the read linearizes at mutex acquisition
-                    // against owner-side mutations (same mutex).
-                    // With work in flight the read must queue
-                    // behind it (FIFO: SET then GET must see the
-                    // SET), so it takes the remote/sequence path.
-                    if (!(parsed.kind.isRead() and inFlight(slot) == 0)) {
-                        return self.dispatchRemote(id, line, owner);
-                    }
-                }
-                }
-            }
-            if (inFlight(slot) > 0) return self.execLocalSeq(id, parsed, shard_hint);
+        if (self.cluster != null and parsed.args_valid) {
+            if (parsed.key != null) shard_hint = self.store.ownerIndexHash(parsed.key_hash);
         }
+        // Pass 5: every command executes directly on this reactor
+        // under its shard mutex, reads and writes alike — no
+        // SPSC/eventfd hop to the owner reactor, no reparse there.
+        // Correctness: (a) per-connection FIFO — this reactor is
+        // the only thread that ever processes this connection, and
+        // it executes commands strictly in wire order, appending
+        // each reply before parsing the next line, so no later
+        // command can overtake an earlier one and inFlight is
+        // always 0 on this path; (b) per-key linearizability —
+        // every shard operation (kv.zig setShard/delShard/
+        // incrShard/addSetFastShard/getIntoShard/hasSetShard)
+        // holds the shard mutex across its whole read-modify-write;
+        // (c) WAL order = apply order — the shard mutex is held
+        // across WAL append AND in-memory commit inside those
+        // functions, and there is no per-reactor WAL staging
+        // anywhere (pass-3 objection answered: nothing staged can
+        // be overtaken; the single mutex-ordered pending stream
+        // in wal.zig is appended only under shard locks, gossip
+        // applyReplicated included). Replies still wait for
+        // processReady's flushWalForReplies barrier before
+        // sendDirty, exactly as before. Accepted cost: a hot
+        // shard's mutex can bounce between reactors and block this
+        // reactor briefly; measured by CI, not assumed.
         const out_buf = self.replyTarget(id) catch {
             self.markDead(id);
             return .dead;
@@ -1807,7 +1823,7 @@ pub const EpollServer = struct {
         if (self.ready_head == self.ready_tail) {
             self.ready_head = 0;
             self.ready_tail = 0;
-        } else if (!self.accepts_paused) {
+        } else if (!self.accepts_paused and self.listen_pending) {
             // Batch full with work still queued: accept before
             // the next batch so connect bursts cannot overflow
             // the listen backlog behind a long ready queue.
@@ -1922,7 +1938,10 @@ pub const EpollServer = struct {
             const n = try sys.epollWait(self.epoll_fd, self.events, timeout_ms);
             var wake_signaled = false;
             for (self.events[0..n]) |event| {
-                if (event.data.ptr == listen_ref) continue; // accepted below
+                if (event.data.ptr == listen_ref) {
+                    self.listen_pending = true; // accepted below
+                    continue;
+                }
                 if (event.data.ptr == wake_ref) {
                     wake_signaled = true; // drained below
                     continue;
@@ -1961,20 +1980,26 @@ pub const EpollServer = struct {
                 }
             }
 
-            // Accept every iteration, not only on a listen event
-            // in the batch: with a ready queue keeping the epoll
-            // timeout at 0, a batch can be all connection events
-            // while connects pile into the backlog. One EAGAIN
-            // accept4 when the backlog is empty is the cost.
-            if (!self.accepts_paused) self.acceptReady();
+            // Accept whenever connects may be pending. The listen
+            // socket is level-triggered, so a non-empty backlog
+            // reports in every epoll batch until drained;
+            // listen_pending additionally stays set while
+            // acceptReady stops on budget. Gating on it removes
+            // the guaranteed-EAGAIN accept4 from rounds with no
+            // connects, while a connect burst still accepts every
+            // round (pass 4 anti-starvation preserved).
+            if (!self.accepts_paused and self.listen_pending) self.acceptReady();
 
-            // Cross-core work first (execute peer requests, collect
-            // replies), then local connections, then collect again
-            // so replies to just-dispatched work are not held a
-            // full epoll round when they are already back.
-            _ = try self.drainIncoming(wake_signaled);
+            // Cross-core rings are idle since pass 5 direct shard
+            // execution (nothing dispatches), so only drain when
+            // actually signaled; the machinery stays for revert.
+            if (wake_signaled or self.cross_core_pending) {
+                _ = try self.drainIncoming(wake_signaled);
+            }
             _ = try self.processReady();
-            _ = try self.drainIncoming(false);
+            if (self.cross_core_pending) {
+                _ = try self.drainIncoming(false);
+            }
             self.sendDirty();
         }
     }

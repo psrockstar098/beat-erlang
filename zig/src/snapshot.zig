@@ -131,7 +131,7 @@ pub fn load(store: *Store, path: []const u8) !usize {
         } else if (std.mem.eql(u8, kind, "C")) {
             const text = it.next() orelse continue;
             var counter_src = try @import("crdt.zig").GCounter.deserialize(allocator, text);
-            defer counter_src.deinit();
+            defer counter_src.deinit(allocator);
             try store.mergeCounter(key, &counter_src);
             applied += 1;
         } else if (std.mem.eql(u8, kind, "S") or std.mem.eql(u8, kind, "R")) {

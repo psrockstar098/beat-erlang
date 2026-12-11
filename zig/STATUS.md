@@ -18,7 +18,7 @@ code-reading alone.
 | Mode | Flag | Notes |
 |---|---|---|
 | Single-core | `--workers 1` | One epoll reactor |
-| Multi-core | `--workers N` / `auto` (default) | SO_REUSEPORT reactors, key-sharded store, SPSC rings |
+| Multi-core | `--workers N` / `auto` (default) | SO_REUSEPORT reactors, key-sharded store, direct shard-mutex execution (pass 5; SPSC rings retained idle) |
 | VM actors | `--vm` | WASM actors on zwasm; see `docs/vm.md` |
 | Actor-per-connection | `--threaded` | Threaded runtime; not the scale path |
 
@@ -41,7 +41,9 @@ All held, 0 errors. Multi: 717 bytes/conn at 200k. VM now holds 100k and
   SIMD hash + SHA-256, NUMA detection (1 node here)
 - **Scaffold/blocked here:** QUIC (ngtcp2 linked, no handshake — TCP
   fallback live), DPDK (`rte_eal` wired, no packet I/O), io_uring
-  (code-complete, sandbox EPERM; epoll measured)
+  (code-complete, opt-in `--uring`; epoll is default + measured.
+  Pass 5 fix: uring used to be the silent single-core default
+  where permitted, so CI measured uring while docs said epoll)
 - **Planned only:** GPU, eBPF
 - **Not yet:** 500k+ connections (needs bigger hardware), VM multi-core
   (zwasm is single-threaded per process), language bindings

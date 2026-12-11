@@ -16,13 +16,14 @@
 //! CLI:
 //!   beat-zig --port <n> --data-dir <path> [--peers host:port,...]
 //!            [--node <name>] [--tls-cert <f> --tls-key <f> --tls-ca <f>]
-//!            [--quic] [--no-uring] [--epoll] [--threaded] [--snapshot-secs <n>]
+//!            [--quic] [--uring] [--no-uring] [--epoll] [--threaded] [--snapshot-secs <n>]
 //!            [--workers <n|auto>]
 //!
-//! Workers: --workers 1 is the original single-core epoll path,
-//! behavior unchanged. --workers N (2..16) runs N SO_REUSEPORT
-//! reactors with a key-sharded store (shard i owned by reactor i,
-//! cross-core ops over SPSC rings + eventfd). --workers 0 or auto
+//! Workers: --workers 1 is the single-core epoll path (the
+//! documented, measured default). --workers N (2..16) runs N
+//! SO_REUSEPORT reactors with a key-sharded store; every command
+//! executes directly under its shard mutex on the connection's
+//! reactor (no cross-core hop). --workers 0 or auto
 //! (the default) uses the CPU count, capped at 16: Erlang/OTP
 //! spreads across all BEAM schedulers, so all-cores is the fair
 //! fight, and 1 stays available for the exact single-core numbers.
@@ -33,7 +34,12 @@
 //! Serving path selection (in order):
 //!   1. mTLS (OpenSSL) when --tls-cert/--tls-key/--tls-ca are given.
 //!   2. Multi-core epoll reactors when workers > 1.
-//!   3. Hand-built io_uring loop when the ring can be created.
+//!   3. Hand-built io_uring loop, ONLY with explicit --uring
+//!      (single-core). It was the silent default before pass 5:
+//!      CI permitted io_uring while the sandbox did not, so the
+//!      benchmark measured uring (~5 KiB/conn buffers) while the
+//!      docs said epoll. epoll is now the default single path;
+//!      uring stays available opt-in, unmeasured by the bench.
 //!      (std.Io.Evented is the intended modern path, but in Zig
 //!      0.17.1 its Uring implementation does not compile: it
 //!      references Operation.net_accept, which does not exist in
@@ -41,8 +47,8 @@
 //!      async primitives that do work — Future, Group, Select,
 //!      Batch/Operation on the Threaded implementation — are used
 //!      for snapshots and gossip fan-out.)
-//!   4. epoll event loop when io_uring is unavailable, --no-uring,
-//!      or --epoll.
+//!   4. epoll event loop (default single-core path; also the
+//!      fallback when --uring's ring cannot be created).
 //!   5. Threaded std.Io server only when --threaded is explicit.
 //! QUIC (ngtcp2) is started best-effort in the background when --quic
 //! is given; it never takes over from TCP (see quic.zig for why).
@@ -78,6 +84,7 @@ const Config = struct {
     tls_key: ?[]const u8 = null,
     tls_ca: ?[]const u8 = null,
     quic: bool = false,
+    uring: bool = false,
     no_uring: bool = false,
     threaded: bool = false,
     epoll: bool = false,
@@ -97,7 +104,7 @@ fn usage() void {
     std.debug.print(
         \\usage: beat-zig [--port <n>] [--data-dir <path>] [--peers host:port,...]
         \\               [--node <name>] [--tls-cert <f> --tls-key <f> --tls-ca <f>]
-        \\               [--quic] [--no-uring] [--epoll] [--threaded] [--snapshot-secs <n>]
+        \\               [--quic] [--uring] [--no-uring] [--epoll] [--threaded] [--snapshot-secs <n>]
         \\               [--workers <n|auto>]  (1 = single-core, 0/auto = CPU count)
         \\               [--vm [--vm-actors <n>] [--vm-fuel <n>] [--vm-module <file.wasm>]]
         \\
@@ -130,6 +137,8 @@ fn parseArgs(allocator: std.mem.Allocator, args: *std.process.Args.Iterator) !Co
             cfg.tls_ca = try allocator.dupe(u8, args.next() orelse return error.MissingValue);
         } else if (std.mem.eql(u8, arg, "--quic")) {
             cfg.quic = true;
+        } else if (std.mem.eql(u8, arg, "--uring")) {
+            cfg.uring = true;
         } else if (std.mem.eql(u8, arg, "--no-uring")) {
             cfg.no_uring = true;
         } else if (std.mem.eql(u8, arg, "--threaded")) {
@@ -457,7 +466,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    if (!cfg.no_uring and !cfg.epoll) {
+    if (cfg.uring and !cfg.no_uring and !cfg.epoll) {
         if (uring_mod.UringServer.init(allocator, &store, cfg.port)) |us_val| {
             var us = us_val;
             const run_res = us.run(cfg.port);

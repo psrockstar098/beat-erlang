@@ -79,7 +79,7 @@ within one run only. History, including bad runs: `bench/STATUS.md`.
 | mTLS | OpenSSL 3.0, tested live | OTP `ssl`, tested live |
 | SIMD | `@Vector` hash, OpenSSL SHA-256 (asm) | — |
 | Lock-free queues | Hand-built MPMC + SPSC | Built-in |
-| io_uring | Code-complete, blocked in sandbox (EPERM); epoll is the measured path | — |
+| io_uring | Code-complete, opt-in `--uring` only; epoll is the default and measured path (pass 5: uring was silently measured before) | — |
 | QUIC | ngtcp2 linked, handshake blocked here; TCP fallback live | Planned |
 | DPDK | `rte_eal` wired, no packet I/O here | — |
 | GPU, eBPF | Planned only — not built | — |

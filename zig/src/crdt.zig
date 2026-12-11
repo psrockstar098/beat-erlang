@@ -101,17 +101,18 @@ pub const GCounter = struct {
     first_value: i64 = 0,
     has_first: bool = false,
     rest: std.ArrayList(OwnedEntry) = .empty,
-    allocator: std.mem.Allocator,
     cached_total: i64 = 0,
 
-    pub fn init(allocator: std.mem.Allocator) GCounter {
-        return .{ .allocator = allocator };
+    /// Unmanaged (pass 5): no stored allocator (-16 B per
+    /// counter/set); callers pass theirs to allocating methods.
+    pub fn init() GCounter {
+        return .{};
     }
 
-    pub fn deinit(self: *GCounter) void {
-        self.first_node.deinit(self.allocator);
-        for (self.rest.items) |e| self.allocator.free(e.node);
-        self.rest.deinit(self.allocator);
+    pub fn deinit(self: *GCounter, allocator: std.mem.Allocator) void {
+        self.first_node.deinit(allocator);
+        for (self.rest.items) |e| allocator.free(e.node);
+        self.rest.deinit(allocator);
     }
 
     pub fn entryCount(self: *const GCounter) usize {
@@ -139,16 +140,16 @@ pub const GCounter = struct {
         return null;
     }
 
-    fn getOrCreate(self: *GCounter, node_id: []const u8) !*i64 {
+    fn getOrCreate(self: *GCounter, allocator: std.mem.Allocator, node_id: []const u8) !*i64 {
         if (self.find(node_id)) |value| return value;
         if (!self.has_first) {
-            self.first_node = try InlineStr.init(self.allocator, node_id);
+            self.first_node = try InlineStr.init(allocator, node_id);
             self.first_value = 0;
             self.has_first = true;
             return &self.first_value;
         }
-        try self.rest.ensureUnusedCapacity(self.allocator, 1);
-        const owned = try self.allocator.dupe(u8, node_id);
+        try self.rest.ensureUnusedCapacity(allocator, 1);
+        const owned = try allocator.dupe(u8, node_id);
         self.rest.appendAssumeCapacity(.{ .node = owned, .value = 0 });
         return &self.rest.items[self.rest.items.len - 1].value;
     }
@@ -156,8 +157,8 @@ pub const GCounter = struct {
     /// Increment and return this node's new entry value, so callers
     /// that need it for the WAL/replication do not look the node id
     /// up a second time.
-    pub fn increment(self: *GCounter, node_id: []const u8, delta: i64) !i64 {
-        const entry = try self.getOrCreate(node_id);
+    pub fn increment(self: *GCounter, allocator: std.mem.Allocator, node_id: []const u8, delta: i64) !i64 {
+        const entry = try self.getOrCreate(allocator, node_id);
         entry.* += delta;
         self.cached_total += delta;
         return entry.*;
@@ -166,8 +167,8 @@ pub const GCounter = struct {
     /// Idempotent set: the entry becomes max(current, value). This is
     /// what replication and WAL replay use, so a duplicated or replayed
     /// INCR record can never double-count.
-    pub fn setEntry(self: *GCounter, node_id: []const u8, value: i64) !void {
-        const entry = try self.getOrCreate(node_id);
+    pub fn setEntry(self: *GCounter, allocator: std.mem.Allocator, node_id: []const u8, value: i64) !void {
+        const entry = try self.getOrCreate(allocator, node_id);
         if (value > entry.*) {
             self.cached_total += value - entry.*;
             entry.* = value;
@@ -185,12 +186,12 @@ pub const GCounter = struct {
     }
 
     /// Merge another counter into this one (per-entry max).
-    pub fn merge(self: *GCounter, other: *const GCounter) !void {
+    pub fn merge(self: *GCounter, allocator: std.mem.Allocator, other: *const GCounter) !void {
         var i: usize = 0;
         while (other.entryAt(i)) |entry| : (i += 1) {
             const node = entry.node;
             const value = entry.value;
-            try self.setEntry(node, value);
+            try self.setEntry(allocator, node, value);
         }
     }
 
@@ -211,15 +212,15 @@ pub const GCounter = struct {
     }
 
     pub fn deserialize(allocator: std.mem.Allocator, text: []const u8) !GCounter {
-        var counter = GCounter.init(allocator);
-        errdefer counter.deinit();
+        var counter = GCounter.init();
+        errdefer counter.deinit(allocator);
         if (text.len == 0) return counter;
         var parts = std.mem.splitScalar(u8, text, ',');
         while (parts.next()) |part| {
             const colon = std.mem.indexOfScalar(u8, part, ':') orelse continue;
             const node = part[0..colon];
             const value = std.fmt.parseInt(i64, part[colon + 1 ..], 10) catch continue;
-            try counter.setEntry(node, value);
+            try counter.setEntry(allocator, node, value);
         }
         return counter;
     }
@@ -243,23 +244,22 @@ pub const OrSet = struct {
 
     adds: std.ArrayList(Pair) = .empty,
     removes: std.ArrayList(Pair) = .empty,
-    allocator: std.mem.Allocator,
 
-    pub fn init(allocator: std.mem.Allocator) OrSet {
-        return .{ .allocator = allocator };
+    pub fn init() OrSet {
+        return .{};
     }
 
-    pub fn deinit(self: *OrSet) void {
+    pub fn deinit(self: *OrSet, allocator: std.mem.Allocator) void {
         for (self.adds.items) |*pair| {
-            pair.member.deinit(self.allocator);
-            pair.tag.deinit(self.allocator);
+            pair.member.deinit(allocator);
+            pair.tag.deinit(allocator);
         }
-        self.adds.deinit(self.allocator);
+        self.adds.deinit(allocator);
         for (self.removes.items) |*pair| {
-            pair.member.deinit(self.allocator);
-            pair.tag.deinit(self.allocator);
+            pair.member.deinit(allocator);
+            pair.tag.deinit(allocator);
         }
-        self.removes.deinit(self.allocator);
+        self.removes.deinit(allocator);
     }
 
     fn pairListContains(
@@ -274,34 +274,35 @@ pub const OrSet = struct {
     }
 
     fn appendPair(
-        self: *OrSet,
+        _: *OrSet,
+        allocator: std.mem.Allocator,
         pairs: *std.ArrayList(Pair),
         member: []const u8,
         tag: []const u8,
     ) !void {
-        try pairs.ensureUnusedCapacity(self.allocator, 1);
+        try pairs.ensureUnusedCapacity(allocator, 1);
         var pair = Pair{
-            .member = try InlineStr.init(self.allocator, member),
+            .member = try InlineStr.init(allocator, member),
             .tag = undefined,
         };
-        errdefer pair.member.deinit(self.allocator);
-        pair.tag = try InlineStr.init(self.allocator, tag);
+        errdefer pair.member.deinit(allocator);
+        pair.tag = try InlineStr.init(allocator, tag);
         pairs.appendAssumeCapacity(pair);
     }
 
-    pub fn add(self: *OrSet, member: []const u8, tag: []const u8) !void {
+    pub fn add(self: *OrSet, allocator: std.mem.Allocator, member: []const u8, tag: []const u8) !void {
         if (pairListContains(self.adds.items, member, tag)) return;
-        try self.appendPair(&self.adds, member, tag);
+        try self.appendPair(allocator, &self.adds, member, tag);
     }
 
     /// Remove every tag of `member` that this replica has observed.
     /// Returns the removed tags (caller owns them) so replication can carry
     /// the exact tombstones.
-    pub fn remove(self: *OrSet, member: []const u8) ![][]u8 {
+    pub fn remove(self: *OrSet, allocator: std.mem.Allocator, member: []const u8) ![][]u8 {
         var removed: std.ArrayList([]u8) = .empty;
         errdefer {
-            for (removed.items) |t| self.allocator.free(t);
-            removed.deinit(self.allocator);
+            for (removed.items) |t| allocator.free(t);
+            removed.deinit(allocator);
         }
         var i: usize = 0;
         while (i < self.adds.items.len) {
@@ -311,26 +312,26 @@ pub const OrSet = struct {
                 continue;
             }
             const tag = pair.tag.slice();
-            try removed.ensureUnusedCapacity(self.allocator, 1);
-            const owned_tag = try self.allocator.dupe(u8, tag);
+            try removed.ensureUnusedCapacity(allocator, 1);
+            const owned_tag = try allocator.dupe(u8, tag);
             removed.appendAssumeCapacity(owned_tag);
             if (!pairListContains(self.removes.items, member, tag)) {
-                try self.appendPair(&self.removes, member, tag);
+                try self.appendPair(allocator, &self.removes, member, tag);
             }
             var doomed = self.adds.swapRemove(i);
-            doomed.member.deinit(self.allocator);
-            doomed.tag.deinit(self.allocator);
+            doomed.member.deinit(allocator);
+            doomed.tag.deinit(allocator);
         }
-        return removed.toOwnedSlice(self.allocator);
+        return removed.toOwnedSlice(allocator);
     }
 
     /// Tombstone exactly one tag of `member`, leaving its other
     /// tags live. Snapshot load uses this for R lines: the old
     /// load path added the tombstoned tag then called remove(),
     /// which wiped every live tag the member had.
-    pub fn removeTag(self: *OrSet, member: []const u8, tag: []const u8) !void {
+    pub fn removeTag(self: *OrSet, allocator: std.mem.Allocator, member: []const u8, tag: []const u8) !void {
         if (pairListContains(self.removes.items, member, tag)) return;
-        try self.appendPair(&self.removes, member, tag);
+        try self.appendPair(allocator, &self.removes, member, tag);
     }
 
     pub fn contains(self: *const OrSet, member: []const u8) bool {
@@ -346,19 +347,19 @@ pub const OrSet = struct {
     }
 
     /// Merge another OR-Set into this one (union of tags, union of tombstones).
-    pub fn merge(self: *OrSet, other: *const OrSet) !void {
+    pub fn merge(self: *OrSet, allocator: std.mem.Allocator, other: *const OrSet) !void {
         for (other.adds.items) |*pair| {
             const member = pair.member.slice();
             const tag = pair.tag.slice();
             if (!pairListContains(self.adds.items, member, tag)) {
-                try self.appendPair(&self.adds, member, tag);
+                try self.appendPair(allocator, &self.adds, member, tag);
             }
         }
         for (other.removes.items) |*pair| {
             const member = pair.member.slice();
             const tag = pair.tag.slice();
             if (!pairListContains(self.removes.items, member, tag)) {
-                try self.appendPair(&self.removes, member, tag);
+                try self.appendPair(allocator, &self.removes, member, tag);
             }
         }
         // Drop add pairs that are now tombstoned, keeping lists small.
@@ -371,8 +372,8 @@ pub const OrSet = struct {
                 pair.tag.slice(),
             )) {
                 var doomed = self.adds.swapRemove(i);
-                doomed.member.deinit(self.allocator);
-                doomed.tag.deinit(self.allocator);
+                doomed.member.deinit(allocator);
+                doomed.tag.deinit(allocator);
             } else {
                 i += 1;
             }
@@ -401,73 +402,73 @@ pub const OrSet = struct {
 
 test "gcounter: concurrent increments merge correctly" {
     const alloc = testing.allocator;
-    var a = GCounter.init(alloc);
-    defer a.deinit();
-    var b = GCounter.init(alloc);
-    defer b.deinit();
+    var a = GCounter.init();
+    defer a.deinit(alloc);
+    var b = GCounter.init();
+    defer b.deinit(alloc);
 
-    _ = try a.increment("node-a", 5);
-    _ = try a.increment("node-a", 3);
-    _ = try b.increment("node-b", 7);
-    _ = try b.increment("node-a", 2); // b saw an older value of node-a
+    _ = try a.increment(alloc, "node-a", 5);
+    _ = try a.increment(alloc, "node-a", 3);
+    _ = try b.increment(alloc, "node-b", 7);
+    _ = try b.increment(alloc, "node-a", 2); // b saw an older value of node-a
 
-    try a.merge(&b);
-    try b.merge(&a);
+    try a.merge(alloc, &b);
+    try b.merge(alloc, &a);
     try testing.expectEqual(@as(i64, 15), a.total());
     try testing.expectEqual(@as(i64, 15), b.total());
 
     // Merge is idempotent and commutative.
-    try a.merge(&b);
+    try a.merge(alloc, &b);
     try testing.expectEqual(@as(i64, 15), a.total());
 }
 
 test "gcounter: serialize round trip" {
     const alloc = testing.allocator;
-    var a = GCounter.init(alloc);
-    defer a.deinit();
-    _ = try a.increment("n1", 4);
-    _ = try a.increment("n2", 9);
+    var a = GCounter.init();
+    defer a.deinit(alloc);
+    _ = try a.increment(alloc, "n1", 4);
+    _ = try a.increment(alloc, "n2", 9);
     const text = try a.serialize(alloc);
     defer alloc.free(text);
     var b = try GCounter.deserialize(alloc, text);
-    defer b.deinit();
+    defer b.deinit(alloc);
     try testing.expectEqual(@as(i64, 13), b.total());
 }
 
 test "orset: add, contains, merge, add-wins over remove" {
     const alloc = testing.allocator;
-    var a = OrSet.init(alloc);
-    defer a.deinit();
-    var b = OrSet.init(alloc);
-    defer b.deinit();
+    var a = OrSet.init();
+    defer a.deinit(alloc);
+    var b = OrSet.init();
+    defer b.deinit(alloc);
 
-    try a.add("x", "node-a:1");
-    try a.add("y", "node-a:2");
+    try a.add(alloc, "x", "node-a:1");
+    try a.add(alloc, "y", "node-a:2");
     try testing.expect(a.contains("x"));
     try testing.expect(!a.contains("z"));
 
     // b removes x having observed a's add, then a concurrently adds x again.
-    try b.merge(&a);
-    const removed = try b.remove("x");
+    try b.merge(alloc, &a);
+    const removed = try b.remove(alloc, "x");
     defer {
         for (removed) |t| alloc.free(t);
         alloc.free(removed);
     }
     try testing.expect(!b.contains("x"));
-    try a.add("x", "node-a:3"); // concurrent add, new tag b never saw
+    try a.add(alloc, "x", "node-a:3"); // concurrent add, new tag b never saw
 
-    try a.merge(&b);
-    try b.merge(&a);
+    try a.merge(alloc, &b);
+    try b.merge(alloc, &a);
     // Add-wins: the new tag survives the remove.
     try testing.expect(a.contains("x"));
     try testing.expect(b.contains("x"));
     try testing.expect(a.contains("y"));
 
     // A remove that has observed ALL tags really removes the element.
-    var c = OrSet.init(alloc);
-    defer c.deinit();
-    try c.merge(&a);
-    const removed2 = try c.remove("x");
+    var c = OrSet.init();
+    defer c.deinit(alloc);
+    try c.merge(alloc, &a);
+    const removed2 = try c.remove(alloc, "x");
     defer {
         for (removed2) |t| alloc.free(t);
         alloc.free(removed2);

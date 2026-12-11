@@ -176,6 +176,17 @@ test "openssl sha256 matches known vector" {
 /// This is on the serving hot path: every received chunk is scanned
 /// for complete protocol lines. Falls back to a scalar tail.
 pub fn indexOfNewline(data: []const u8) ?usize {
+    // Short-line fast path: protocol lines are usually < 32 B and
+    // arrive one per recv (pipeline 1), so the newline is the
+    // last byte. Confirming no earlier newline still needs a
+    // scan, but a plain scalar scan of <= 32 B beats vector
+    // setup + firstTrue on this path.
+    if (data.len <= 32) {
+        for (data, 0..) |b, idx| {
+            if (b == '\n') return idx;
+        }
+        return null;
+    }
     const lane_count = std.simd.suggestVectorLength(u8) orelse 16;
     const Vec = @Vector(lane_count, u8);
     const needles: Vec = @splat('\n');
