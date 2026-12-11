@@ -562,3 +562,30 @@ After (same params): mixed single 2,726 B/conn (-38%), RSS
 (-27%), RSS 35.8 -> 30.9 MB, 39.3k -> 43.9k ops/core; 0 errors.
 Unit 43/43, smoke workers=1 and =4, multi-test all pass.
 Next: inline-key value map, static allocation after init.
+
+## 2026-12-11 pass 7 (AI Studio pass 4, branch perf/aistudio-pass4)
+
+Bugs fixed: VM drainMailboxes/hotSwap UAF, restart/spawn
+double-free+leak, unambiguous guest ABI (handle i64 quit bit,
+kv_incr status+out, signature validation — old external modules
+rejected cleanly), EPOLL.HUP spin (CTL_DEL at zero interest),
+gossip TCP fallback (IP+port liveness, anti-entropy reply port,
+stop() UAF), snapshot max-size ADDSET load, WAL/memory atomicity
+(prepared commit), partial-reply OOM corruption, gossip
+applyReplicated append-before-lock replay divergence.
+VM 100k: acceptReady every iteration + 512/2ms executor round
+cap, pending-mail bitset (no 128-actor scan), zero-alloc host
+KV imports, guest switch dispatch, 64KiB instances, pool 64.
+Per-worker Vm rejected with evidence: zwasm Engine is
+single-threaded per process (process-global state).
+Raw: WAL double-buffer (single mutex-ordered stream, append
+never writes; ordering argument in wal.zig), reply slab,
+read_pause 64KiB, cross-core local-flag wakeup, Slot 32B,
+store micro-opts, arg-count gate before routing.
+Verified: unit 48/48, smoke workers=1 and =4, multi-test,
+vm-test all pass; HUP/RST idle CPU 0.020s/2s; 50x SEND SPAWN
+during drain alive. Local 3,000 conns mixed pipeline 1:
+single 26.8k -> 29.3k ops/s, multi 29.5k -> 28.3k, VM
+23.3-24.0k -> 21.8-22.2k (noise band), VM RSS 55.5 -> 41-44MB,
+0 errors. Branch CI does not trigger (main-only); merge runs
+the 50k/100k/200k four-way ramp — VM 100k is the number to watch.

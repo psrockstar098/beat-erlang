@@ -121,9 +121,12 @@ pub fn load(store: *Store, path: []const u8) !usize {
         const key = it.next() orelse continue;
         if (std.mem.eql(u8, kind, "K")) {
             const value = it.next() orelse continue;
-            var payload_buf: [kv_mod.max_token_len * 2 + 8]u8 = undefined;
-            const payload = try std.fmt.bufPrint(&payload_buf, "SET {s} {s}", .{ key, value });
-            try store.applyPayload(payload);
+            // Direct apply, no re-serialized payload: a fixed
+            // buffer here overflowed (NoSpaceLeft, aborting
+            // startup) on max-size records — a valid ADDSET with
+            // 256B key + 256B member + 85B tag needs 606B, the old
+            // buffer held 576B.
+            try store.putValueDirect(key, value);
             applied += 1;
         } else if (std.mem.eql(u8, kind, "C")) {
             const text = it.next() orelse continue;
@@ -140,9 +143,7 @@ pub fn load(store: *Store, path: []const u8) !usize {
                 // live tag the member had from S lines.
                 try store.removeSetTag(key, member, tag);
             } else {
-                var payload_buf: [kv_mod.max_token_len * 2 + 64]u8 = undefined;
-                const payload = try std.fmt.bufPrint(&payload_buf, "ADDSET {s} {s} {s}", .{ key, member, tag });
-                try store.applyPayload(payload);
+                try store.addSetDirect(key, member, tag);
             }
             applied += 1;
         }
@@ -222,5 +223,45 @@ test "snapshot: OR-Set tombstone does not wipe live tags" {
         // S line (live tag) + R line (tombstone) for the same
         // member: the member must still be present.
         try testing.expect(store.hasSet("s", "m1"));
+    }
+}
+
+test "snapshot: max-size ADDSET and KV records round-trip" {
+    // Regression: load re-serialized S lines into a 576B buffer;
+    // a valid max-size record (256B key + 256B member + 85B tag
+    // from a 64B node id) needs 606B as an ADDSET payload, so
+    // load failed with NoSpaceLeft and aborted startup.
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const snap_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/snap.txt", .{tmp.sub_path});
+    defer alloc.free(snap_path);
+
+    const node_id: [64]u8 = @splat('n');
+    const key: [kv_mod.max_token_len]u8 = @splat('k');
+    const member: [kv_mod.max_token_len]u8 = @splat('m');
+    const value: [kv_mod.max_token_len]u8 = @splat('v');
+    {
+        var store = Store.init(alloc, &node_id, null, null);
+        defer store.deinit();
+        var tag_buf: [128]u8 = undefined;
+        const tag = try store.addSetFast(&key, &member, &tag_buf);
+        try testing.expectEqual(@as(usize, 64 + 1 + 1), tag.len);
+        try store.set(&key, &value);
+        try save(&store, snap_path);
+    }
+    {
+        var store = Store.init(alloc, &node_id, null, null);
+        defer store.deinit();
+        const n = try load(&store, snap_path);
+        try testing.expectEqual(@as(usize, 2), n);
+        try testing.expect(store.hasSet(&key, &member));
+        var out: [kv_mod.max_token_len]u8 = undefined;
+        try testing.expectEqual(
+            @as(usize, kv_mod.max_token_len),
+            store.getIntoSlice(&key, &out).?,
+        );
+        try testing.expectEqualStrings(&value, &out);
     }
 }

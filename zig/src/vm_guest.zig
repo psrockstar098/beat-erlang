@@ -1,22 +1,31 @@
 //! VM Zig guest actor: the KV/echo protocol executed inside a
-//! zwasm instance (wasm32-freestanding). The host (vm.zig) owns
-//! epoll, the store, WAL, gossip and supervision; this module owns
-//! protocol parsing, validation and reply formatting, and reaches
-//! storage only through the `env.kv_*` host imports.
+//! zwasm instance (wasm32-freestanding, ReleaseFast via build.zig).
+//! The host (vm.zig) owns epoll, the store, WAL, gossip and
+//! supervision; this module owns protocol parsing, validation and
+//! reply formatting, and reaches storage only through the
+//! `env.kv_*` host imports.
 //!
-//! Actor ABI (see docs/vm.md):
+//! Actor ABI (host validates export signatures at instantiate):
 //!   imports env.self_id() i32
 //!           env.log(ptr, len) void
 //!           env.send(to, ptr, len) i32        (0 ok, -1 no actor/full)
 //!           env.spawn(module_id) i32         (new actor id, -1 failed)
-//!           env.kv_get(kp,kl,op,oc) i32      (value len, -1 missing)
-//!           env.kv_set(kp,kl,vp,vl) i32
-//!           env.kv_del(kp,kl) i32            (1 deleted, 0 absent)
-//!           env.kv_incr(kp,kl) i64
-//!           env.kv_addset(kp,kl,mp,ml) i32
+//!           env.kv_get(kp,kl,op,oc) i32      (full value len, -1 missing;
+//!                                              copies min(len, oc) bytes,
+//!                                              len > oc means truncated)
+//!           env.kv_set(kp,kl,vp,vl) i32      (0 ok, -1 error)
+//!           env.kv_del(kp,kl) i32            (1 deleted, 0 absent, -1 error)
+//!           env.kv_incr(kp,kl,out) i32       (0 ok + i64 LE written at out,
+//!                                              -1 error — out-param so a
+//!                                              legit -1 counter value cannot
+//!                                              collide with the error)
+//!           env.kv_addset(kp,kl,mp,ml) i32   (0 ok, -1 error)
 //!           env.kv_hasset(kp,kl,mp,ml) i32   (1 present, 0 absent)
 //!   exports memory, init() void,
-//!           handle(ptr, len, out, out_cap) i32  (reply len, -1 = quit)
+//!           handle(ptr, len, out, out_cap) i64
+//!             bits 0..31: reply length (<= out_cap)
+//!             bit 32:     quit after sending the reply
+//!             bits 33..63: zero
 //!           msg_buf() i32, out_buf() i32       (host scratch buffers)
 //!
 //! VM-only commands on top of the raw protocol: VERSION, STATE,
@@ -34,14 +43,18 @@ extern "env" fn spawn(module_id: i32) i32;
 extern "env" fn kv_get(kp: [*]const u8, kl: i32, op: [*]u8, oc: i32) i32;
 extern "env" fn kv_set(kp: [*]const u8, kl: i32, vp: [*]const u8, vl: i32) i32;
 extern "env" fn kv_del(kp: [*]const u8, kl: i32) i32;
-extern "env" fn kv_incr(kp: [*]const u8, kl: i32) i64;
+extern "env" fn kv_incr(kp: [*]const u8, kl: i32, out: *i64) i32;
 extern "env" fn kv_addset(kp: [*]const u8, kl: i32, mp: [*]const u8, ml: i32) i32;
 extern "env" fn kv_hasset(kp: [*]const u8, kl: i32, mp: [*]const u8, ml: i32) i32;
 
 pub const panic = std.debug.no_panic;
 
-var msg_storage: [16 * 1024]u8 = undefined;
-var out_storage: [16 * 1024]u8 = undefined;
+// Sized with the 16 KiB guest stack (build.zig) to fit one
+// 64 KiB linear-memory page per instance: 8K msg + 4K out +
+// 16K stack + globals. Reply worst case is a 256-byte value or
+// an echoed unknown command, both far under 4 KiB.
+var msg_storage: [8 * 1024]u8 = undefined;
+var out_storage: [4 * 1024]u8 = undefined;
 var handled: u64 = 0;
 
 export fn msg_buf() i32 {
@@ -78,23 +91,19 @@ const Reply = struct {
         self.len += n;
     }
 
-    fn addInt(self: *Reply, v: i64) void {
-        var tmp: [24]u8 = undefined;
+    fn addU64(self: *Reply, v: u64) void {
+        var tmp: [20]u8 = undefined;
         var n: usize = 0;
-        var x: u64 = if (v < 0) @intCast(-v) else @intCast(v);
+        var x = v;
         if (x == 0) {
             tmp[n] = '0';
             n += 1;
         }
-        var rev: [24]u8 = undefined;
+        var rev: [20]u8 = undefined;
         var r: usize = 0;
         while (x > 0) : (x /= 10) {
             rev[r] = @intCast('0' + x % 10);
             r += 1;
-        }
-        if (v < 0) {
-            tmp[n] = '-';
-            n += 1;
         }
         while (r > 0) {
             r -= 1;
@@ -102,6 +111,17 @@ const Reply = struct {
             n += 1;
         }
         self.add(tmp[0..n]);
+    }
+
+    fn addInt(self: *Reply, v: i64) void {
+        if (v < 0) {
+            self.add("-");
+            // Wrapping negate: -%minInt(i64) bit-casts to 2^63,
+            // where plain -v would panic/UB.
+            self.addU64(@bitCast(-%v));
+        } else {
+            self.addU64(@intCast(v));
+        }
     }
 };
 
@@ -124,7 +144,161 @@ fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
-export fn handle(ptr: [*]const u8, len: i32, out: [*]u8, out_cap: i32) i32 {
+fn unknown(reply: *Reply, cmd: []const u8) void {
+    reply.add("-ERR unknown command '");
+    reply.add(cmd);
+    reply.add("'\n");
+}
+
+/// Dispatch by command length first: at most 5 eql checks in the
+/// worst bucket instead of a 15-long chain. Returns quit.
+fn run(cmd: []const u8, args: []const []const u8, reply: *Reply) bool {
+    switch (cmd.len) {
+        3 => {
+            if (eql(cmd, "GET")) {
+                if (args.len != 1) {
+                    reply.add("-ERR GET needs <key>\n");
+                } else if (!validToken(args[0])) {
+                    reply.add("-ERR bad key\n");
+                } else {
+                    // Value lands after the '$' prefix in the reply buffer.
+                    const cap: i32 = @intCast(reply.buf.len - 2);
+                    const n = kv_get(args[0].ptr, @intCast(args[0].len), reply.buf.ptr + 1, cap);
+                    if (n < 0) {
+                        reply.add("$-1\n");
+                    } else if (n > cap) {
+                        reply.add("-ERR value too large\n");
+                    } else {
+                        reply.buf[0] = '$';
+                        reply.len = 1 + @as(usize, @intCast(n));
+                        reply.add("\n");
+                    }
+                }
+            } else if (eql(cmd, "SET")) {
+                if (args.len != 2) {
+                    reply.add("-ERR SET needs <key> <value>\n");
+                } else if (!validToken(args[0]) or !validToken(args[1])) {
+                    reply.add("-ERR key/value must be printable ASCII, max 256 bytes, no spaces\n");
+                } else if (kv_set(args[0].ptr, @intCast(args[0].len), args[1].ptr, @intCast(args[1].len)) != 0) {
+                    reply.add("-ERR store error\n");
+                } else {
+                    reply.add("+OK\n");
+                }
+            } else if (eql(cmd, "DEL")) {
+                if (args.len != 1) {
+                    reply.add("-ERR DEL needs <key>\n");
+                } else if (!validToken(args[0])) {
+                    reply.add("-ERR bad key\n");
+                } else {
+                    const rc = kv_del(args[0].ptr, @intCast(args[0].len));
+                    if (rc < 0) {
+                        reply.add("-ERR store error\n");
+                    } else {
+                        reply.add(":");
+                        reply.addInt(rc);
+                        reply.add("\n");
+                    }
+                }
+            } else unknown(reply, cmd);
+        },
+        4 => {
+            if (eql(cmd, "PING")) {
+                if (args.len != 0) reply.add("-ERR PING takes no arguments\n") else reply.add("+PONG\n");
+            } else if (eql(cmd, "QUIT")) {
+                reply.add("+BYE\n");
+                return true;
+            } else if (eql(cmd, "SELF")) {
+                reply.add(":");
+                reply.addInt(self_id());
+                reply.add("\n");
+            } else if (eql(cmd, "SEND")) {
+                if (args.len != 2) {
+                    reply.add("-ERR SEND needs <actor-id> <word>\n");
+                } else {
+                    const to = std.fmt.parseInt(i32, args[0], 10) catch -1;
+                    reply.add(":");
+                    reply.addInt(if (to < 0) -1 else send(to, args[1].ptr, @intCast(args[1].len)));
+                    reply.add("\n");
+                }
+            } else if (eql(cmd, "SPIN")) {
+                // Fuel demo: never returns on its own. The host
+                // fuel budget traps this with OutOfFuel and
+                // restarts the actor; every other actor keeps
+                // serving (preemptive fairness).
+                var x: u64 = 0;
+                while (true) {
+                    x +%= 1;
+                    std.mem.doNotOptimizeAway(x);
+                }
+            } else if (eql(cmd, "INCR")) {
+                if (args.len != 1) {
+                    reply.add("-ERR INCR needs <key>\n");
+                } else if (!validToken(args[0])) {
+                    reply.add("-ERR bad key\n");
+                } else {
+                    var value: i64 = 0;
+                    if (kv_incr(args[0].ptr, @intCast(args[0].len), &value) != 0) {
+                        reply.add("-ERR store error\n");
+                    } else {
+                        reply.add(":");
+                        reply.addInt(value);
+                        reply.add("\n");
+                    }
+                }
+            } else unknown(reply, cmd);
+        },
+        5 => {
+            if (eql(cmd, "CRASH")) {
+                // @trap, not unreachable: unreachable is UB in
+                // ReleaseFast and the compiler may optimize the
+                // comparison away.
+                @trap();
+            } else if (eql(cmd, "STATE")) {
+                reply.add(":");
+                reply.addU64(handled);
+                reply.add("\n");
+            } else if (eql(cmd, "SPAWN")) {
+                reply.add(":");
+                reply.addInt(spawn(0));
+                reply.add("\n");
+            } else unknown(reply, cmd);
+        },
+        6 => {
+            if (eql(cmd, "ADDSET")) {
+                if (args.len != 2) {
+                    reply.add("-ERR ADDSET needs <key> <member>\n");
+                } else if (!validToken(args[0]) or !validToken(args[1])) {
+                    reply.add("-ERR key/member must be printable ASCII, max 256 bytes, no spaces\n");
+                } else if (kv_addset(args[0].ptr, @intCast(args[0].len), args[1].ptr, @intCast(args[1].len)) != 0) {
+                    reply.add("-ERR store error\n");
+                } else {
+                    reply.add("+OK\n");
+                }
+            } else if (eql(cmd, "HASSET")) {
+                if (args.len != 2) {
+                    reply.add("-ERR HASSET needs <key> <member>\n");
+                } else if (!validToken(args[0]) or !validToken(args[1])) {
+                    reply.add("-ERR bad key/member\n");
+                } else {
+                    reply.add(":");
+                    reply.addInt(kv_hasset(args[0].ptr, @intCast(args[0].len), args[1].ptr, @intCast(args[1].len)));
+                    reply.add("\n");
+                }
+            } else unknown(reply, cmd);
+        },
+        7 => {
+            if (eql(cmd, "VERSION")) {
+                reply.add("+VM");
+                reply.addInt(options.guest_version);
+                reply.add("\n");
+            } else unknown(reply, cmd);
+        },
+        else => unknown(reply, cmd),
+    }
+    return false;
+}
+
+export fn handle(ptr: [*]const u8, len: i32, out: [*]u8, out_cap: i32) i64 {
     handled += 1;
     const line = ptr[0..@intCast(len)];
     var reply = Reply{ .buf = out[0..@intCast(out_cap)] };
@@ -137,123 +311,7 @@ export fn handle(ptr: [*]const u8, len: i32, out: [*]u8, out_cap: i32) i32 {
         reply.add("-ERR empty command\n");
         return @intCast(reply.len);
     }
-    const cmd = tokens[0];
-    const args = tokens[1..count];
-
-    if (eql(cmd, "PING")) {
-        if (args.len != 0) reply.add("-ERR PING takes no arguments\n") else reply.add("+PONG\n");
-    } else if (eql(cmd, "QUIT")) {
-        reply.add("+BYE\n");
-        // Host copies reply.len bytes only on >= 0; encode quit as
-        // -(len) - 2 so +BYE still reaches the client.
-        return -@as(i32, @intCast(reply.len)) - 2;
-    } else if (eql(cmd, "CRASH")) {
-        // @trap, not unreachable: unreachable is UB in ReleaseFast
-        // and the compiler may optimize the comparison away.
-        @trap();
-    } else if (eql(cmd, "SPIN")) {
-        // Fuel demo: never returns on its own. The host fuel
-        // budget traps this with OutOfFuel and restarts the actor;
-        // every other actor keeps serving (preemptive fairness).
-        var x: u64 = 0;
-        while (true) {
-            x +%= 1;
-            std.mem.doNotOptimizeAway(x);
-        }
-    } else if (eql(cmd, "VERSION")) {
-        reply.add("+VM");
-        reply.addInt(options.guest_version);
-        reply.add("\n");
-    } else if (eql(cmd, "STATE")) {
-        reply.add(":");
-        reply.addInt(@intCast(handled));
-        reply.add("\n");
-    } else if (eql(cmd, "SELF")) {
-        reply.add(":");
-        reply.addInt(self_id());
-        reply.add("\n");
-    } else if (eql(cmd, "SPAWN")) {
-        reply.add(":");
-        reply.addInt(spawn(0));
-        reply.add("\n");
-    } else if (eql(cmd, "SEND")) {
-        if (args.len != 2) {
-            reply.add("-ERR SEND needs <actor-id> <word>\n");
-        } else {
-            const to = std.fmt.parseInt(i32, args[0], 10) catch -1;
-            reply.add(":");
-            reply.addInt(if (to < 0) -1 else send(to, args[1].ptr, @intCast(args[1].len)));
-            reply.add("\n");
-        }
-    } else if (eql(cmd, "SET")) {
-        if (args.len != 2) {
-            reply.add("-ERR SET needs <key> <value>\n");
-        } else if (!validToken(args[0]) or !validToken(args[1])) {
-            reply.add("-ERR key/value must be printable ASCII, max 256 bytes, no spaces\n");
-        } else {
-            _ = kv_set(args[0].ptr, @intCast(args[0].len), args[1].ptr, @intCast(args[1].len));
-            reply.add("+OK\n");
-        }
-    } else if (eql(cmd, "GET")) {
-        if (args.len != 1) {
-            reply.add("-ERR GET needs <key>\n");
-        } else if (!validToken(args[0])) {
-            reply.add("-ERR bad key\n");
-        } else {
-            // Value lands after the '$' prefix in the reply buffer.
-            const cap: i32 = @intCast(reply.buf.len - 2);
-            const n = kv_get(args[0].ptr, @intCast(args[0].len), reply.buf.ptr + 1, cap);
-            if (n < 0) {
-                reply.add("$-1\n");
-            } else {
-                reply.buf[0] = '$';
-                reply.len = 1 + @as(usize, @intCast(n));
-                reply.add("\n");
-            }
-        }
-    } else if (eql(cmd, "DEL")) {
-        if (args.len != 1) {
-            reply.add("-ERR DEL needs <key>\n");
-        } else if (!validToken(args[0])) {
-            reply.add("-ERR bad key\n");
-        } else {
-            reply.add(":");
-            reply.addInt(kv_del(args[0].ptr, @intCast(args[0].len)));
-            reply.add("\n");
-        }
-    } else if (eql(cmd, "INCR")) {
-        if (args.len != 1) {
-            reply.add("-ERR INCR needs <key>\n");
-        } else if (!validToken(args[0])) {
-            reply.add("-ERR bad key\n");
-        } else {
-            reply.add(":");
-            reply.addInt(kv_incr(args[0].ptr, @intCast(args[0].len)));
-            reply.add("\n");
-        }
-    } else if (eql(cmd, "ADDSET")) {
-        if (args.len != 2) {
-            reply.add("-ERR ADDSET needs <key> <member>\n");
-        } else if (!validToken(args[0]) or !validToken(args[1])) {
-            reply.add("-ERR key/member must be printable ASCII, max 256 bytes, no spaces\n");
-        } else {
-            _ = kv_addset(args[0].ptr, @intCast(args[0].len), args[1].ptr, @intCast(args[1].len));
-            reply.add("+OK\n");
-        }
-    } else if (eql(cmd, "HASSET")) {
-        if (args.len != 2) {
-            reply.add("-ERR HASSET needs <key> <member>\n");
-        } else if (!validToken(args[0]) or !validToken(args[1])) {
-            reply.add("-ERR bad key/member\n");
-        } else {
-            reply.add(":");
-            reply.addInt(kv_hasset(args[0].ptr, @intCast(args[0].len), args[1].ptr, @intCast(args[1].len)));
-            reply.add("\n");
-        }
-    } else {
-        reply.add("-ERR unknown command '");
-        reply.add(cmd);
-        reply.add("'\n");
-    }
-    return @intCast(reply.len);
+    const quit = run(tokens[0], tokens[1..count], &reply);
+    const quit_bit: i64 = if (quit) @as(i64, 1) << 32 else 0;
+    return @as(i64, @intCast(reply.len)) | quit_bit;
 }

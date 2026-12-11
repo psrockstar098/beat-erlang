@@ -12,14 +12,44 @@
 //! * zwasm's Linker path (host imports) runs the INTERPRETER; the
 //!   JIT is only reachable for import-free modules. Actors need
 //!   host imports, so VM Zig is interpreter-backed today.
-//! * zwasm is single-threaded per process, so VM mode is a single
-//!   host thread regardless of --workers.
+//! * zwasm is single-threaded per PROCESS, not merely per Engine
+//!   (its include/zwasm.h "Threads" section: stores share
+//!   process-global state, e.g. the exception-unwinder table and
+//!   the interpreter dispatch table, which is lazily initialized
+//!   behind a plain bool). Per-worker Vm instances on separate
+//!   threads are therefore NOT safe with this zwasm version; VM
+//!   mode is a single host thread regardless of --workers.
 //! * One instance per connection does not scale to 50k+ held
 //!   connections (each instance carries at least a 64 KiB linear
 //!   memory), so connections are pinned round-robin onto a bounded
-//!   actor pool (--vm-actors, default 128). Per-connection FIFO
+//!   actor pool (--vm-actors, default 64). Per-connection FIFO
 //!   holds because dispatch is synchronous in the epoll loop.
 //!   Spawned actors beyond the pool are real extra instances.
+//!
+//! Guest ABI (vm_guest.zig is the reference guest; external
+//! modules must match exactly — signatures are validated at
+//! instantiate time, see validateGuestAbi):
+//!   imports env.self_id() i32
+//!           env.log(ptr, len) void
+//!           env.send(to, ptr, len) i32        (0 ok, -1 no actor/full)
+//!           env.spawn(module_id) i32         (new actor id, -1 failed)
+//!           env.kv_get(kp,kl,op,oc) i32      (full value len, -1 missing;
+//!                                              copies min(len, oc) bytes)
+//!           env.kv_set(kp,kl,vp,vl) i32      (0 ok, -1 error)
+//!           env.kv_del(kp,kl) i32            (1 deleted, 0 absent, -1 error)
+//!           env.kv_incr(kp,kl,out) i32       (0 ok + i64 LE at out, -1 error;
+//!                                              out-param so a legit -1 value
+//!                                              cannot collide with the error)
+//!           env.kv_addset(kp,kl,mp,ml) i32   (0 ok, -1 error)
+//!           env.kv_hasset(kp,kl,mp,ml) i32   (1 present, 0 absent)
+//!   exports memory, init() void,
+//!           handle(ptr, len, out, out_cap) i64
+//!             bits 0..31: reply length (<= out_cap)
+//!             bit 32:     quit after sending the reply
+//!             bits 33..63: must be zero (else protocol violation,
+//!                          actor is restarted, connection crashed)
+//!           msg_buf() i32, out_buf() i32       (host scratch buffers,
+//!                                              msg_cap / out_cap bytes)
 
 const std = @import("std");
 const zwasm = @import("zwasm");
@@ -33,11 +63,20 @@ const Caller = zwasm.Caller;
 pub const guest_v1 = @embedFile("vm_guest_v1");
 pub const guest_v2 = @embedFile("vm_guest_v2");
 
-pub const default_actors = 128;
+/// Pool of 64: dispatch is synchronous on one host thread, so the
+/// pool bounds distinct actor state, not throughput. 64 instances
+/// x 64 KiB guest memory = 4 MiB, and the interpreter working set
+/// (dispatch table + hot instances) stays L3-resident far better
+/// than at 128; 64 is still far more state isolation than one
+/// thread can execute concurrently. --vm-actors overrides.
+pub const default_actors = 64;
 pub const default_fuel: u64 = 1_000_000;
 pub const max_actors = 4096;
 const mailbox_cap = 1024;
-const msg_cap = 16 * 1024;
+/// Guest scratch buffers, sized so msg (8 KiB) + out (4 KiB) +
+/// 16 KiB stack + globals fit one 64 KiB linear-memory page.
+const msg_cap = 8 * 1024;
+const out_cap = 4 * 1024;
 
 pub const Options = struct {
     actors: usize = default_actors,
@@ -50,9 +89,23 @@ pub const Options = struct {
 
 pub const Outcome = event_loop_mod.LineOutcome;
 
+const HandleFn = zwasm.TypedFunc(fn (i32, i32, i32, i32) i64);
+
 const Actor = struct {
     id: u32,
+    /// Valid only while `alive`. A failed (re)instantiate leaves
+    /// alive=false and inst untouched (stale/undefined) — every
+    /// use is gated on alive, so there is no double-deinit and no
+    /// use of a half-initialized instance.
     inst: zwasm.Instance,
+    alive: bool = false,
+    /// Cached handle export. Note: zwasm's TypedFunc still passes
+    /// the export name to Instance.invoke, which linear-scans the
+    /// export table per call — there is no index-based invoke in
+    /// the facade, so this only saves rebuilding the wrapper.
+    /// Points at &actor.inst; Actor is heap-allocated and never
+    /// moves, and the cache is refreshed on every instantiate.
+    handle_fn: ?HandleFn = null,
     mailbox: std.ArrayList([]u8) = .empty,
     restarts: u64 = 0,
     msg_ptr: u32 = 0,
@@ -75,6 +128,12 @@ pub const Vm = struct {
     restarts_total: u64 = 0,
     fuel_traps: u64 = 0,
     hotswaps: u64 = 0,
+    /// Total queued mailbox messages + which actors hold them.
+    /// drainMailboxes is called after every command; with these
+    /// the common no-mail case is one compare instead of scanning
+    /// every actor, and a drain visits only actors with mail.
+    pending_msgs: usize = 0,
+    pending_bits: [max_actors / 64]u64 = @splat(0),
 
     /// Heap-allocated: host-import context points back at the Vm,
     /// and the Linker holds a pointer to the Engine inside it, so
@@ -97,6 +156,10 @@ pub const Vm = struct {
         errdefer self.module.deinit();
         self.linker = zwasm.Linker.init(&self.engine);
         errdefer self.linker.deinit();
+        // Registered last so it runs first: instances must be
+        // deinited before linker/module/engine on pool-spawn
+        // failure (previously they leaked and outlived the engine).
+        errdefer self.deinitActors();
         try self.defineImports();
         for (0..self.pool_len) |_| {
             _ = try self.spawnActor();
@@ -105,17 +168,35 @@ pub const Vm = struct {
     }
 
     pub fn deinit(self: *Vm) void {
-        for (self.actors.items) |actor| {
-            actor.inst.deinit();
+        self.deinitActors();
+        self.linker.deinit();
+        self.module.deinit();
+        self.engine.deinit();
+        self.allocator.destroy(self);
+    }
+
+    fn deinitActors(self: *Vm) void {
+        // Index loop: never hold the actors slice across a call
+        // that can run guest code and SPAWN (append may realloc).
+        var i: usize = 0;
+        while (i < self.actors.items.len) : (i += 1) {
+            const actor = self.actors.items[i];
+            if (actor.alive) actor.inst.deinit();
             for (actor.mailbox.items) |m| self.allocator.free(m);
             actor.mailbox.deinit(self.allocator);
             self.allocator.destroy(actor);
         }
         self.actors.deinit(self.allocator);
-        self.linker.deinit();
-        self.module.deinit();
-        self.engine.deinit();
-        self.allocator.destroy(self);
+        self.pending_msgs = 0;
+        self.pending_bits = @splat(0);
+    }
+
+    fn setPendingBit(self: *Vm, id: u32) void {
+        self.pending_bits[id / 64] |= @as(u64, 1) << @intCast(id % 64);
+    }
+
+    fn clearPendingBit(self: *Vm, id: u32) void {
+        self.pending_bits[id / 64] &= ~(@as(u64, 1) << @intCast(id % 64));
     }
 
     fn defineImports(self: *Vm) !void {
@@ -128,42 +209,78 @@ pub const Vm = struct {
         try lk.defineFuncCtx("env", "kv_get", ctx, fn (*Caller, i32, i32, i32, i32) i32, hostKvGet);
         try lk.defineFuncCtx("env", "kv_set", ctx, fn (*Caller, i32, i32, i32, i32) i32, hostKvSet);
         try lk.defineFuncCtx("env", "kv_del", ctx, fn (*Caller, i32, i32) i32, hostKvDel);
-        try lk.defineFuncCtx("env", "kv_incr", ctx, fn (*Caller, i32, i32) i64, hostKvIncr);
+        try lk.defineFuncCtx("env", "kv_incr", ctx, fn (*Caller, i32, i32, i32) i32, hostKvIncr);
         try lk.defineFuncCtx("env", "kv_addset", ctx, fn (*Caller, i32, i32, i32, i32) i32, hostKvAddSet);
         try lk.defineFuncCtx("env", "kv_hasset", ctx, fn (*Caller, i32, i32, i32, i32) i32, hostKvHasSet);
     }
 
+    /// Instantiate into a dead actor. On any failure the new
+    /// instance is deinited here and the actor stays dead
+    /// (alive=false) — callers never see a half-live instance.
     fn instantiate(self: *Vm, actor: *Actor) !void {
-        actor.inst = try self.linker.instantiate(&self.module, .{
+        std.debug.assert(!actor.alive);
+        var inst = try self.linker.instantiate(&self.module, .{
             .fuel = .{ .limited = self.fuel },
             .max_memory_pages = .{ .limited = 32 },
         });
-        actor.msg_ptr = @intCast(try actor.inst.typedFunc(fn () i32, "msg_buf").call(.{}));
-        actor.out_ptr = @intCast(try actor.inst.typedFunc(fn () i32, "out_buf").call(.{}));
+        errdefer inst.deinit();
+        try validateGuestAbi(&inst);
+        const msg_ptr = try inst.typedFunc(fn () i32, "msg_buf").call(.{});
+        const out_ptr = try inst.typedFunc(fn () i32, "out_buf").call(.{});
+        if (msg_ptr < 0 or out_ptr < 0) return error.BadGuestBuffer;
+        const mem = inst.memory() orelse return error.NoGuestMemory;
+        const mem_len = mem.slice().len;
+        if (@as(usize, @intCast(msg_ptr)) + msg_cap > mem_len or
+            @as(usize, @intCast(out_ptr)) + out_cap > mem_len)
+            return error.GuestBufferOutOfRange;
+        // init() may call self_id/send/spawn; restore the caller's
+        // `current` afterwards (nested spawn from a running actor).
+        const prev = self.current;
         self.current = actor;
-        defer self.current = null;
-        actor.inst.setFuel(self.fuel);
-        try actor.inst.typedFunc(fn () void, "init").call(.{});
+        defer self.current = prev;
+        inst.setFuel(self.fuel);
+        try inst.typedFunc(fn () void, "init").call(.{});
+        actor.inst = inst;
+        actor.alive = true;
+        actor.msg_ptr = @intCast(msg_ptr);
+        actor.out_ptr = @intCast(out_ptr);
+        actor.handle_fn = actor.inst.typedFunc(fn (i32, i32, i32, i32) i64, "handle");
     }
 
     pub fn spawnActor(self: *Vm) !*Actor {
         if (self.actors.items.len >= max_actors) return error.TooManyActors;
         const actor = try self.allocator.create(Actor);
-        errdefer self.allocator.destroy(actor);
         actor.* = .{
             .id = @intCast(self.actors.items.len),
             .inst = undefined,
         };
+        // Append BEFORE instantiate: id == index is the invariant
+        // hostSend/execute rely on, and init() may spawn further
+        // actors, which must get later ids. If instantiate fails
+        // the slot stays as a dead actor (alive=false); deliver()
+        // retries it through restart(), so the id is never reused
+        // and no instance leaks.
+        self.actors.append(self.allocator, actor) catch |err| {
+            self.allocator.destroy(actor);
+            return err;
+        };
         try self.instantiate(actor);
-        try self.actors.append(self.allocator, actor);
         return actor;
     }
 
     /// One-for-one supervision: a trapped/fuel-exhausted actor is
     /// replaced with a fresh instance of the current module; its
     /// state resets, its mailbox is dropped, nobody else notices.
+    /// If re-instantiate fails the actor stays dead and deliver()
+    /// retries on the next message.
     fn restart(self: *Vm, actor: *Actor) void {
-        actor.inst.deinit();
+        if (actor.alive) {
+            actor.inst.deinit();
+            actor.alive = false;
+            actor.handle_fn = null;
+        }
+        self.pending_msgs -= actor.mailbox.items.len;
+        self.clearPendingBit(actor.id);
         for (actor.mailbox.items) |m| self.allocator.free(m);
         actor.mailbox.clearRetainingCapacity();
         actor.restarts += 1;
@@ -176,17 +293,23 @@ pub const Vm = struct {
     /// Hot-swap: compile a new module version and restart every
     /// actor onto it. The host, connections, store and WAL never
     /// drop; only actor state resets (Erlang code-change semantics
-    /// without state migration — documented limit).
+    /// without state migration — documented limit). Compile is the
+    /// only fallible step and happens before anything changes.
     pub fn hotSwap(self: *Vm, module_bytes: []const u8) !void {
-        var new_module = try self.engine.compile(module_bytes);
+        const new_module = try self.engine.compile(module_bytes);
         // Restart actors onto the new module first; only retire
-        // the old module once no instance references it.
+        // the old module once no instance references it. Actors
+        // spawned by init() during the restart are already on the
+        // new module, so only the pre-swap count is restarted.
+        // Index loop: restart runs guest init(), which may SPAWN
+        // and realloc the actors slice.
         const old = self.module;
         self.module = new_module;
-        for (self.actors.items) |actor| self.restart(actor);
+        const count = self.actors.items.len;
+        var i: usize = 0;
+        while (i < count) : (i += 1) self.restart(self.actors.items[i]);
         var old_mut = old;
         old_mut.deinit();
-        _ = &new_module;
         self.generation += 1;
         self.hotswaps += 1;
     }
@@ -203,8 +326,15 @@ pub const Vm = struct {
                 return;
             };
         } else {
-            self.embedded_v2 = !self.embedded_v2;
-            try self.hotSwap(if (self.embedded_v2) guest_v2 else guest_v1);
+            // Flip the flag only after the swap succeeds, or a
+            // failed compile desyncs it from the running module
+            // and the next HOTSWAP reloads the same version.
+            const target = !self.embedded_v2;
+            self.hotSwap(if (target) guest_v2 else guest_v1) catch |err| {
+                try out.print(self.allocator, "-ERR hotswap compile failed: {}\n", .{err});
+                return;
+            };
+            self.embedded_v2 = target;
         }
         try out.print(self.allocator, "+OK hot-swapped generation {d}\n", .{self.generation});
     }
@@ -218,19 +348,26 @@ pub const Vm = struct {
             try out.appendSlice(self.allocator, "-ERR line too long\n");
             return .replied;
         }
+        if (!actor.alive) {
+            // Dead slot (failed spawn/restart): supervision retry.
+            self.restart(actor);
+            if (!actor.alive) return .crashed;
+        }
         const mem = actor.inst.memory() orelse return error.NoGuestMemory;
         const slice = mem.slice();
-        if (actor.msg_ptr + line.len > slice.len or actor.out_ptr + msg_cap > slice.len)
+        if (actor.msg_ptr + line.len > slice.len or actor.out_ptr + out_cap > slice.len)
             return error.GuestBufferOutOfRange;
         @memcpy(slice[actor.msg_ptr..][0..line.len], line);
+        const prev = self.current;
         self.current = actor;
-        defer self.current = null;
+        defer self.current = prev;
         actor.inst.setFuel(self.fuel);
-        const rc = actor.inst.typedFunc(fn (i32, i32, i32, i32) i32, "handle").call(.{
+        const handle_fn = actor.handle_fn orelse return .crashed;
+        const rc = handle_fn.call(.{
             @as(i32, @intCast(actor.msg_ptr)),
             @as(i32, @intCast(line.len)),
             @as(i32, @intCast(actor.out_ptr)),
-            @as(i32, msg_cap),
+            @as(i32, out_cap),
         }) catch |err| {
             if (err == error.OutOfFuel) {
                 self.fuel_traps += 1;
@@ -241,38 +378,68 @@ pub const Vm = struct {
             self.restart(actor);
             return .crashed;
         };
+        // Decode the ABI word (see header). Anything outside the
+        // defined bits/length is a guest protocol violation, not
+        // a host panic: restart the actor, crash the connection.
+        const bits: u64 = @bitCast(rc);
+        const reply_len: usize = @intCast(bits & 0xffff_ffff);
+        const quit = (bits >> 32) & 1 == 1;
+        if (bits >> 33 != 0 or reply_len > out_cap) {
+            std.debug.print("vm: actor {d} bad handle return 0x{x}; restarting\n", .{ actor.id, bits });
+            self.restart(actor);
+            return .crashed;
+        }
         // Refresh the slice: a host import may have grown memory.
         const mem2 = actor.inst.memory() orelse return error.NoGuestMemory;
         const slice2 = mem2.slice();
-        if (rc >= 0) {
-            const n: usize = @intCast(rc);
-            try out.appendSlice(self.allocator, slice2[actor.out_ptr..][0..@min(n, msg_cap)]);
-            return .replied;
+        if (actor.out_ptr + reply_len > slice2.len) {
+            self.restart(actor);
+            return .crashed;
         }
-        // Guest encodes quit as -(reply_len) - 2 (+BYE still sent).
-        const n: usize = @intCast(-rc - 2);
-        try out.appendSlice(self.allocator, slice2[actor.out_ptr..][0..@min(n, msg_cap)]);
-        return .quit;
+        try out.appendSlice(self.allocator, slice2[actor.out_ptr..][0..reply_len]);
+        return if (quit) .quit else .replied;
     }
 
     /// Drain actor mailboxes (send/spawn traffic) with a bounded
     /// number of deliveries so a message storm cannot monopolize
-    /// the loop — the mailbox-level fairness guard.
+    /// the loop — the mailbox-level fairness guard. Round-robin:
+    /// one message per pending actor per round. Index/bitset
+    /// iteration only: deliver() runs guest code, which may SPAWN
+    /// and realloc the actors slice (the old slice-capturing loop
+    /// was a use-after-free) or queue more mail (picked up next
+    /// round via pending_bits).
     fn drainMailboxes(self: *Vm) void {
+        if (self.pending_msgs == 0) return;
         var budget: usize = 1024;
         var sink: std.ArrayList(u8) = .empty;
         defer sink.deinit(self.allocator);
-        while (budget > 0) {
+        while (budget > 0 and self.pending_msgs > 0) {
             var progressed = false;
-            for (self.actors.items) |actor| {
+            for (&self.pending_bits, 0..) |*word_ptr, wi| {
+                var word = word_ptr.*;
+                while (word != 0 and budget > 0) {
+                    const bit: usize = @ctz(word);
+                    word &= word - 1;
+                    const idx = wi * 64 + bit;
+                    if (idx >= self.actors.items.len) {
+                        self.clearPendingBit(@intCast(idx));
+                        continue;
+                    }
+                    const actor = self.actors.items[idx];
+                    if (actor.mailbox.items.len == 0) {
+                        self.clearPendingBit(actor.id);
+                        continue;
+                    }
+                    const msg = actor.mailbox.orderedRemove(0);
+                    self.pending_msgs -= 1;
+                    if (actor.mailbox.items.len == 0) self.clearPendingBit(actor.id);
+                    sink.clearRetainingCapacity();
+                    _ = self.deliver(actor, msg, &sink) catch {};
+                    self.allocator.free(msg);
+                    budget -= 1;
+                    progressed = true;
+                }
                 if (budget == 0) break;
-                if (actor.mailbox.items.len == 0) continue;
-                const msg = actor.mailbox.orderedRemove(0);
-                defer self.allocator.free(msg);
-                sink.clearRetainingCapacity();
-                _ = self.deliver(actor, msg, &sink) catch {};
-                budget -= 1;
-                progressed = true;
             }
             if (!progressed) break;
         }
@@ -302,6 +469,7 @@ pub const Vm = struct {
     }
 
     pub fn engineKind(self: *Vm) []const u8 {
+        if (self.actors.items.len == 0 or !self.actors.items[0].alive) return "none";
         return @tagName(self.actors.items[0].inst.engine());
     }
 
@@ -316,6 +484,26 @@ pub const Vm = struct {
         return self.execute(conn_id, line, out);
     }
 };
+
+/// Reject modules whose exports don't match the ABI exactly.
+/// zwasm's invoke checks arity only and marshals results by the
+/// export's actual type, so an old-ABI module (handle -> i32)
+/// would otherwise hand the host a mis-typed result word.
+fn validateGuestAbi(inst: *zwasm.Instance) !void {
+    const handle = inst.exportFuncSig("handle") orelse return error.BadGuestAbi;
+    if (handle.params.len != 4 or handle.results.len != 1) return error.BadGuestAbi;
+    for (handle.params) |p| {
+        if (std.meta.activeTag(p) != .i32) return error.BadGuestAbi;
+    }
+    if (std.meta.activeTag(handle.results[0]) != .i64) return error.BadGuestAbi;
+    for ([_][]const u8{ "msg_buf", "out_buf" }) |name| {
+        const sig = inst.exportFuncSig(name) orelse return error.BadGuestAbi;
+        if (sig.params.len != 0 or sig.results.len != 1) return error.BadGuestAbi;
+        if (std.meta.activeTag(sig.results[0]) != .i32) return error.BadGuestAbi;
+    }
+    const init_sig = inst.exportFuncSig("init") orelse return error.BadGuestAbi;
+    if (init_sig.params.len != 0 or init_sig.results.len != 0) return error.BadGuestAbi;
+}
 
 /// VM serving entry: single epoll loop (zwasm is single-threaded
 /// per process), every line executed inside a WASM actor.
@@ -333,6 +521,15 @@ pub fn serveVm(
 }
 
 // -- host imports ----------------------------------------------------------
+//
+// Zero heap allocation in the KV imports: guest slices are passed
+// straight to the store, which copies key/value/member
+// synchronously before returning (putValueLocked and
+// getOrPutOwned dupe key+value, OrSet dupes member+tag, WAL
+// appendParts copies into its pending buffer, replication
+// payloads are formatted into stack buffers). The guest is not
+// running while a host import executes, so the slices cannot
+// move under the store.
 
 fn guestSlice(caller: *Caller, ptr: i32, len: i32) []const u8 {
     if (ptr < 0 or len < 0) return &.{};
@@ -340,7 +537,17 @@ fn guestSlice(caller: *Caller, ptr: i32, len: i32) []const u8 {
     const slice = mem.slice();
     const p: usize = @intCast(ptr);
     const n: usize = @intCast(len);
-    if (p + n > slice.len) return &.{};
+    if (p > slice.len or n > slice.len - p) return &.{};
+    return slice[p..][0..n];
+}
+
+fn guestOutSlice(caller: *Caller, ptr: i32, len: i32) ?[]u8 {
+    if (ptr < 0 or len < 0) return null;
+    const mem = caller.memory() orelse return null;
+    const slice = mem.slice();
+    const p: usize = @intCast(ptr);
+    const n: usize = @intCast(len);
+    if (p > slice.len or n > slice.len - p) return null;
     return slice[p..][0..n];
 }
 
@@ -366,73 +573,58 @@ fn hostSend(caller: *Caller, to: i32, ptr: i32, len: i32) i32 {
         vm.allocator.free(msg);
         return -1;
     };
+    vm.pending_msgs += 1;
+    vm.setPendingBit(target.id);
     return 0;
 }
 
 fn hostSpawn(caller: *Caller, module_id: i32) i32 {
     const vm = caller.data(Vm);
     if (module_id != 0) return -1;
-    // Spawning instantiates a new instance; the caller's instance
-    // is mid-invoke on the same engine (single-threaded). Restore
-    // `current` afterwards — instantiate() sets it to the child.
-    const parent = vm.current;
+    // Spawning instantiates a new instance mid-invoke on the same
+    // engine (single-threaded); instantiate() restores `current`
+    // to the parent actor afterwards.
     const actor = vm.spawnActor() catch return -1;
-    vm.current = parent;
     return @intCast(actor.id);
 }
 
 fn hostKvGet(caller: *Caller, kp: i32, kl: i32, op: i32, oc: i32) i32 {
     const vm = caller.data(Vm);
     const key = guestSlice(caller, kp, kl);
-    const value = vm.store.get(key, vm.allocator) catch return -1;
-    const v = value orelse return -1;
-    defer vm.allocator.free(v);
-    if (op < 0 or oc < 0) return -1;
-    const mem = caller.memory() orelse return -1;
-    const slice = mem.slice();
-    const p: usize = @intCast(op);
-    const cap: usize = @intCast(oc);
-    if (p + cap > slice.len) return -1;
-    const n = @min(v.len, cap);
-    @memcpy(slice[p..][0..n], v[0..n]);
-    return @intCast(n);
+    const out = guestOutSlice(caller, op, oc) orelse return -1;
+    // Returns the full value length; > out.len means truncated.
+    const n = vm.store.getIntoSlice(key, out) orelse return -1;
+    return @intCast(@min(n, std.math.maxInt(i32)));
 }
 
 fn hostKvSet(caller: *Caller, kp: i32, kl: i32, vp: i32, vl: i32) i32 {
     const vm = caller.data(Vm);
-    // Copy out of guest memory before touching the store: the
-    // slices alias the guest's linear memory.
-    const key = vm.allocator.dupe(u8, guestSlice(caller, kp, kl)) catch return -1;
-    defer vm.allocator.free(key);
-    const value = vm.allocator.dupe(u8, guestSlice(caller, vp, vl)) catch return -1;
-    defer vm.allocator.free(value);
-    vm.store.set(key, value) catch return -1;
+    vm.store.set(guestSlice(caller, kp, kl), guestSlice(caller, vp, vl)) catch return -1;
     return 0;
 }
 
 fn hostKvDel(caller: *Caller, kp: i32, kl: i32) i32 {
     const vm = caller.data(Vm);
-    const key = vm.allocator.dupe(u8, guestSlice(caller, kp, kl)) catch return -1;
-    defer vm.allocator.free(key);
-    const deleted = vm.store.del(key) catch return -1;
+    const deleted = vm.store.del(guestSlice(caller, kp, kl)) catch return -1;
     return if (deleted) 1 else 0;
 }
 
-fn hostKvIncr(caller: *Caller, kp: i32, kl: i32) i64 {
+fn hostKvIncr(caller: *Caller, kp: i32, kl: i32, out_ptr: i32) i32 {
     const vm = caller.data(Vm);
-    const key = vm.allocator.dupe(u8, guestSlice(caller, kp, kl)) catch return -1;
-    defer vm.allocator.free(key);
-    return vm.store.incr(key) catch -1;
+    const out = guestOutSlice(caller, out_ptr, 8) orelse return -1;
+    const value = vm.store.incr(guestSlice(caller, kp, kl)) catch return -1;
+    std.mem.writeInt(i64, out[0..8], value, .little);
+    return 0;
 }
 
 fn hostKvAddSet(caller: *Caller, kp: i32, kl: i32, mp: i32, ml: i32) i32 {
     const vm = caller.data(Vm);
-    const key = vm.allocator.dupe(u8, guestSlice(caller, kp, kl)) catch return -1;
-    defer vm.allocator.free(key);
-    const member = vm.allocator.dupe(u8, guestSlice(caller, mp, ml)) catch return -1;
-    defer vm.allocator.free(member);
-    const tag = vm.store.addSet(key, member) catch return -1;
-    vm.allocator.free(tag);
+    var tag_buf: [128]u8 = undefined;
+    _ = vm.store.addSetFast(
+        guestSlice(caller, kp, kl),
+        guestSlice(caller, mp, ml),
+        &tag_buf,
+    ) catch return -1;
     return 0;
 }
 
@@ -562,6 +754,7 @@ test "vm: spawn and send between actors" {
     try testing.expectEqualStrings(":0\n", sent);
     // Mailbox drained after execute: actor 2 handled the PING.
     try testing.expectEqual(@as(usize, 0), vm.actors.items[2].mailbox.items.len);
+    try testing.expectEqual(@as(usize, 0), vm.pending_msgs);
     const self_reply = try execLine(vm, 1, "SELF");
     defer testing.allocator.free(self_reply);
     try testing.expectEqualStrings(":1\n", self_reply);

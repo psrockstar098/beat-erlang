@@ -128,7 +128,7 @@ pub fn build(b: *std.Build) void {
             });
             guest.entry = .disabled;
             guest.rdynamic = true;
-            guest.stack_size = 64 * 1024;
+            guest.stack_size = 16 * 1024;
             bins[i] = guest.getEmittedBin();
         }
         break :blk bins;
