@@ -65,6 +65,18 @@ if sudo -n true 2>/dev/null; then
   sudo -n sysctl -w vm.max_map_count=1048576 >/dev/null 2>&1 || true
   # Conntrack hash buckets (writable only via sysfs on some kernels).
   echo 262144 | sudo -n tee /sys/module/nf_conntrack/parameters/hashsize >/dev/null 2>&1 || true
+  log "nf_conntrack hashsize = $(cat /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null || echo unknown)"
+  # Loopback transmit queue: default txqueuelen 1000 drops SYN
+  # bursts long before backlogs above matter. Prime suspect for
+  # the remaining connect cliff between 100k and 200k held.
+  log "before lo txqueuelen = $(cat /sys/class/net/lo/tx_queue_len 2>/dev/null || echo unknown)"
+  sudo -n ip link set lo txqueuelen 100000 2>/dev/null || true
+  log "after  lo txqueuelen = $(cat /sys/class/net/lo/tx_queue_len 2>/dev/null || echo unknown)"
+  sudo -n sysctl -w net.ipv4.tcp_syncookies=1 >/dev/null 2>&1 || true
+  sudo -n sysctl -w net.core.rmem_default=4096 >/dev/null 2>&1 || true
+  sudo -n sysctl -w net.core.wmem_default=4096 >/dev/null 2>&1 || true
+  sudo -n sysctl -w net.netfilter.nf_conntrack_tcp_timeout_time_wait=30 >/dev/null 2>&1 || true
+  log "sockstat: $(head -2 /proc/net/sockstat 2>/dev/null | tr '\n' ' ')"
   log "tuning applied via sudo (best-effort)"
 else
   log "tuning skipped: no passwordless sudo here"

@@ -69,9 +69,13 @@ attempt_500k() {
   tail -5 "$log" >&2 || true
   if [[ "$rc" == "124" || "$rc" == "137" ]]; then
     # timeout killed the harness; make sure no orphan server keeps
-    # the port/memory for the next attempt (CI runner only).
-    pkill -f 'beat-zig|beam\.smp' 2>/dev/null || true
-    sleep 2
+    # the port/memory for the next attempt (CI runner only). The
+    # harness re-execs under sudo prlimit, so its server child is
+    # root-owned — pkill needs sudo too (seen 2026-12-11: orphan
+    # held port 5555, next two attempts died AddressInUse).
+    sudo -n pkill -9 -f 'beat-zig|beam\.smp' 2>/dev/null || true
+    pkill -9 -f 'beat-zig|beam\.smp' 2>/dev/null || true
+    sleep 3
   fi
   return 0
 }

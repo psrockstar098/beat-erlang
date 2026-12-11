@@ -1454,6 +1454,7 @@ struct RampClient {
     long attempted = 0, added = 0, not_attempted = 0;
     double started = now_s();
     double last_rss_poll = 0;
+    long last_progress_mark = held() / 25000;
     int ep = ::epoll_create1(0);
 
     while (held() < target) {
@@ -1544,6 +1545,14 @@ struct RampClient {
       }
 
       server.poll_rss();
+      // Progress evidence for large ramps: if a 500k attempt times
+      // out, the log must show how far connecting actually got.
+      if (held() / 25000 > last_progress_mark) {
+        last_progress_mark = held() / 25000;
+        std::fprintf(stderr, "connect progress: held %ld / %ld at %.1fs\n",
+                     held(), target, now_s() - started);
+        std::fflush(stderr);
+      }
       if (stop_after_batch && held() < target) {
         not_attempted += target - held();
         break;

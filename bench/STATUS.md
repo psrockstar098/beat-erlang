@@ -21,6 +21,19 @@ the 45-min job budget allows), logged to
 `bench/results/500k-<label>.log/.json`. No 500k number is claimed
 until a run artifact shows held/errors.
 
+Iteration 1 (runs 48861985559 + 48862388992, both success on the
+main compare): tuning applied cleanly (somaxconn 4096→65535,
+conntrack 262k→1M, tcp_mem raised, port range widened). Connect
+cliff moved: 100k level now connects in ~0.7–1.6 s (was ~35 s),
+but 200k still takes ~173–303 s per impl. 500k zig-multi timed
+out at the 600 s cap during connect in both runs (no held number
+recorded); Erlang 500k also timed out; VM/single attempts in one
+run died instantly on an orphaned root-owned server holding the
+port (cleanup fixed with sudo pkill). Iteration 2 adds loopback
+txqueuelen 1000→100000 (SYN-burst drops), conntrack hashsize
+logging, and connect progress logging every 25k held so a timeout
+shows exactly how far it got.
+
 ## 2026-12-11 — run 48838924699 (commit `879f372`) ✅
 
 All four held 200k, 0 errors at every level. Erlang fixed (AI Studio
