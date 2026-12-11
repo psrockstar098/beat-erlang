@@ -11,35 +11,39 @@ snapshots, gossip replication on both sides.
 
 ## Results — CI connection ramp (2026-12-11)
 
-Run [48782217954](https://github.com/psrockstar098/beat-erlang/actions/runs/48782217954)
-(commit `f1d4bec`): mixed workload, 5 s per level, connections
-cumulative, identical parameters, sequential. Zig runs twice:
-`--workers 1` (single-core) and `--workers auto` (multi-core
-SO_REUSEPORT reactors + key-sharded store, the default). All
-three held every level; Zig 0 errors in both modes.
+Run [48789257437](https://github.com/psrockstar098/beat-erlang/actions/runs/48789257437)
+(commit `d38c3e2`): C++ harness (replaced the Python load
+generator, which was the bottleneck), mixed, 5 s/level,
+cumulative, identical parameters, sequential, 4 vCPU runner.
+Client binds 127/8 loopback aliases above 20k and raises the fd
+hard limit, so 50k/100k/200k all ran. Zig twice: `--workers 1`
+(single-core) and `--workers auto` (multi-core, default); both
+held 200,000 with 0 errors. Erlang held = established at measure
+start; its errors are part of the result. CPU%: 100% = one core.
 
-| Held | Zig single ops/s | p99 | RSS | Zig multi ops/s | p99 | RSS | Erlang ops/s | p99 | RSS | Erlang errors |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1000 | 57859.0 | 23.695 ms | 17.0 MB | 51431.6 | 24.804 ms | 15.9 MB | 8770.3 | 304.312 ms | 85.7 MB | 0 |
-| 5000 | 52295.5 | 128.362 ms | 49.3 MB | 44460.5 | 127.088 ms | 30.4 MB | 6302.5 | 1693.022 ms | 148.4 MB | 0 |
-| 10000 | 53662.8 | 270.932 ms | 78.8 MB | 45432.1 | 232.427 ms | 39.3 MB | 6658.5 | 3599.271 ms | 210.2 MB | 0 |
-| 20000 | 51504.4 | 610.489 ms | 146.3 MB | 44904.7 | 460.011 ms | 59.8 MB | 4045.2 | 4969.038 ms | 965.9 MB | 10287 |
+| Held | Zig single ops/s (p99) | Zig multi ops/s (p99) | Erlang ops/s (p99) | Erlang errors |
+|---:|---|---|---|---:|
+| 50000 | 85374.9 (591 ms) | 127904.8 (544 ms) | 7407.8 (4046 ms) | 48422 |
+| 100000 | 79336.0 (1300 ms) | 115474.8 (1128 ms) | 14099.2 (1447 ms) | 54345 |
+| 200000 | 72645.7 (2657 ms) | 118548.7 (2363 ms) | 213.6 (110 ms), held 47155 | 47155 |
 
-Honest read: the ramp is bounded by the Python load generator
-(one request at a time per connection), so ops/s here measures
-latency under that client, not server capacity. Multi-core pays
-a cross-core hop per op and shows lower ops/s than single-core
-on this shape, but better p99 at 20,000 (460 vs 610 ms) and far
-lower RSS (59.8 vs 146.3 MB). Locally (shared 4-CPU VM, Python
-client) pipelined mixed medians: 1 conn single 851,860 vs multi
-139,833 ops/s; 8 conns single 793,742 vs multi 337,839 —
-single-core wins pipelined shapes here; multi-core is for
-many-connection parallelism on real cores, unproven above this
-client's ceiling. Runner variance between CI runs is ~20%
-(Erlang 5,523 -> 8,770 ops/s at 1000 vs the previous ramp), so
-small deltas are not claimed as wins. Erlang broke under load
-at 20,000 (server-limited errors). Kill-test recovery: Zig
-204.8 ms, Erlang 507.9 ms, data survived both.
+| Held | ZS RSS | CPU | B/conn | ZM RSS | CPU | B/conn | Erlang RSS | CPU | B/conn |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 50000 | 304.1 MB | 78.9% | 6164 | 109.9 MB | 155.5% | 2177 | 2307.6 MB | 193.9% | 47144 |
+| 100000 | 606.9 MB | 86.6% | 6303 | 200.7 MB | 165.5% | 2041 | 3249.3 MB | 165.8% | 12540 |
+| 200000 | 1064.7 MB | 90.0% | 5552 | 294.8 MB | 192.8% | 1515 | 6652.1 MB | 124.5% | 7316 |
+
+Honest read: client and server share the 4 vCPUs (client CPU
+141–268%); at one request at a time per connection, latency is
+queueing arithmetic (held ÷ ops/s) — throughput, errors, CPU
+and bytes/conn are the signal. Multi-core ~1.6× single-core
+ops/s at 200k on ~¼ the RSS; single-core CPU 90% is one
+saturated core. Erlang reset connections from 50k up, collapsed
+at 200k. Runner variance is large between runs (Zig single 50k:
+46k ops/s previous run, 85k here) — compare within a run.
+History: Python-harness 1k–20k ramps/bad runs in
+`bench/STATUS.md`; kill-test Zig 204.8 ms, Erlang 507.9 ms,
+data survived both (Python harness).
 
 ## Capability matrix
 
@@ -98,10 +102,10 @@ CI compare runs zig-single, zig-multi and Erlang.
 
 ## Honest limits
 
-- Zig's ceiling is above 20,000 and unmeasured: one client IP caps
-  around ~28k ephemeral ports per destination.
-- A true 500k–1M test needs a large host, multiple client
-  IPs/machines, and fd/sysctl tuning. Untested; CI ramps to 20,000.
+- Zig's ceiling is above 200,000 and unmeasured. A true
+  500k–1M test needs a large host, multiple load-generator
+  machines, and fd/sysctl tuning; client+server sharing one
+  4 vCPU runner caps measurement before the server does.
 - GPU and eBPF are planned only. DPDK and QUIC are C-lib scaffolds
   blocked by this environment; TCP fallback carries real traffic.
 - io_uring is unproven here (sandbox blocks `io_uring_setup`);
@@ -112,8 +116,8 @@ CI compare runs zig-single, zig-multi and Erlang.
   commit is SIGKILL-safe with a ~2 ms power-loss window.
 - `std.Io.Evented` does not compile in Zig 0.17.1; the
   state-machine event loops are the scale path.
-- Shared VM, Python load generator in every latency number; bad
-  runs are kept in `bench/STATUS.md`, not hidden.
+- Bad runs are kept in `bench/STATUS.md`, not hidden. Local VM
+  fd hard limit is 4096, so the 50k+ ramp runs in CI, not here.
 
 ## Layout
 

@@ -212,3 +212,18 @@ records both as skipped in `results/20261211-025227.*`.
   (direct setrlimit, else re-exec under sudo prlimit where
   passwordless sudo exists; fail-soft capped with the limit
   recorded) so 100k/200k can run on CI.
+- CI 50k/100k/200k ramp with fd raise (run 48789257437, commit
+  d38c3e2, fd hard limit raised to 208192 on the runner):
+  zig-single held 50000/100000/200000, 0 errors, 85374.9/79336.0/
+  72645.7 ops/s, RSS 304.1/606.9/1064.7 MB, server CPU
+  78.9/86.6/90.0%, client CPU 184.2/222.8/267.6%, 6164/6303/5552
+  B/conn. zig-multi held all three, 0 errors, 127904.8/115474.8/
+  118548.7 ops/s, RSS 109.9/200.7/294.8 MB, server CPU
+  155.5/165.5/192.8%, client 141.1/144.3/187.9%, 2177/2041/1515
+  B/conn. Erlang: 50000 held, 48422 measure errors, 7407.8 ops/s,
+  RSS 2307.6 MB, 47144 B/conn; 100000 held, 54345 errors,
+  14099.2 ops/s, RSS 3249.3 MB; 200000 target collapsed to 47155
+  held, 213.6 ops/s, RSS peak 6652.1 MB, server-limited.
+  Runner variance between the two 50k runs is large (zig-single
+  46232.4 -> 85374.9 ops/s); compare within a run only. README
+  headline updated to this run.

@@ -2755,13 +2755,12 @@ std::vector<std::string> ramp_md_lines(
     lines.push_back("");
   }
   lines.push_back(
-      "Honest limits: one load-generator process/source IP to one "
-      "destination IP:port is bounded by its file-descriptor limit "
-      "and ephemeral-port range (about 28k ports with the common "
-      "32768-60999 range). A client-limited ramp level does not prove "
-      "the server ceiling. A true 500k-1M test needs a large server "
-      "host, multiple client IPs or load-generator machines, and "
-      "sysctl/fd tuning on both sides.");
+      "Honest limits: above 20k connections the client binds across "
+      "127/8 loopback aliases (one source IP caps ~28k ephemeral "
+      "ports); client and server share this machine, so CPU columns "
+      "show who saturates first. A true 500k-1M test needs a large "
+      "server host, multiple load-generator machines, and sysctl/fd "
+      "tuning on both sides.");
   return lines;
 }
 
