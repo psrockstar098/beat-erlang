@@ -48,6 +48,17 @@ pub const Supervisor = struct {
         try self.registry.put(actor.id, actor);
     }
 
+    /// Undo `register` (actor spawn failure after registering).
+    /// Only removes the entry if it still points at this actor, so
+    /// a same-id replacement registered in the meantime survives.
+    pub fn unregister(self: *Supervisor, actor: *Actor) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.registry.get(actor.id) == actor) {
+            _ = self.registry.remove(actor.id);
+        }
+    }
+
     /// Mark an actor restartable: after it exits abnormally, `factory`
     /// is called to build its replacement.
     pub fn setRestartable(self: *Supervisor, actor_id: u64, factory: Factory) !void {

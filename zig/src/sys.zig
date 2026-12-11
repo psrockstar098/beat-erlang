@@ -12,6 +12,17 @@ const std = @import("std");
 const posix = std.posix;
 const linux = std.os.linux;
 
+// The whole server assumes 64-bit pointers/usize: lockfree sequence
+// counters rely on 2^64 wrap distance, the event loop's slot/buffer
+// accounting and the 200k-connection memory budget are sized for a
+// 64-bit address space, and nothing here is tested on 32-bit. Fail
+// at compile time instead of misbehaving silently on a 32-bit target.
+comptime {
+    if (@sizeOf(usize) != 8 or @sizeOf(*anyopaque) != 8) {
+        @compileError("beat-zig requires a 64-bit target (usize/pointer must be 8 bytes)");
+    }
+}
+
 pub const fd_t = linux.fd_t;
 
 /// IPv4 socket address (sin_family, sin_port, sin_addr, sin_zero).
@@ -95,7 +106,6 @@ pub fn listen(fd: fd_t, backlog: u32) !void {
 pub fn accept(fd: fd_t, addr: ?*posix.sockaddr, len: ?*posix.socklen_t) !fd_t {
     return @intCast(try checked(linux.accept(fd, addr, len)));
 }
-
 
 pub fn accept4(fd: fd_t, flags: u32) !fd_t {
     return @intCast(try checked(linux.accept4(fd, null, null, flags)));
@@ -188,6 +198,25 @@ pub fn send(fd: fd_t, buf: []const u8, flags: u32) !usize {
     return checked(linux.sendto(fd, buf.ptr, buf.len, flags, null, 0));
 }
 
+/// Send all of `buf` on a stream socket, looping over short writes.
+/// MSG.NOSIGNAL always: nothing in this process ignores SIGPIPE, so a
+/// plain send to a peer that has closed would kill the whole server
+/// with SIGPIPE instead of returning EPIPE. EINTR is retried; any
+/// other error (including a send-timeout WouldBlock) aborts with the
+/// bytes already sent left sent — the caller must drop the
+/// connection, the stream framing is no longer trustworthy.
+pub fn sendAll(fd: fd_t, buf: []const u8) !void {
+    var off: usize = 0;
+    while (off < buf.len) {
+        const n = send(fd, buf[off..], MSG.NOSIGNAL) catch |err| {
+            if (err == error.Interrupted) continue;
+            return err;
+        };
+        if (n == 0) return error.BrokenPipe;
+        off += n;
+    }
+}
+
 pub fn recv(fd: fd_t, buf: []u8, flags: u32) !usize {
     return checked(linux.recvfrom(fd, buf.ptr, buf.len, flags, null, null));
 }
@@ -203,7 +232,7 @@ pub fn recvfrom(fd: fd_t, buf: []u8, flags: u32, addr: *posix.sockaddr, len: *po
 pub const ShutdownHow = enum(i32) { rd = 0, wr = 1, rdwr = 2 };
 
 pub fn shutdown(fd: fd_t, how: ShutdownHow) !void {
-    _ = try checked(linux.shutdown(fd, @intFromEnum(how)));
+    _ = try checked(linux.shutdown(fd, @backingInt(how)));
 }
 
 /// Monotonic wall clock in milliseconds (clock_gettime MONOTONIC).

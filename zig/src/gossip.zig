@@ -191,14 +191,24 @@ pub const Gossip = struct {
         self.running.store(false, .release);
         // shutdown() wakes the threads blocked in accept()/recvfrom();
         // close() alone does NOT wake them on Linux, so joining would
-        // hang forever.
+        // hang forever. But close() must come AFTER the join, not
+        // before: closing first frees the fd number for reuse while
+        // the accept/recv thread may not have entered its syscall
+        // yet (it passed the `running` check, then got descheduled)
+        // — it would then accept()/recvfrom() on whatever unrelated
+        // socket or file reused the number, stealing a connection
+        // or datagram meant for someone else. shutdown-then-join-
+        // then-close keeps the number owned until no thread can
+        // touch it again.
         if (self.tcp_listener >= 0) {
             sys.shutdown(self.tcp_listener, .rdwr) catch {};
-            sys.close(self.tcp_listener);
         }
         if (self.tcp_thread) |t| t.join();
+        if (self.tcp_listener >= 0) {
+            sys.close(self.tcp_listener);
+            self.tcp_listener = -1;
+        }
         sys.shutdown(self.sock, .rdwr) catch {};
-        sys.close(self.sock);
         // Wake threads blocked on TCP fds (handlers in recv, the
         // tick thread or a handler in a fallback connect/send)
         // BEFORE joining: joining first could hang on a connect to
@@ -218,6 +228,11 @@ pub const Gossip = struct {
             self.shutdownTcpFds();
             sys.sleepNs(1 * std.time.ns_per_ms);
         }
+        // Only now close the UDP sock: recv/tick threads and TCP
+        // handlers all send on it (ACK, PING, SYNC replies), so it
+        // must stay open — and its number un-reused — until every
+        // one of them has exited.
+        sys.close(self.sock);
         self.tcp_fds.deinit(self.allocator);
         for (self.peers.items(.host)) |host| self.allocator.free(host);
         for (self.peers.items(.ack_history)) |*history| history.deinit();
@@ -308,8 +323,13 @@ pub const Gossip = struct {
         }
         setTcpTimeouts(fd);
         sys.connect(fd, @ptrCast(addr), @sizeOf(sys.SockaddrIn)) catch return;
-        _ = sys.send(fd, data, 0) catch return;
-        _ = sys.send(fd, "\n", 0) catch {};
+        // sendAll, not a single send: a short write silently
+        // truncated the datagram, and flags=0 meant a peer that
+        // closed early raised SIGPIPE and killed the whole server
+        // (nothing here ignores SIGPIPE). sendAll loops over short
+        // writes with MSG.NOSIGNAL.
+        sys.sendAll(fd, data) catch return;
+        sys.sendAll(fd, "\n") catch {};
     }
 
     /// Broadcast a replicated mutation to every peer.
@@ -519,6 +539,11 @@ pub const Gossip = struct {
         const now = sys.milliNow();
         var pos: usize = 0;
         const kind = nextToken(data, &pos) orelse return;
+        // Start of the sender token, for the old-format OP payload
+        // slice below: nextToken skips leading spaces, so a fixed
+        // offset into `data` is wrong whenever spacing differs.
+        var sender_start = pos;
+        while (sender_start < data.len and data[sender_start] == ' ') sender_start += 1;
         const sender = nextToken(data, &pos) orelse return;
 
         var advertised_port: ?u16 = null;
@@ -536,7 +561,12 @@ pub const Gossip = struct {
         } else if (std.mem.eql(u8, kind, "OP")) {
             if (isOpVerb(sender)) {
                 // Old format `OP <payload>`: no sender identity.
-                payload = data[3..];
+                // Slice from the verb itself, not data[3..]: that
+                // assumed exactly "OP " with one space, so
+                // "OP  SET k v" produced a leading-space payload
+                // (" SET k v", rejected as malformed downstream)
+                // and a leading space before OP produced garbage.
+                payload = data[sender_start..];
             } else {
                 const port_text = nextToken(data, &pos) orelse return;
                 advertised_port = std.fmt.parseInt(u16, port_text, 10) catch return;
@@ -786,4 +816,108 @@ test "gossip: two nodes replicate a write within 5s" {
     // Liveness: the peers have been pinging each other.
     try std.testing.expectEqual(PeerStatus.alive, gossip_a.peerStatus(15556).?);
     try std.testing.expect(gossip_b.ops_received.load(.monotonic) >= 3);
+}
+
+test "gossip: old-format OP with irregular spacing applies" {
+    // Regression: payload was data[3..], assuming exactly "OP ".
+    // "OP  SET ..." yielded a leading-space payload that
+    // applyReplicated rejected as malformed; a leading space
+    // before OP yielded garbage. Both must apply the SET.
+    const alloc = std.testing.allocator;
+    var store = kv_mod.Store.init(alloc, "node-a", null, null);
+    defer store.deinit();
+    var gossip = Gossip{
+        .allocator = alloc,
+        .node_id = "node-a",
+        .store = &store,
+        .gossip_port = 16557,
+        .sock = -1,
+        .peers = .empty,
+    };
+    defer gossip.tcp_fds.deinit(alloc);
+    defer gossip.peers.deinit(alloc);
+    const from = sys.ipv4Loopback(16558);
+    gossip.handleMessage("OP  SET k-double v1", &from, false);
+    gossip.handleMessage("  OP SET k-leading v2", &from, false);
+    gossip.handleMessage("OP node-b 16558 SET k-new v3", &from, false);
+    for ([_][2][]const u8{
+        .{ "k-double", "v1" },
+        .{ "k-leading", "v2" },
+        .{ "k-new", "v3" },
+    }) |kv| {
+        const v = try store.get(kv[0], alloc);
+        defer if (v) |x| alloc.free(x);
+        try std.testing.expectEqualStrings(kv[1], v.?);
+    }
+    try std.testing.expectEqual(@as(u64, 3), gossip.ops_received.load(.monotonic));
+}
+
+test "gossip: sendTcp delivers a large payload whole" {
+    // Regression: a single flags=0 send truncated on short writes
+    // (and risked SIGPIPE). Send 1 MiB to a receiver that delays
+    // reading, so the socket buffer fills and send() must loop.
+    const alloc = std.testing.allocator;
+    var store = kv_mod.Store.init(alloc, "node-a", null, null);
+    defer store.deinit();
+    var gossip = Gossip{
+        .allocator = alloc,
+        .node_id = "node-a",
+        .store = &store,
+        .gossip_port = 16557,
+        .sock = -1,
+        .peers = .empty,
+    };
+    defer gossip.tcp_fds.deinit(alloc);
+    defer gossip.peers.deinit(alloc);
+
+    const listener = try sys.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    defer sys.close(listener);
+    _ = posix.setsockopt(listener, posix.SOL.SOCKET, posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1))) catch {};
+    const addr = sys.ipv4Loopback(16559);
+    try sys.bind(listener, @ptrCast(&addr), @sizeOf(sys.SockaddrIn));
+    try sys.listen(listener, 1);
+
+    const RecvCtx = struct {
+        listener: sys.fd_t,
+        alloc: std.mem.Allocator,
+        received: std.ArrayList(u8) = .empty,
+        failed: bool = false,
+        fn run(ctx: *@This()) void {
+            var from: sys.SockaddrIn = undefined;
+            var from_len: posix.socklen_t = @sizeOf(sys.SockaddrIn);
+            const fd = sys.accept(ctx.listener, @ptrCast(&from), &from_len) catch {
+                ctx.failed = true;
+                return;
+            };
+            defer sys.close(fd);
+            // Let the sender fill the socket buffer first.
+            sys.sleepNs(100 * std.time.ns_per_ms);
+            var buf: [8192]u8 = undefined;
+            while (true) {
+                const n = sys.recv(fd, &buf, 0) catch {
+                    ctx.failed = true;
+                    return;
+                };
+                if (n == 0) break;
+                ctx.received.appendSlice(ctx.alloc, buf[0..n]) catch {
+                    ctx.failed = true;
+                    return;
+                };
+            }
+        }
+    };
+    var ctx = RecvCtx{ .listener = listener, .alloc = alloc };
+    defer ctx.received.deinit(alloc);
+    const t = try std.Thread.spawn(.{}, RecvCtx.run, .{&ctx});
+
+    const payload = try alloc.alloc(u8, 1024 * 1024);
+    defer alloc.free(payload);
+    for (payload, 0..) |*b, i| b.* = @intCast(i % 251);
+    gossip.sendTcp(&addr, payload);
+    t.join();
+
+    try std.testing.expect(!ctx.failed);
+    try std.testing.expectEqual(payload.len + 1, ctx.received.items.len);
+    try std.testing.expectEqualSlices(u8, payload, ctx.received.items[0..payload.len]);
+    try std.testing.expectEqual(@as(u8, '\n'), ctx.received.items[payload.len]);
 }
