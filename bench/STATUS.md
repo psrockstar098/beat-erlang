@@ -4,6 +4,15 @@ Newest first. Bad runs stay listed; that is the point. Compare numbers
 within one run only — CI runner variance is 20–40% between runs.
 Full JSON/markdown per run: `bench/results/` and CI artifacts.
 
+## 2026-12-11 — pass 5 (run 48862388992, commit `a5b9e44`)
+
+All four held 50k/100k/200k, 0 errors. Runner slower than run
+48838924699 for everyone — compare within run. At 200k: zig-multi
+93,509 ops/s, 102.7 MB, 156% CPU, p99 2.1 s; zig-single 58,686,
+79.2 MB (was 960 MB — epoll now the default single path, io_uring
+opt-in), 95%; zig-vm 42,649, 85.7 MB, 97%; Erlang 45,393,
+1,782.3 MB, 218%, p99 5.9 s. Multi ~2.1x Erlang at ~1/17 memory.
+
 ## 2026-12-11 — 500k attempt wired into CI (results pending)
 
 Goal ladder: 500k → 1M → 5M → 10M. Step one runs on the free

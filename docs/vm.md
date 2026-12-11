@@ -51,8 +51,8 @@ Same protocol as raw, plus VM-only commands:
 - **Actor pool, not actor-per-connection.** Connections pin round-robin onto
   a bounded pool (default 16; ~0.30 MiB RSS per actor, throughput flat
   across 16/32/64 locally, so the small pool is pure memory saving).
-- **Capacity today:** holds 200k, 0 errors — 45,176 ops/s, 106.7 MB,
-  403 B/conn at 200k (CI run 48838924699, 2026-12-11). Slowest variant,
+- **Capacity today:** holds 200k, 0 errors — 42,649 ops/s, 85.7 MB,
+  369 B/conn at 200k (CI run 48862388992, 2026-12-11; slower runner). Slowest variant,
   leanest per connection.
 - Binary ~23.6 MB vs ~5.8 MB raw. mTLS and `--threaded` don't combine with
   `--vm` yet.

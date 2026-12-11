@@ -6,7 +6,7 @@ code-reading alone.
 ## State
 
 - Builds with Zig 0.17.1: `cd zig && zig build -j2`
-- Unit tests **48/48** (direct test binary; `zig build test` runner hangs in
+- Unit tests **49 passed, 3 skipped** (direct test binary; `zig build test` runner hangs in
   the dev VM sandbox, works in CI)
 - Smoke suites pass: `smoke-test.py` (protocol, crash isolation, SIGKILL
   durability, replication, mTLS), `multi-test.py` (cross-shard),
@@ -22,16 +22,18 @@ code-reading alone.
 | VM actors | `--vm` | WASM actors on zwasm; see `docs/vm.md` |
 | Actor-per-connection | `--threaded` | Threaded runtime; not the scale path |
 
-## Latest CI numbers (run 48838924699, commit `879f372`)
+## Latest CI numbers (run 48862388992, commit `a5b9e44`, pass 5)
+
+Runner slower than the previous run for everyone — compare within run.
 
 | Target | Single | Multi | VM |
 |---:|---|---|---|
-| 50k | 86,912 ops/s, 0 err, 264.1 MB | 141,403 ops/s, 0 err, 48.3 MB | 46,538 ops/s, 0 err, 61.9 MB |
-| 100k | 80,685 ops/s, 0 err, 514.8 MB | 136,779 ops/s, 0 err, 83.9 MB | 53,973 ops/s, 0 err, 91.1 MB |
-| 200k | 76,659 ops/s, 0 err, 960.3 MB | 137,845 ops/s, 0 err, 143.3 MB | 45,176 ops/s, 0 err, 106.7 MB |
+| 50k | 61,093 ops/s, 0 err, 35.9 MB | 95,947 ops/s, 0 err, 42.5 MB | 42,095 ops/s, 0 err, 45.0 MB |
+| 100k | 63,352 ops/s, 0 err, 65.2 MB | 95,964 ops/s, 0 err, 77.2 MB | 46,282 ops/s, 0 err, 54.9 MB |
+| 200k | 58,686 ops/s, 0 err, 79.2 MB | 93,509 ops/s, 0 err, 102.7 MB | 42,649 ops/s, 0 err, 85.7 MB |
 
-All held, 0 errors. Multi: 717 bytes/conn at 200k. VM now holds 100k and
-200k (403 B/conn). Full table and Erlang row: root `README.md`.
+All held, 0 errors. Single memory collapsed 960→79 MB at 200k (386 B/conn)
+— pass 5 made epoll the default single path. Multi 486 B/conn, VM 369 B/conn. Full table and Erlang row: root `README.md`.
 
 ## What's real, what's not
 
