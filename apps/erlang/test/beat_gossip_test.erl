@@ -33,12 +33,20 @@ two_node_replication() ->
             ?assertEqual(<<"+OK">>, cmd(A, <<"SET replkey replval">>)),
             ?assertEqual(<<":1">>, cmd(A, <<"INCR repcnt">>)),
             ?assertEqual(<<"+OK">>, cmd(A, <<"ADDSET repset mem">>)),
-            %% Read from B: must converge within ~5s.
+            %% Read from B: must converge within ~5s. Each key
+            %% replicates independently (parallel writer shards on
+            %% A, separate gossip datagrams), so GET converging
+            %% does NOT imply ADDSET has landed yet — poll both
+            %% read-only checks instead of asserting HASSET once.
+            %% (Asserting it immediately flaked ~40% locally and
+            %% failed CI twice after the fair-fight sharding.)
             ?assertEqual(<<"$replval">>, poll_get(B, <<"replkey">>, <<"$replval">>, 5000)),
+            ?assertEqual(<<":1">>, poll_hasset(B, <<"repset">>, <<"mem">>, 5000)),
             %% B's INCR returning :2 proves A's :1 already merged
-            %% into B's G-Counter.
+            %% into B's G-Counter. (INCR mutates, so it cannot be
+            %% polled; its broadcast was cast between SET's and
+            %% ADDSET's, both of which have converged above.)
             ?assertEqual(<<":2">>, cmd(B, <<"INCR repcnt">>)),
-            ?assertEqual(<<":1">>, cmd(B, <<"HASSET repset mem">>)),
             %% And back: B adds to a new set, A must see it
             %% (HASSET is read-only, so polling it is safe).
             ?assertEqual(<<"+OK">>, cmd(B, <<"ADDSET backset mem2">>)),
