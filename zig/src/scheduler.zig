@@ -43,10 +43,12 @@ const Worker = struct {
         const n = self.deque.items.len / 2;
         if (n == 0) return 0;
         out.ensureTotalCapacity(self.allocator, out.items.len + n) catch return 0;
-        for (0..n) |_| {
-            const t = self.deque.orderedRemove(0);
-            out.appendAssumeCapacity(t);
-        }
+        // Copy the stolen prefix in one slice append, then shift the
+        // remainder once. orderedRemove(0) in a loop was O(n^2).
+        out.appendSliceAssumeCapacity(self.deque.items[0..n]);
+        const rest = self.deque.items[n..];
+        std.mem.copyForwards(Task, self.deque.items[0..rest.len], rest);
+        self.deque.shrinkRetainingCapacity(rest.len);
         return n;
     }
 

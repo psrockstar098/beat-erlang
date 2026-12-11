@@ -212,8 +212,8 @@ listening on 0.0.0.0:5555
   EPERM). Round-robin fairness budgets, pooled connections/buffers,
   backpressure, SIMD newline scan. `--threaded` keeps the old
   actor-per-connection path; `--epoll` forces epoll.
-- WAL group commit: write before reply, fdatasync at most every
-  2 ms / 128 records / 64 KiB. Acknowledged writes survive SIGKILL
+- WAL group commit: write before reply, fdatasync coalesced
+  (2 ms window; see pass 3 below). Acknowledged writes survive SIGKILL
   (kill-test + smoke prove it); power-loss window ~2 ms + fdatasync.
   RocksDB write sync off; WAL is the durability barrier.
 - Request path: `Store.executeInto` (fixed tokens, reusable output),
@@ -248,3 +248,35 @@ listening on 0.0.0.0:5555
   (the old per-command memmove dominated). The compare harness
   does not pipeline and is client-bound locally, so its numbers
   barely move; CI ramp is the comparison that counts.
+
+## 2026-12-11 optimization pass 3 (Google AI Studio review applied)
+
+- Source: Gemini 4 Hydrogen (AI Studio, Thinking Medium) review of
+  the hot path at 42670b9. All seven items verified against the
+  code and applied; none rejected. Two adaptations: buffer pool
+  instead of a shared scratch buffer (same idle-memory result, no
+  extra copy path), and the redundant epoll MOD removal also
+  applied to the line-too-long close (same pattern as QUIT).
+- WAL: `append` never fdatasyncs (was every 128 records mid-batch,
+  ~51k ops/s ceiling); flush-to-kernel at 256 KiB, fdatasync
+  coalesced in flushForReplies/syncIfDue (2 ms window / 8192
+  records). Write-before-reply and ~2 ms power-loss window
+  unchanged. pending/unsynced counters atomic (gossip thread vs
+  event-loop unlocked reads were a data race).
+- Epoll: batch limits 4096 events (heap array) / 8192 visits /
+  32768 commands per round, per-conn cap stays 32. Idle conns hold
+  no heap I/O buffers (bounded pool, 1024 buffers, >128 KiB freed;
+  valgrind annotations kept). No epoll MOD on QUIT.
+- kv/main/scheduler: counter-map guard on SET; unused Scheduler no
+  longer started in main (nothing submitted to it; library + tests
+  keep it); stealHalf O(n) instead of O(n^2); markDead OOM parks
+  the conn on an orphan list instead of recycling under the
+  ready/dirty queues; --node validated 1..64 bytes (addSetFast tag
+  buffer guard too).
+- Verified locally: 28 passed / 3 skipped unit (libs absent),
+  smoke all pass (CRASH isolation, SIGKILL durability, two-node
+  replication, mTLS). Pipelined mixed, single connection, median
+  of 3: tmpfs 1.69M -> 2.21M ops/s; workspace disk 15.2k -> 181k
+  ops/s (the fdatasync stall, removed). Local 1000-conn harness
+  unchanged within noise (10,720 -> 10,451 ops/s, client-bound).
+  3000 idle connections: 6.1 MB RSS total.

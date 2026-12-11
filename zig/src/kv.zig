@@ -104,6 +104,9 @@ pub const Store = struct {
     }
 
     fn removeCounterLocked(self: *Store, key: []const u8) void {
+        // Guard: most workloads have no counters; skip the hash
+        // lookup on every SET/DEL when the map is empty.
+        if (self.counters.count() == 0) return;
         if (self.counters.fetchRemove(key)) |kv| {
             self.allocator.free(kv.key);
             var c = kv.value;
@@ -211,6 +214,10 @@ pub const Store = struct {
         member: []const u8,
         tag_buf: []u8,
     ) ![]const u8 {
+        // Tag is "<node_id>:<seq>"; a long --node would overflow the
+        // caller's stack buffer (panic in @memcpy / formatI64).
+        if (self.node_id.len + 1 + 20 > tag_buf.len)
+            return error.NodeIdTooLong;
         self.mutex.lock();
         defer self.mutex.unlock();
         const seq = self.tag_seq.fetchAdd(1, .monotonic);

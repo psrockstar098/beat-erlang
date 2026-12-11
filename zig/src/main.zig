@@ -43,7 +43,6 @@ const lsm_mod = @import("lsm.zig");
 const gossip_mod = @import("gossip.zig");
 const actor_mod = @import("actor.zig");
 const supervisor_mod = @import("supervisor.zig");
-const scheduler_mod = @import("scheduler.zig");
 const numa_mod = @import("numa.zig");
 const net_mod = @import("net.zig");
 const uring_mod = @import("uring.zig");
@@ -147,10 +146,18 @@ pub fn main(init: std.process.Init) !void {
 
     var args_it = std.process.Args.Iterator.init(init.minimal.args);
     const cfg = parseArgs(allocator, &args_it) catch |err| {
+
         std.debug.print("beat-zig: bad arguments: {}\n", .{err});
         usage();
         std.process.exit(2);
     };
+
+    // Node id goes into fixed tag/WAL buffers; reject absurd lengths
+    // up front instead of panicking on the first ADDSET.
+    if (cfg.node.len == 0 or cfg.node.len > 64) {
+        std.debug.print("beat-zig: --node must be 1..64 bytes\n", .{});
+        std.process.exit(2);
+    }
 
     // NUMA report (honest: 1 node on this VM).
     const numa_text = numa_mod.report(allocator) catch "NUMA: report unavailable";
@@ -235,19 +242,12 @@ pub fn main(init: std.process.Init) !void {
         });
     }
 
-    // Supervision + scheduler.
+    // Supervision. The work-stealing scheduler stays in the library
+    // (root.zig export + tests) but is not started here: no serving
+    // path submits tasks to it, so its workers only sleep-polled
+    // (~2,000 idle wakeups/s). Background timers use std.Io Future.
     var sup = supervisor_mod.Supervisor.init(allocator);
     defer sup.deinit();
-    var sched = scheduler_mod.Scheduler.init(allocator, 2) catch |err| {
-        std.debug.print("beat-zig: scheduler init failed: {}\n", .{err});
-        return err;
-    };
-    defer sched.deinit();
-    sched.start() catch |err| {
-        std.debug.print("beat-zig: scheduler start failed: {}\n", .{err});
-        return err;
-    };
-    defer sched.stop();
 
     // Gossip replication.
     var gossip: ?*gossip_mod.Gossip = null;
