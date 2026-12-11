@@ -40,15 +40,33 @@ bug in our Erlang code (per-request hibernate, one shared WAL process,
 acceptor stalls), fixed 2026-12-11; history in `bench/STATUS.md`. VM now
 holds 100k and 200k too (accept-starvation fix).
 
-Plain read: raw Zig multi wins — ~2.2× Erlang's throughput at 200k
-(137,845 vs 63,091 ops/s) at ~1/12 the memory (143 MB vs 1,666 MB).
-Even Zig single-core beats Erlang on throughput and memory. VM is slowest
-but leanest per connection (403 B) and buys isolation/fairness/hot-swap.
-Erlang's p99 at 200k was 5.7 s vs multi's 1.8 s.
-Latency at pipeline 1 is mostly queueing (held ÷ ops/s); throughput, errors,
-CPU and bytes/conn are the signal. Runner variance is large (20–40% between
-runs) — compare within one run only. History, including bad runs:
-`bench/STATUS.md`.
+### Results in simple words
+
+The six tests, same run as above:
+
+1. **Scalability** — more connections, does it keep working? Yes, all four:
+   50k, then 100k, then 200k held, 0 errors. Nobody fell.
+2. **Concurrency** — many connections at the same time. All four held the
+   full 200,000. (Erlang was stuck at 489 before its fix.)
+3. **Load** — work done per second. At 200k: Zig multi 137,845 ops/s,
+   Zig single 76,659, Erlang 63,091, Zig VM 45,176. (50k/100k in the
+   table above — multi leads at every level.)
+4. **Performance** — how fast replies come back. p99 means the slowest 1%
+   of replies. At 200k: multi ~1.8 s, single ~2.6 s, VM ~4.1 s,
+   Erlang ~5.7 s. Multi answers fastest under load. (At pipeline 1 most
+   of this wait is queueing: held ÷ ops/s.)
+5. **CPU** at 200k (100% = one core): single 95% and VM 95% — one core
+   nearly full. Multi 171% spread over cores, Erlang 189% — most CPU,
+   fewer ops.
+6. **Memory** at 200k: VM 106.7 MB (lightest), multi 143.3 MB,
+   single 960.3 MB, Erlang 1,666.4 MB (heaviest, ~12× multi).
+
+Verdict: Zig multi wins load, speed, and memory — ~2.2× Erlang's
+throughput at 200k at ~1/12 the memory. Even single-core Zig beats Erlang
+on both. VM is slowest but leanest per connection (403 B) and buys
+isolation/fairness/hot-swap. Erlang holds everything now, just heavy
+and slower. Runner variance is large (20–40% between runs) — compare
+within one run only. History, including bad runs: `bench/STATUS.md`.
 
 ## What's inside
 
