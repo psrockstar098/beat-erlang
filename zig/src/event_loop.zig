@@ -2017,10 +2017,12 @@ pub fn serve(
 
 /// Single epoll loop with an external line executor (VM Zig).
 /// Store/WAL/gossip are the host's, unchanged. Rounds are capped
-/// far below the raw budgets (512 visits / 512 commands / ~2 ms,
-/// 512 accepts): executor commands cost orders of magnitude more
-/// than raw ones, and an uncapped round starved acceptReady
-/// until the listen backlog overflowed at 100k connections.
+/// far below the raw budgets (1024 visits / 1024 commands / ~2 ms,
+/// 512 accepts; pass 5 raised 512->1024 to halve WAL-flush/send
+/// passes, the ~2 ms wall cap still bounds accept latency):
+/// executor commands cost orders of magnitude more than raw ones,
+/// and an uncapped round starved acceptReady until the listen
+/// backlog overflowed at 100k connections.
 pub fn serveWithExecutor(
     allocator: std.mem.Allocator,
     store: *Store,
@@ -2029,8 +2031,8 @@ pub fn serveWithExecutor(
 ) !void {
     var server = try EpollServer.initOptions(allocator, store, port, .{
         .executor = executor,
-        .round_visit_budget = 512,
-        .round_command_budget = 512,
+        .round_visit_budget = 1024,
+        .round_command_budget = 1024,
         .round_time_budget_ms = 2,
         .accept_budget = 512,
     });
