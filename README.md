@@ -11,33 +11,35 @@ snapshots, gossip replication on both sides.
 
 ## Results — CI connection ramp (2026-12-11)
 
-Run [48775123060](https://github.com/psrockstar098/beat-erlang/actions/runs/48775123060)
-(commit `3b939a3`, AI Studio/Gemini 4 Hydrogen Medium + Extra High
-reviews applied): mixed workload, 5 s per level, connections
-cumulative, both sides identical parameters. Both held every level.
+Run [48782217954](https://github.com/psrockstar098/beat-erlang/actions/runs/48782217954)
+(commit `f1d4bec`): mixed workload, 5 s per level, connections
+cumulative, identical parameters, sequential. Zig runs twice:
+`--workers 1` (single-core) and `--workers auto` (multi-core
+SO_REUSEPORT reactors + key-sharded store, the default). All
+three held every level; Zig 0 errors in both modes.
 
-| Held | Zig ops/s | Zig p99 | Zig RSS | Zig errors | Erlang ops/s | Erlang p99 | Erlang RSS | Erlang errors |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1000 | 54283.2 | 26.134 ms | 16.4 MB | 0 | 5523.3 | 427.084 ms | 80.5 MB | 0 |
-| 5000 | 49565.5 | 113.666 ms | 48.9 MB | 0 | 3782.2 | 2596.833 ms | 122.7 MB | 0 |
-| 10000 | 48919.4 | 230.529 ms | 78.6 MB | 0 | 5809.7 | 4276.315 ms | 196.8 MB | 0 |
-| 20000 | 48098.5 | 437.13 ms | 145.1 MB | 0 | 2946.2 | 5028.096 ms | 904.1 MB | 16804 |
+| Held | Zig single ops/s | p99 | RSS | Zig multi ops/s | p99 | RSS | Erlang ops/s | p99 | RSS | Erlang errors |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1000 | 57859.0 | 23.695 ms | 17.0 MB | 51431.6 | 24.804 ms | 15.9 MB | 8770.3 | 304.312 ms | 85.7 MB | 0 |
+| 5000 | 52295.5 | 128.362 ms | 49.3 MB | 44460.5 | 127.088 ms | 30.4 MB | 6302.5 | 1693.022 ms | 148.4 MB | 0 |
+| 10000 | 53662.8 | 270.932 ms | 78.8 MB | 45432.1 | 232.427 ms | 39.3 MB | 6658.5 | 3599.271 ms | 210.2 MB | 0 |
+| 20000 | 51504.4 | 610.489 ms | 146.3 MB | 44904.7 | 460.011 ms | 59.8 MB | 4045.2 | 4969.038 ms | 965.9 MB | 10287 |
 
-Zig: 0 errors at every level, RSS down at every level vs the
-previous ramp (185.7 -> 145.1 MB at 20,000; 32-byte connection
-slots, idle connections hold no heap buffers), p99 down at 20,000
-(509 -> 437 ms). Ops/s is lower than the previous run
-(77,819 -> 54,283 at 1000, run
-[48771821914](https://github.com/psrockstar098/beat-erlang/actions/runs/48771821914))
-and Erlang moved down too (6,615 -> 5,523): runner variance, not
-a claimed win or regression. Locally, pipelined A/B against the
-previous commit measured disk median 303k -> 828k ops/s (WAL
-fdatasync is now a background thread; write-before-reply and the
-~2 ms power-loss window unchanged). Erlang broke under load at
-20,000 (server-limited errors). Earlier: the first Zig build lost
-badly (1841.3 mixed ops/s at 1000 connections, local VM).
-Kill-test recovery: Zig 204.8 ms, Erlang 507.9 ms, data survived
-both. Full result files in `bench/results/`.
+Honest read: the ramp is bounded by the Python load generator
+(one request at a time per connection), so ops/s here measures
+latency under that client, not server capacity. Multi-core pays
+a cross-core hop per op and shows lower ops/s than single-core
+on this shape, but better p99 at 20,000 (460 vs 610 ms) and far
+lower RSS (59.8 vs 146.3 MB). Locally (shared 4-CPU VM, Python
+client) pipelined mixed medians: 1 conn single 851,860 vs multi
+139,833 ops/s; 8 conns single 793,742 vs multi 337,839 —
+single-core wins pipelined shapes here; multi-core is for
+many-connection parallelism on real cores, unproven above this
+client's ceiling. Runner variance between CI runs is ~20%
+(Erlang 5,523 -> 8,770 ops/s at 1000 vs the previous ramp), so
+small deltas are not claimed as wins. Erlang broke under load
+at 20,000 (server-limited errors). Kill-test recovery: Zig
+204.8 ms, Erlang 507.9 ms, data survived both.
 
 ## Capability matrix
 
