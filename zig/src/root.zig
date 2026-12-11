@@ -22,6 +22,7 @@ pub const quic = @import("quic.zig");
 pub const dpdk = @import("dpdk.zig");
 pub const ebpf = @import("ebpf.zig");
 pub const gpu = @import("gpu.zig");
+pub const vm = @import("vm.zig");
 
 test {
     // Force the test runner to visit every module's tests.
@@ -45,4 +46,5 @@ test {
     _ = dpdk;
     _ = ebpf;
     _ = gpu;
+    _ = vm;
 }

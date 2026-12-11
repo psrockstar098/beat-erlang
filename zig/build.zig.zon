@@ -3,7 +3,14 @@
     .version = "0.1.0",
     .fingerprint = 0xdd6943b1c4588441,
     .minimum_zig_version = "0.17.1",
-    .dependencies = .{},
+    .dependencies = .{
+        // VM Zig runtime: WebAssembly runtime written in Zig
+        // (Apache-2.0), pinned to the v2.12.2 commit.
+        .zwasm = .{
+            .url = "https://github.com/zwasm/zwasm/archive/938729582d20fffddf87de8bac616fce2bb7e3b4.tar.gz",
+            .hash = "zwasm-2.12.2-FT1Fv315qwBu7gmz3EeNuzeLnBM0d08eNgKTV5epelV4",
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",

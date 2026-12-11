@@ -94,6 +94,46 @@ pub fn build(b: *std.Build) void {
     }
     const common_imports = imports.toOwnedSlice(b.allocator) catch @panic("OOM");
 
+    // VM Zig: zwasm (Wasm runtime in Zig) as a package dependency.
+    // WASI tier p1 keeps the build lean; actors use host imports,
+    // not WASI.
+    const zwasm_dep = b.dependency("zwasm", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const zwasm_mod = zwasm_dep.module("zwasm");
+
+    // Guest actor modules: the same vm_guest.zig compiled to
+    // wasm32-freestanding at two versions, embedded in the host
+    // binary so --vm works with no external files and HOTSWAP can
+    // demonstrate a live v1 -> v2 code change.
+    const guest_target = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .freestanding,
+    });
+    const guest_bins = blk: {
+        var bins: [2]std.Build.LazyPath = undefined;
+        for ([_]u32{ 1, 2 }, 0..) |version, i| {
+            const guest_options = b.addOptions();
+            guest_options.addOption(u32, "guest_version", version);
+            const guest_mod = b.createModule(.{
+                .root_source_file = b.path("src/vm_guest.zig"),
+                .target = guest_target,
+                .optimize = .fast,
+            });
+            guest_mod.addImport("guest_options", guest_options.createModule());
+            const guest = b.addExecutable(.{
+                .name = if (version == 1) "vm-guest-v1" else "vm-guest-v2",
+                .root_module = guest_mod,
+            });
+            guest.entry = .disabled;
+            guest.rdynamic = true;
+            guest.stack_size = 64 * 1024;
+            bins[i] = guest.getEmittedBin();
+        }
+        break :blk bins;
+    };
+
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -101,6 +141,9 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = common_imports,
     });
+    exe_mod.addImport("zwasm", zwasm_mod);
+    exe_mod.addAnonymousImport("vm_guest_v1", .{ .root_source_file = guest_bins[0] });
+    exe_mod.addAnonymousImport("vm_guest_v2", .{ .root_source_file = guest_bins[1] });
     const exe = b.addExecutable(.{
         .name = "beat-zig",
         .root_module = exe_mod,
@@ -115,6 +158,9 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = common_imports,
     });
+    test_mod.addImport("zwasm", zwasm_mod);
+    test_mod.addAnonymousImport("vm_guest_v1", .{ .root_source_file = guest_bins[0] });
+    test_mod.addAnonymousImport("vm_guest_v2", .{ .root_source_file = guest_bins[1] });
     const unit_tests = b.addTest(.{
         .root_module = test_mod,
     });

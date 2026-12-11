@@ -57,6 +57,7 @@ const sys = @import("sys.zig");
 const kv_mod = @import("kv.zig");
 const simd_mod = @import("simd.zig");
 const lockfree = @import("lockfree.zig");
+const vm_mod = @import("vm.zig");
 
 const Store = kv_mod.Store;
 
@@ -312,6 +313,9 @@ pub const EpollServer = struct {
     crashes: std.atomic.Value(u64) = .init(0),
     /// Multi-core wiring; null in single-core mode.
     cluster: ?*Cluster = null,
+    /// VM Zig executor; non-null only in --vm mode (single host
+    /// thread, cluster always null: zwasm is single-threaded).
+    vm: ?*vm_mod.Vm = null,
     worker_id: u16 = 0,
     /// Out-of-order held replies, keyed by (slot id, seq).
     held: std.ArrayList(HeldReply) = .empty,
@@ -338,6 +342,7 @@ pub const EpollServer = struct {
         reuse_port: bool = false,
         cluster: ?*Cluster = null,
         worker_id: u16 = 0,
+        vm: ?*vm_mod.Vm = null,
     };
 
     pub fn init(allocator: std.mem.Allocator, store: *Store, port: u16) !EpollServer {
@@ -420,6 +425,7 @@ pub const EpollServer = struct {
             .events = events,
             .cluster = opts.cluster,
             .worker_id = opts.worker_id,
+            .vm = opts.vm,
             .held_map = std.AutoHashMap(u64, u32).init(allocator),
         };
     }
@@ -1173,6 +1179,35 @@ pub const EpollServer = struct {
     /// points into scratch or the in buffer).
     fn execLine(self: *EpollServer, id: u32, line: []const u8) ExecOutcome {
         const slot = self.slotPtr(id);
+        if (self.vm) |vm| {
+            // VM Zig: the line executes inside a WASM actor.
+            // Same durability contract as raw: replies are held
+            // until the WAL flush barrier in the run loop.
+            self.ensureOutBuf(slot) catch {
+                self.markDead(id);
+                return .dead;
+            };
+            const out_buf = &self.bufs.items[slot.out_idx].?;
+            const outcome = vm.execute(id, line, out_buf) catch {
+                out_buf.appendSlice(self.allocator, "-ERR internal error\n") catch {
+                    self.markDead(id);
+                    return .dead;
+                };
+                self.markDirty(id);
+                return .ok;
+            };
+            if (outcome == .crashed) {
+                _ = self.crashes.fetchAdd(1, .monotonic);
+                std.debug.print(
+                    "epoll: vm actor crashed (fd {d}); actor restarted, server continues\n",
+                    .{slot.fd},
+                );
+                self.markDead(id);
+                return .dead;
+            }
+            self.markDirty(id);
+            return if (outcome == .quit) .quit else .ok;
+        }
         // Parse once: routing and execution share the tokenize,
         // and the owner hash computed here is passed as the shard
         // hint so execution does not hash the key again.
@@ -1585,6 +1620,25 @@ pub fn serve(
 ) !void {
     var server = try EpollServer.init(allocator, store, port);
     defer server.deinit();
+    try server.run(port);
+}
+
+/// VM Zig serving: single epoll loop (zwasm is single-threaded per
+/// process), every line executed inside a WASM actor from the
+/// pool. Store/WAL/gossip are the host's, unchanged.
+pub fn serveVm(
+    allocator: std.mem.Allocator,
+    store: *Store,
+    port: u16,
+    vm: *vm_mod.Vm,
+) !void {
+    var server = try EpollServer.initOptions(allocator, store, port, .{ .vm = vm });
+    defer server.deinit();
+    std.debug.print("listening on 0.0.0.0:{d}\n", .{port});
+    std.debug.print(
+        "net: epoll vm path active (zwasm {s}, {d} actors, fuel {d}/msg)\n",
+        .{ vm.engineKind(), vm.pool_len, vm.fuel },
+    );
     try server.run(port);
 }
 

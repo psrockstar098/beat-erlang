@@ -65,6 +65,7 @@ const quic_mod = @import("quic.zig");
 const dpdk_mod = @import("dpdk.zig");
 const ebpf_mod = @import("ebpf.zig");
 const gpu_mod = @import("gpu.zig");
+const vm_mod = @import("vm.zig");
 
 const Store = kv_mod.Store;
 
@@ -83,6 +84,11 @@ const Config = struct {
     snapshot_secs: u64 = 300,
     /// 0 = auto (CPU count, capped); 1 = single-core; N = N reactors.
     workers: usize = 0,
+    /// VM Zig mode: actors are WASM instances on zwasm.
+    vm: bool = false,
+    vm_actors: usize = vm_mod.default_actors,
+    vm_fuel: u64 = vm_mod.default_fuel,
+    vm_module: ?[]const u8 = null,
 };
 
 pub const max_workers = 16;
@@ -93,6 +99,7 @@ fn usage() void {
         \\               [--node <name>] [--tls-cert <f> --tls-key <f> --tls-ca <f>]
         \\               [--quic] [--no-uring] [--epoll] [--threaded] [--snapshot-secs <n>]
         \\               [--workers <n|auto>]  (1 = single-core, 0/auto = CPU count)
+        \\               [--vm [--vm-actors <n>] [--vm-fuel <n>] [--vm-module <file.wasm>]]
         \\
     , .{});
 }
@@ -138,6 +145,18 @@ fn parseArgs(allocator: std.mem.Allocator, args: *std.process.Args.Iterator) !Co
                     return error.BadWorkers;
                 if (cfg.workers > max_workers) return error.BadWorkers;
             }
+        } else if (std.mem.eql(u8, arg, "--vm")) {
+            cfg.vm = true;
+        } else if (std.mem.eql(u8, arg, "--vm-actors")) {
+            const v = args.next() orelse return error.MissingValue;
+            cfg.vm_actors = std.fmt.parseInt(usize, v, 10) catch return error.BadVmActors;
+            if (cfg.vm_actors == 0 or cfg.vm_actors > vm_mod.max_actors) return error.BadVmActors;
+        } else if (std.mem.eql(u8, arg, "--vm-fuel")) {
+            const v = args.next() orelse return error.MissingValue;
+            cfg.vm_fuel = std.fmt.parseInt(u64, v, 10) catch return error.BadVmFuel;
+            if (cfg.vm_fuel == 0) return error.BadVmFuel;
+        } else if (std.mem.eql(u8, arg, "--vm-module")) {
+            cfg.vm_module = try allocator.dupe(u8, args.next() orelse return error.MissingValue);
         } else if (std.mem.eql(u8, arg, "--snapshot-secs")) {
             const v = args.next() orelse return error.MissingValue;
             cfg.snapshot_secs = std.fmt.parseInt(u64, v, 10) catch return error.BadSnapshotSecs;
@@ -179,7 +198,6 @@ pub fn main(init: std.process.Init) !void {
 
     var args_it = std.process.Args.Iterator.init(init.minimal.args);
     const cfg = parseArgs(allocator, &args_it) catch |err| {
-
         std.debug.print("beat-zig: bad arguments: {}\n", .{err});
         usage();
         std.process.exit(2);
@@ -229,10 +247,17 @@ pub fn main(init: std.process.Init) !void {
     defer if (lsm_opened) |l| l.close();
 
     const cpu_count = std.Thread.getCpuCount() catch 1;
-    const workers = if (cfg.workers == 0)
+    // VM mode is a single host thread (zwasm is single-threaded
+    // per process): one store shard, --workers does not apply.
+    const workers = if (cfg.vm)
+        1
+    else if (cfg.workers == 0)
         @min(cpu_count, max_workers)
     else
         cfg.workers;
+    if (cfg.vm and cfg.workers > 1) {
+        std.debug.print("beat-zig: --vm is single-host-thread; --workers {d} ignored\n", .{cfg.workers});
+    }
     std.debug.print("beat-zig: workers {d} ({s}, {d} CPUs)\n", .{
         workers,
         if (workers == 1) "single-core" else "multi-core",
@@ -365,6 +390,37 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // Serving path selection.
+    if (cfg.vm) {
+        if (cfg.tls_cert != null or cfg.threaded) {
+            std.debug.print("beat-zig: --vm does not combine with mTLS/--threaded yet\n", .{});
+            return error.VmIncompatible;
+        }
+        var module_bytes: ?[]u8 = null;
+        defer if (module_bytes) |b| allocator.free(b);
+        if (cfg.vm_module) |path| {
+            module_bytes = sys_mod.readFile(allocator, path, 64 * 1024 * 1024) catch |err| {
+                std.debug.print("beat-zig: cannot read --vm-module {s}: {}\n", .{ path, err });
+                return err;
+            };
+        }
+        var vm = vm_mod.Vm.init(allocator, &store, .{
+            .actors = cfg.vm_actors,
+            .fuel = cfg.vm_fuel,
+            .module_bytes = module_bytes,
+            .module_path = cfg.vm_module,
+        }) catch |err| {
+            std.debug.print("beat-zig: vm init failed: {}\n", .{err});
+            return err;
+        };
+        defer vm.deinit();
+        std.debug.print(
+            "beat-zig: VM Zig on zwasm ({s} engine, {d} actors, fuel {d}/msg)\n",
+            .{ vm.engineKind(), vm.pool_len, vm.fuel },
+        );
+        try event_loop_mod.serveVm(allocator, &store, cfg.port, vm);
+        return;
+    }
+
     if (cfg.tls_cert != null and cfg.tls_key != null and cfg.tls_ca != null) {
         if (!tls_mod.available) {
             std.debug.print("beat-zig: TLS requested but OpenSSL was not available at build time\n", .{});

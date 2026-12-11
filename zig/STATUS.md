@@ -493,3 +493,50 @@ after (no before measured): multi 4,441,213 (1 conn) /
 reads closed most of the multi-core gap. CI ramp numbers are
 the harness agent's to merge into README; this pass did not
 touch bench/ or README.md.
+
+## VM Zig (zwasm) — 2026-12-11
+
+Second variant built: `--vm` runs the same program with request
+execution inside WASM actors on zwasm v2.12.2 (pinned commit
+9387295 in build.zig.zon, Apache-2.0). Design, ABI and limits:
+docs/vm.md. Headlines:
+
+- Backend is the zwasm INTERPRETER: its Linker (host imports)
+  path is interp-only; JIT needs import-free modules. Engine
+  kind is read back from the instance and logged at startup.
+- Single host thread (zwasm is single-threaded per process);
+  `--workers` does not apply in VM mode.
+- Actor pool (default 128, `--vm-actors`), connections pinned
+  round-robin; per-connection FIFO by synchronous dispatch.
+  Spawn/send/self/log host imports; mailboxes capped and drained
+  with a bounded budget.
+- Fuel per message (default 1,000,000, `--vm-fuel`): SPIN traps
+  OutOfFuel, actor restarts, others keep serving (preemptive
+  fairness). CRASH traps, actor restarts, connection closes —
+  raw semantics. HOTSWAP restarts all actors onto guest v2 (or a
+  reloaded `--vm-module` file); store/WAL/connections survive.
+- Guest protocol parsing/validation/reply formatting runs in
+  WASM (`src/vm_guest.zig`, v1+v2 embedded); storage via
+  `env.kv_*` host imports into the same Store/WAL/gossip.
+  Acknowledged writes survive SIGKILL (same WAL flush barrier).
+
+Verified: unit 41/41 direct test binary (5 new vm tests:
+protocol, trap isolation + state reset, fuel preemption,
+hot-swap, spawn/send); `python3 vm-test.py` all 26 checks pass
+(protocol, spawn/send, SPIN fairness, hot-swap v1->v2, CRASH
+isolation, SIGKILL durability); raw smoke still all pass
+(BEAT_WORKERS=1). `zig build test` runner failure in this
+environment is the known listen-mode issue; direct binary is
+ground truth here, CI runs the build-system step.
+
+Local bench (shared 4-CPU VM, C++ harness, mixed, /tmp data,
+single runs — noisy, treat as ranges): 3,000 conns pipeline 1:
+raw-single 24,955 ops/s, raw-multi 28,465, vm 25,782; 0 errors
+all; RSS 28.1 / 33.6 / 61.8 MB (VM idle baseline 49.9 MB with
+128 actors). 8 conns pipeline 64: raw-single 69k-75k ops/s,
+raw-multi 58k, vm 36k-53k; 0 errors. 50k ramp locally is
+client-capped: fd hard limit 4096 on this VM (held 4,091,
+20,445 ops/s, p99 107 ms, 0 errors, limiting_factor=client) —
+the 50k/100k/200k VM ramp needs CI, where the harness adds a
+`zig-vm` compare entry mapping to `--vm` (bench/ is harness
+territory; not edited here). Binary 23.6 MB vs 5.8 MB raw.
