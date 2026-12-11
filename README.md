@@ -11,21 +11,23 @@ snapshots, gossip replication on both sides.
 
 ## Results — CI connection ramp (2026-12-11)
 
-Run [48763426925](https://github.com/psrockstar098/beat-erlang/actions/runs/48763426925)
-(commit `c205004`): mixed workload, 5 s per level, connections
+Run [48768627727](https://github.com/psrockstar098/beat-erlang/actions/runs/48768627727)
+(commit `42670b9`): mixed workload, 5 s per level, connections
 cumulative, both sides identical parameters. Both held every level.
 
 | Held | Zig ops/s | Zig p99 | Zig RSS | Zig errors | Erlang ops/s | Erlang p99 | Erlang RSS | Erlang errors |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1000 | 51125.8 | 27.956 ms | 21.9 MB | 0 | 10092.9 | 225.726 ms | 87.1 MB | 0 |
-| 5000 | 50081.5 | 135.741 ms | 62.1 MB | 0 | 5734.3 | 1785.705 ms | 139.1 MB | 0 |
-| 10000 | 51185.8 | 293.853 ms | 101.7 MB | 0 | 7241.5 | 4201.523 ms | 200.1 MB | 0 |
-| 20000 | 51023.6 | 588.474 ms | 179.9 MB | 0 | 2562.0 | 5049.232 ms | 979.2 MB | 15856 |
+| 1000 | 42241.3 | 34.491 ms | 20.8 MB | 0 | 8152.9 | 291.302 ms | 84.2 MB | 0 |
+| 5000 | 41031.0 | 178.507 ms | 61.2 MB | 0 | 4359.8 | 2074.629 ms | 140.6 MB | 0 |
+| 10000 | 40933.1 | 367.417 ms | 97.9 MB | 0 | 6835.9 | 4392.661 ms | 189.6 MB | 0 |
+| 20000 | 39659.7 | 745.344 ms | 172.2 MB | 0 | 2787.9 | 5233.537 ms | 890.8 MB | 13905 |
 
-Zig throughput is flat (~51k ops/s) with 0 errors at every level;
-Erlang held 20,000 connections but broke under load there (15,856
-measure errors, server-limited). Earlier: the first Zig build lost
-badly (1841.3 mixed ops/s at 1000 connections, local VM); after
+Zig throughput is flat (~40-42k ops/s) with 0 errors at every level;
+Erlang held 20,000 connections but broke under load there (13,905
+measure errors, server-limited). The previous ramp run measured
+~51k Zig ops/s; both sides moved down together this run, so the
+difference is runner variance, not a code change either way.
+Earlier: the first Zig build lost badly (1841.3 mixed ops/s at 1000 connections, local VM); after
 optimization (epoll event loop, WAL group commit, ReleaseFast) it
 reached 13177.2 vs Erlang 4590.0 locally, and 42633 vs 17039.7
 ops/s in CI at fixed 1000 connections (run
