@@ -1464,7 +1464,14 @@ struct RampClient {
         not_attempted += remaining;
         break;
       }
-      long batch_size = std::min(500L, target - held());
+      // Batch barrier cost: above ~400k held, a few % of SYNs drop
+      // and each 500-batch waits out retransmit backoff (~5 s per
+      // batch measured 2026-12-11). Larger batches for large
+      // targets let retransmits overlap thousands of good connects
+      // instead of serialising behind the slowest SYN. Same for
+      // every impl; levels <= 200k keep the historical 500/15 s.
+      long batch_cap = target > 200000 ? 5000L : 500L;
+      long batch_size = std::min(batch_cap, target - held());
       std::map<int, int> pending;  // fd -> fd
       bool stop_after_batch = false;
 
@@ -1499,7 +1506,7 @@ struct RampClient {
         }
       }
 
-      double batch_deadline = now_s() + 15.0;
+      double batch_deadline = now_s() + (batch_cap > 500 ? 60.0 : 15.0);
       std::vector<epoll_event> events(1024);
       while (!pending.empty() && now_s() < batch_deadline) {
         double now = now_s();

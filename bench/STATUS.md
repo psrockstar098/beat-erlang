@@ -54,6 +54,15 @@ Suspect: conntrack/TIME_WAIT accumulation — main compare closes
 and TIME_WAIT buckets 1M→4M, attempt cap 600→750 s, pre-attempt
 sockstat/conntrack-count logging.
 
+Iteration 3 (run 48876455682, success): pre-500k conntrack count
+only 200k, TIME_WAIT 147k — conntrack was NOT full. A merged-line
+typo in run.sh killed the zig-multi attempt instantly (rc=2,
+fixed); zig-single then reached 450k held at 654 s, same cliff
+after 400k held (~800k sockets both sides). Iteration 4: connect
+batch 500→5000 with 60 s deadline for targets >200k, so SYN
+retransmit backoff overlaps thousands of good connects instead
+of serialising behind each 500-batch barrier.
+
 ## 2026-12-11 — run 48838924699 (commit `879f372`) ✅
 
 All four held 200k, 0 errors at every level. Erlang fixed (AI Studio
