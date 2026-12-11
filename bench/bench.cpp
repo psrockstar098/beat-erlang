@@ -2033,7 +2033,6 @@ Json run_ramp(Server& server, const std::vector<long>& levels,
     for (const auto& kv : connect.obj) level.set(kv.first, kv.second);
     double elapsed = measure.get("_elapsed")->as_double();
     double ops_sec = measure.get("_ops_sec_raw")->as_double();
-    long held_after = measure.get("_held_after")->i;
     for (const auto& kv : measure.obj)
       if (kv.first[0] != '_') level.set(kv.first, kv.second);
     level.set("connections_held", Json(held_after_connect));
