@@ -40,14 +40,14 @@ if [[ "$IS_CI_COMPARE" != "1" ]]; then
 fi
 
 START=$SECONDS
-"$BIN" "$@"
-MAIN_RC=$?
-echo "main compare rc=$MAIN_RC elapsed=$((SECONDS-START))s" >&2
 
 # 500k attempts. Job timeout is 45 min; builds before this script
-# take ~9 min. zig-multi always gets its attempt (10 min cap);
-# later impls only start if this script has used < 25 min, so the
-# artifact upload step always has room to run.
+# take ~9 min. zig-multi runs FIRST, on a fresh kernel: after the
+# main compare the runner carries ~147k TIME_WAIT sockets and
+# 200k conntrack entries, and the connect cliff sits at ~400k
+# held (~800k sockets) — fresh state may clear 500k. Later impls
+# only start if this script has used < 25 min, so the artifact
+# upload step always has room to run.
 attempt_500k() {
   local label="$1"; shift
   local elapsed=$((SECONDS-START))
@@ -83,6 +83,11 @@ attempt_500k() {
 echo "pre-500k sockstat: $(head -2 /proc/net/sockstat 2>/dev/null | tr '\n' ' ') conntrack_count=$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || echo unknown)" \
   | tee -a "$HERE/results/500k-attempts.log" >&2
 attempt_500k zig-multi  --impl zig --workers auto --port 5555 --source-ip-base 1
+
+"$BIN" "$@"
+MAIN_RC=$?
+echo "main compare rc=$MAIN_RC elapsed=$((SECONDS-START))s" >&2
+
 attempt_500k zig-vm     --impl zig --vm           --port 5555 --source-ip-base 3
 attempt_500k zig-single --impl zig --workers 1    --port 5555 --source-ip-base 0
 attempt_500k erlang     --impl erlang             --port 5556 --source-ip-base 2

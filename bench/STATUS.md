@@ -63,6 +63,13 @@ batch 500→5000 with 60 s deadline for targets >200k, so SYN
 retransmit backoff overlaps thousands of good connects instead
 of serialising behind each 500-batch barrier.
 
+Iteration 4 (run 48883993479, success; main compare all four
+held 200k, 0 errors, multi 104k ops/s @200k): bigger batches did
+not move the cliff — 375k held at 8.7 s, 400k at 19.7 s, 425k at
+262 s, 450k at 505 s, cap hit. Iteration 5: zig-multi 500k runs
+FIRST on a fresh kernel, before the main compare leaves ~147k
+TIME_WAIT sockets + 200k conntrack entries behind.
+
 ## 2026-12-11 — run 48838924699 (commit `879f372`) ✅
 
 All four held 200k, 0 errors at every level. Erlang fixed (AI Studio
