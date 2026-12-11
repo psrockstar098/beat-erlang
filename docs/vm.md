@@ -50,8 +50,9 @@ Same protocol as raw, plus VM-only commands:
   ignores `--workers`. Raw multi is the multi-core variant.
 - **Actor pool, not actor-per-connection.** Connections pin round-robin onto
   a bounded pool (default 64).
-- **Capacity today:** holds 50k clean; at 100k target held 62,044 with 456
-  connect errors (CI run 48827790663, 2026-12-11). VM does not hold 100k yet.
+- **Capacity today:** holds 200k, 0 errors — 45,176 ops/s, 106.7 MB,
+  403 B/conn at 200k (CI run 48838924699, 2026-12-11). Slowest variant,
+  leanest per connection.
 - Binary ~23.6 MB vs ~5.8 MB raw. mTLS and `--threaded` don't combine with
   `--vm` yet.
 

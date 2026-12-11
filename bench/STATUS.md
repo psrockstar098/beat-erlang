@@ -4,6 +4,18 @@ Newest first. Bad runs stay listed; that is the point. Compare numbers
 within one run only — CI runner variance is 20–40% between runs.
 Full JSON/markdown per run: `bench/results/` and CI artifacts.
 
+## 2026-12-11 — run 48838924699 (commit `879f372`) ✅
+
+All four held 200k, 0 errors at every level. Erlang fixed (AI Studio
+review: per-shard WAL, connect drain, no per-request hibernate) — was
+stuck at ~489 held. VM holds 100k/200k (accept-starvation fix).
+
+| Target | Zig single | Zig multi | Zig VM | Erlang |
+|---:|---|---|---|---|
+| 50k | 86,912 ops/s, 264.1 MB | 141,403, 48.3 MB | 46,538, 61.9 MB | 75,379, 857.7 MB |
+| 100k | 80,685, 514.8 MB | 136,779, 83.9 MB | 53,973, 91.1 MB | 66,202, 1,006.3 MB |
+| 200k | 76,659, 960.3 MB | 137,845, 143.3 MB, 717 B/conn | 45,176, 106.7 MB, 403 B/conn | 63,091, 1,666.4 MB, 8,388 B/conn, p99 5.7 s |
+
 ## 2026-12-11 — run 48827790663 (commit `5774fee`) ✅
 
 First run with fair-fight Erlang + AI Studio pass 4 fixes.

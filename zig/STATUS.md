@@ -22,16 +22,16 @@ code-reading alone.
 | VM actors | `--vm` | WASM actors on zwasm; see `docs/vm.md` |
 | Actor-per-connection | `--threaded` | Threaded runtime; not the scale path |
 
-## Latest CI numbers (run 48827790663, commit `5774fee`)
+## Latest CI numbers (run 48838924699, commit `879f372`)
 
 | Target | Single | Multi | VM |
 |---:|---|---|---|
-| 50k | 44,732 ops/s, 0 err, 255.8 MB | 77,747 ops/s, 0 err, 47.9 MB | 31,454 ops/s, 0 err, 52.1 MB |
-| 100k | 47,954 ops/s, 0 err, 484.3 MB | 79,513 ops/s, 0 err, 80.5 MB | held 62,044, 456 connect err |
-| 200k | 35,977 ops/s, 0 err, 947.7 MB | 81,762 ops/s, 0 err, 93.2 MB | not reached |
+| 50k | 86,912 ops/s, 0 err, 264.1 MB | 141,403 ops/s, 0 err, 48.3 MB | 46,538 ops/s, 0 err, 61.9 MB |
+| 100k | 80,685 ops/s, 0 err, 514.8 MB | 136,779 ops/s, 0 err, 83.9 MB | 53,973 ops/s, 0 err, 91.1 MB |
+| 200k | 76,659 ops/s, 0 err, 960.3 MB | 137,845 ops/s, 0 err, 143.3 MB | 45,176 ops/s, 0 err, 106.7 MB |
 
-Multi holds 200k at 440 bytes/conn. VM still fails 100k. Full table and
-Erlang row: root `README.md`.
+All held, 0 errors. Multi: 717 bytes/conn at 200k. VM now holds 100k and
+200k (403 B/conn). Full table and Erlang row: root `README.md`.
 
 ## What's real, what's not
 

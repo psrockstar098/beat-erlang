@@ -17,33 +17,34 @@ Numbers are published as measured, including where Zig loses.
 
 ## Latest results — CI ramp, 2026-12-11
 
-Run [48827790663](https://github.com/psrockstar098/beat-erlang/actions/runs/48827790663),
-commit `5774fee`. C++ harness, mixed workload, pipeline 1, 5 s per level,
+Run [48838924699](https://github.com/psrockstar098/beat-erlang/actions/runs/48838924699),
+commit `879f372`. C++ harness, mixed workload, pipeline 1, 5 s per level,
 connections cumulative, same parameters for all, 4 vCPU runner shared by
 client and server. CPU 100% = one core. Full data: `bench/results/`.
 
 | Target | Zig single | Zig multi | Zig VM | Erlang |
 |---:|---|---|---|---|
-| 50k | 44,732 ops/s, held 50k | 77,747 ops/s, held 50k | 31,454 ops/s, held 50k | held 489 only (see below) |
-| 100k | 47,954 ops/s, held 100k | 79,513 ops/s, held 100k | 31,204 ops/s, held 62,044 | not reached |
-| 200k | 35,977 ops/s, held 200k | 81,762 ops/s, held 200k | not reached | not reached |
+| 50k | 86,912 ops/s, held 50k | 141,403 ops/s, held 50k | 46,538 ops/s, held 50k | 75,379 ops/s, held 50k |
+| 100k | 80,685 ops/s, held 100k | 136,779 ops/s, held 100k | 53,973 ops/s, held 100k | 66,202 ops/s, held 100k |
+| 200k | 76,659 ops/s, held 200k | 137,845 ops/s, held 200k | 45,176 ops/s, held 200k | 63,091 ops/s, held 200k |
 
-| Target | Single RSS / CPU / B-per-conn | Multi RSS / CPU / B-per-conn | VM RSS / CPU / B-per-conn |
-|---:|---|---|---|
-| 50k | 255.8 MB / 84% / 5,234 | 47.9 MB / 147% / 860 | 52.1 MB / 94% / 468 |
-| 100k | 484.3 MB / 96% / 4,981 | 80.5 MB / 156% / 778 | 70.3 MB / 95% / 620 |
-| 200k | 947.7 MB / 87% / 4,936 | 93.2 MB / 161% / 440 | — |
+| Target | Single RSS / CPU / B-per-conn | Multi RSS / CPU / B-per-conn | VM RSS / CPU / B-per-conn | Erlang RSS / CPU / B-per-conn |
+|---:|---|---|---|---|
+| 50k | 264.1 MB / 78% / 5,329 | 48.3 MB / 140% / 877 | 61.9 MB / 79% / 673 | 857.7 MB / 171% / 16,641 |
+| 100k | 514.8 MB / 84% / 5,331 | 83.9 MB / 148% / 812 | 91.1 MB / 96% / 563 | 1,006.3 MB / 173% / 9,874 |
+| 200k | 960.3 MB / 95% / 5,001 | 143.3 MB / 171% / 717 | 106.7 MB / 95% / 403 | 1,666.4 MB / 189% / 8,388 |
 
-Errors: Zig single and multi, **0 at every level**. VM: 0 at 50k; at the 100k
-target it held 62,044 with 456 connect errors — **VM still does not hold
-100k**. Erlang: 11 connect timeouts in the first 500-connection batch, so the
-ramp aborted at 489 held; those 489 then ran at 49,543 ops/s, p99 24 ms, 0
-measure errors. That is a connect-path failure in CI, not a throughput
-collapse — locally Erlang accepts 3,000 connections cleanly. Cause not yet
-proven; do not read 489 as Erlang's ceiling.
+**All four held every level, 0 errors everywhere.** Erlang now genuinely
+holds 50k/100k/200k — earlier runs stuck at ~489 held were a connect-path
+bug in our Erlang code (per-request hibernate, one shared WAL process,
+acceptor stalls), fixed 2026-12-11; history in `bench/STATUS.md`. VM now
+holds 100k and 200k too (accept-starvation fix).
 
-Plain read: raw Zig multi is fastest and leanest and holds 200k with no
-errors. VM buys isolation/fairness/hot-swap and pays for it in capacity.
+Plain read: raw Zig multi wins — ~2.2× Erlang's throughput at 200k
+(137,845 vs 63,091 ops/s) at ~1/12 the memory (143 MB vs 1,666 MB).
+Even Zig single-core beats Erlang on throughput and memory. VM is slowest
+but leanest per connection (403 B) and buys isolation/fairness/hot-swap.
+Erlang's p99 at 200k was 5.7 s vs multi's 1.8 s.
 Latency at pipeline 1 is mostly queueing (held ÷ ops/s); throughput, errors,
 CPU and bytes/conn are the signal. Runner variance is large (20–40% between
 runs) — compare within one run only. History, including bad runs:

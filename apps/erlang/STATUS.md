@@ -21,18 +21,17 @@ against. Plain `erlc` + Make, no rebar3.
   the CI ramp is the measure.
 - Kill-test recovery and failover verified locally; data survives SIGKILL.
 
-## Benchmark state — read carefully
+## Benchmark state
 
-CI run 48827790663 (2026-12-11): Erlang held only **489** at the 50k target.
-11 connect timeouts in the first 500-connection batch aborted the ramp; the
-489 held then served 49,543 ops/s, p99 24 ms, 0 measure errors. Locally it
-accepts 3,000 connections cleanly (~3× faster than the old design, 0
-errors). So: a connect-path failure in the CI environment, cause not yet
-proven. **489 is not Erlang's ceiling** and no fair 50k+ Erlang number
-exists yet. That is the next thing to fix.
+CI run 48838924699 (2026-12-11, commit `879f372`): Erlang held
+50k/100k/200k, **0 errors** — 75,379 / 66,202 / 63,091 ops/s, RSS
+857.7 MB / 1,006.3 MB / 1,666.4 MB (8,388 B/conn at 200k, p99 5.7 s).
+Earlier runs stuck at ~489 held were our connect-path bug, now fixed.
+Zig multi at 200k: 137,845 ops/s in 143.3 MB — ~2.2× the throughput at
+~1/12 the memory.
 
-Known genuine cost: ~5 KB per idle connection (process + socket) vs Zig's
-40-byte slot. Erlang wins on isolation, preemptive fairness, hot upgrades.
+Known genuine cost: process + socket per connection vs Zig's 32-byte
+slot. Erlang wins on isolation, preemptive fairness, hot upgrades.
 
 ## Run
 
