@@ -28,7 +28,7 @@ jobs:
           mkdir -p /tmp/zig
           tar -xf /tmp/zig.tar.xz -C /tmp/zig --strip-components=1
           echo "/tmp/zig" >> "$GITHUB_PATH"
-          zig version
+          /tmp/zig/zig version
 
       - name: Build Zig library + server
         working-directory: zig
