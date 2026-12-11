@@ -129,7 +129,9 @@ kill-test/failover. CI runs all of it on every push to main.
 zig/           Zig library + server (STATUS.md = current state)
 apps/erlang/   OTP reference
 bench/         C++ harness + results/ (README.md = how to run/read)
-docs/vm.md     VM variant detail
+docs/concurrency.md    how 200k concurrent connections are achieved
+docs/system-design.md  spec, components, data flow, durability, limits
+docs/vm.md             VM variant detail
 ```
 
 License: MIT.
