@@ -70,6 +70,9 @@ pub const Actor = struct {
     links: std.ArrayList(u64),
     links_mutex: sys.Mutex = .{},
 
+    /// Spawn an actor. On success the actor owns `name` (freed by
+    /// `deinit`); on error the caller still owns it and must free
+    /// it (net.zig's accept loop relies on this).
     pub fn spawn(
         allocator: std.mem.Allocator,
         supervisor: ?*Supervisor,
@@ -81,11 +84,13 @@ pub const Actor = struct {
     ) !*Actor {
         const actor = try allocator.create(Actor);
         errdefer allocator.destroy(actor);
+        var mailbox = try lockfree.MpmcQueue(Message).init(allocator, 256);
+        errdefer mailbox.deinit();
         actor.* = .{
             .id = id,
             .name = name,
             .allocator = allocator,
-            .mailbox = try lockfree.MpmcQueue(Message).init(allocator, 256),
+            .mailbox = mailbox,
             .handler = handler,
             .handler_ctx = handler_ctx,
             .on_idle = options.on_idle,
@@ -93,8 +98,19 @@ pub const Actor = struct {
             .supervisor = supervisor,
             .links = .empty,
         };
-        actor.thread = try std.Thread.spawn(.{}, runLoop, .{actor});
+        // Register BEFORE starting the thread. The old order
+        // (spawn thread, then `try register`) was a use-after-free
+        // on OOM: a failed registry put ran the errdefer destroy
+        // under the already-running runLoop. It also raced exit:
+        // a fast-crashing actor called onActorExit (registry
+        // remove: no-op) before register inserted it, leaving a
+        // dead actor in the registry for later link notifications
+        // to send to. Registering first is safe for senders too:
+        // the mailbox already exists, messages queue until the
+        // thread starts.
         if (supervisor) |sup| try sup.register(actor);
+        errdefer if (supervisor) |sup| sup.unregister(actor);
+        actor.thread = try std.Thread.spawn(.{}, runLoop, .{actor});
         return actor;
     }
 
@@ -231,4 +247,36 @@ test "actor: crash kills only that actor" {
     try std.testing.expectEqual(ExitReason.crashed, actor.exit_reason.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 1), counter.count.load(.monotonic));
     actor.join();
+}
+
+test "actor: spawn OOM at every allocation point is clean" {
+    // Regression: register-after-thread-spawn meant a registry OOM
+    // destroyed the actor under its running thread (UAF), and a
+    // thread-spawn failure leaked the mailbox. Sweep the failure
+    // point across every allocation spawn makes (actor, mailbox
+    // cells, supervisor registry) with a supervisor attached:
+    // each failure must return OutOfMemory, leave the registry
+    // empty, and leak nothing (testing.allocator checks). The
+    // caller keeps owning `name` on error, per the spawn contract.
+    const alloc = std.testing.allocator;
+    var counter = CounterActor{};
+    var fail_index: usize = 0;
+    while (fail_index < 8) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        const falloc = failing.allocator();
+        var sup = Supervisor.init(falloc);
+        defer sup.deinit();
+        const name = falloc.dupe(u8, "oom-actor") catch continue;
+        if (Actor.spawn(falloc, &sup, 42, name, CounterActor.handler, &counter, .{})) |actor| {
+            // Past the last allocation point: spawn succeeds.
+            actor.stop();
+            actor.join();
+            actor.deinit(); // frees name
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(@as(u32, 0), sup.registry.count());
+            falloc.free(name);
+        }
+    }
 }

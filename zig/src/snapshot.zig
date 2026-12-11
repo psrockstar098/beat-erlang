@@ -12,7 +12,8 @@
 //! crash mid-snapshot never leaves a half-written snapshot behind. The
 //! SHA-256 digest (OpenSSL EVP, assembly-backed) is verified on load; a
 //! bad digest means the snapshot is ignored and recovery falls back to
-//! WAL replay alone.
+//! WAL replay alone. Files over `max_snapshot_bytes` are refused on
+//! save and rejected by name on load (see the constant).
 
 const std = @import("std");
 const kv_mod = @import("kv.zig");
@@ -20,6 +21,21 @@ const simd = @import("simd.zig");
 const sys = @import("sys.zig");
 
 const Store = kv_mod.Store;
+
+/// Hard cap on snapshot file size, enforced on BOTH save and load.
+/// Load reads the whole file into memory before verifying the
+/// digest, so the cap bounds that allocation; 1 GiB is far above
+/// any snapshot the in-memory store of a 200k-connection node
+/// produces (the old 64 MiB cap was not: a few million small keys
+/// exceed it). The old cap was load-only and silent in effect:
+/// save happily wrote a >64 MiB snapshot — replacing the previous
+/// loadable one — and every restart then rejected it and fell
+/// back to full WAL replay. Now save refuses (loudly, keeping the
+/// previous snapshot) rather than writing one load would reject,
+/// and load reports error.SnapshotTooLarge by name. Recovery is
+/// safe either way: snapshots never truncate the WAL, so WAL
+/// replay alone always reconstructs the state.
+pub const max_snapshot_bytes: usize = 1024 * 1024 * 1024;
 
 fn saveShard(shard: *Store.Shard, allocator: std.mem.Allocator, w: *std.Io.Writer) !void {
     var vit = shard.values.iterator();
@@ -45,6 +61,10 @@ fn saveShard(shard: *Store.Shard, allocator: std.mem.Allocator, w: *std.Io.Write
 }
 
 pub fn save(store: *Store, path: []const u8) !void {
+    return saveWithCap(store, path, max_snapshot_bytes);
+}
+
+fn saveWithCap(store: *Store, path: []const u8, cap: usize) !void {
     const allocator = store.allocator;
     var body_aw: std.Io.Writer.Allocating = .init(allocator);
     defer body_aw.deinit();
@@ -68,13 +88,23 @@ pub fn save(store: *Store, path: []const u8) !void {
     var hex: [64]u8 = undefined;
     const hex_text = simd.hexEncode(&digest, &hex);
 
+    var header: [128]u8 = undefined;
+    const header_text = try std.fmt.bufPrint(&header, "SNAP1\nSHA256 {s}\n", .{hex_text});
+    if (header_text.len + body.len > cap) {
+        // Refuse BEFORE touching the tmp/rename path: writing this
+        // would replace the previous loadable snapshot with one
+        // load() is guaranteed to reject.
+        std.debug.print(
+            "snapshot: refusing to save {d} bytes (cap {d}); previous snapshot kept, WAL replay covers recovery\n",
+            .{ header_text.len + body.len, cap },
+        );
+        return error.SnapshotTooLarge;
+    }
     const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
     defer allocator.free(tmp_path);
     {
         const file = try sys.File.createTruncate(tmp_path);
         defer file.close();
-        var header: [128]u8 = undefined;
-        const header_text = try std.fmt.bufPrint(&header, "SNAP1\nSHA256 {s}\n", .{hex_text});
         try file.writeAll(header_text);
         try file.writeAll(body);
         try file.sync();
@@ -86,13 +116,26 @@ pub fn save(store: *Store, path: []const u8) !void {
 /// Returns the number of records applied. A missing file loads 0 records;
 /// a bad digest or bad magic returns an error and applies nothing.
 pub fn load(store: *Store, path: []const u8) !usize {
+    return loadWithCap(store, path, max_snapshot_bytes);
+}
+
+fn loadWithCap(store: *Store, path: []const u8, cap: usize) !usize {
     const allocator = store.allocator;
     const file = sys.File.openRead(path) catch |err| switch (err) {
         error.FileNotFound => return 0,
         else => return err,
     };
     defer file.close();
-    const data = try file.readAll(allocator, 64 * 1024 * 1024);
+    const data = file.readAll(allocator, cap) catch |err| {
+        if (err == error.FileTooLarge) {
+            std.debug.print(
+                "snapshot: {s} exceeds the {d}-byte cap; ignoring it, WAL replay covers recovery\n",
+                .{ path, cap },
+            );
+            return error.SnapshotTooLarge;
+        }
+        return err;
+    };
     defer allocator.free(data);
 
     var lines = std.mem.splitScalar(u8, data, '\n');
@@ -264,4 +307,39 @@ test "snapshot: max-size ADDSET and KV records round-trip" {
         );
         try testing.expectEqualStrings(&value, &out);
     }
+}
+
+test "snapshot: size cap refuses save and rejects load by name" {
+    // Regression: the 64 MiB cap was load-only — save wrote
+    // snapshots load would always reject, replacing the previous
+    // loadable one. Both sides now enforce max_snapshot_bytes and
+    // report error.SnapshotTooLarge. Exercised with a tiny cap
+    // via the WithCap helpers so the test stays small.
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const snap_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/snap.txt", .{tmp.sub_path});
+    defer alloc.free(snap_path);
+    const refused_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/refused.txt", .{tmp.sub_path});
+    defer alloc.free(refused_path);
+
+    var store = Store.init(alloc, "node-a", null, null);
+    defer store.deinit();
+    try store.set("k1", "v1");
+
+    // Save over the cap: refused, and no file is created (a
+    // previous snapshot at that path would be kept untouched).
+    try testing.expectError(error.SnapshotTooLarge, saveWithCap(&store, refused_path, 16));
+    try testing.expectEqual(@as(usize, 0), try load(&store, refused_path));
+
+    // Load over the cap: rejected by name, nothing applied.
+    try save(&store, snap_path);
+    var store2 = Store.init(alloc, "node-a", null, null);
+    defer store2.deinit();
+    try testing.expectError(error.SnapshotTooLarge, loadWithCap(&store2, snap_path, 16));
+    const v = try store2.get("k1", alloc);
+    try testing.expect(v == null);
+    // Same file under the real cap loads fine.
+    try testing.expectEqual(@as(usize, 1), try load(&store2, snap_path));
 }
