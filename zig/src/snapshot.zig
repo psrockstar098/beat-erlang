@@ -35,19 +35,11 @@ fn saveShard(shard: *Store.Shard, allocator: std.mem.Allocator, w: *std.Io.Write
     var sit = shard.sets.iterator();
     while (sit.next()) |e| {
         const key = e.key_ptr.*;
-        var ait = e.value_ptr.adds.iterator();
-        while (ait.next()) |member_entry| {
-            var tit = member_entry.value_ptr.tags.keyIterator();
-            while (tit.next()) |tag| {
-                try w.print("S {s} {s} {s}\n", .{ key, member_entry.key_ptr.*, tag.* });
-            }
+        for (e.value_ptr.adds.items) |*pair| {
+            try w.print("S {s} {s} {s}\n", .{ key, pair.member.slice(), pair.tag.slice() });
         }
-        var rit = e.value_ptr.removes.iterator();
-        while (rit.next()) |member_entry| {
-            var tit = member_entry.value_ptr.keyIterator();
-            while (tit.next()) |tag| {
-                try w.print("R {s} {s} {s}\n", .{ key, member_entry.key_ptr.*, tag.* });
-            }
+        for (e.value_ptr.removes.items) |*pair| {
+            try w.print("R {s} {s} {s}\n", .{ key, pair.member.slice(), pair.tag.slice() });
         }
     }
 }

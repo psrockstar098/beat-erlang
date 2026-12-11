@@ -2,7 +2,7 @@
 //!
 //! State:
 //! * `values` — plain string keys/values (SET/GET/DEL), stored as
-//!   SmallValue: values up to 23 bytes live inline in the map entry
+//!   SmallValue: values up to 15 bytes live inline in the map entry
 //!   (no allocation, no extra cache miss on GET/SET), longer values
 //!   heap-allocate exactly once.
 //! * `counters` — G-Counter CRDTs (INCR). Mirrored into `values` as a
@@ -48,34 +48,35 @@ pub const max_token_len = 256;
 
 pub const ReplicateFn = *const fn (ctx: *anyopaque, op_payload: []const u8) void;
 
-/// Small-string-optimized value: exactly 24 bytes. Values of up to
-/// 23 bytes are stored inline; longer values own a heap slice whose
-/// pointer+length live in the same 24 bytes (manual tag byte:
-/// len <= 23 means inline, 0xFF means heap). A tagged union would
-/// pad to 32 bytes, hence the manual layout. Use `.slice()` to
+/// Small-string-optimized value: exactly 16 bytes. Values of up to
+/// 15 bytes are stored inline; longer values own a heap slice whose
+/// pointer+length live in the same 16 bytes (manual tag byte:
+/// len <= 15 means inline, 0xFF means heap). 16 bytes keeps the
+/// values-map entry at 32 bytes (key slice + value), so a pow2
+/// table of 32k entries is 1 MiB, not 1.3 MiB. Use `.slice()` to
 /// read. `set` must not be passed a slice that aliases this
 /// value's own storage; it defends against that anyway by copying
 /// first when the source overlaps the current contents.
 pub const SmallValue = extern struct {
-    buf: [23]u8 = undefined,
+    buf: [15]u8 = undefined,
     len_or_tag: u8 = 0,
 
-    pub const inline_capacity = 23;
+    pub const inline_capacity = 15;
     const heap_tag: u8 = 0xff;
 
     fn heapSlice(self: *const SmallValue) []u8 {
         var ptr: [*]u8 = undefined;
-        var len: usize = undefined;
+        var len: u32 = undefined;
         @memcpy(std.mem.asBytes(&ptr), self.buf[0..8]);
-        @memcpy(std.mem.asBytes(&len), self.buf[8..16]);
+        @memcpy(std.mem.asBytes(&len), self.buf[8..12]);
         return ptr[0..len];
     }
 
     fn setHeap(self: *SmallValue, owned: []u8) void {
         const ptr = owned.ptr;
-        const len = owned.len;
+        const len: u32 = @intCast(owned.len);
         @memcpy(self.buf[0..8], std.mem.asBytes(&ptr));
-        @memcpy(self.buf[8..16], std.mem.asBytes(&len));
+        @memcpy(self.buf[8..12], std.mem.asBytes(&len));
         self.len_or_tag = heap_tag;
     }
 
@@ -958,16 +959,16 @@ pub const Store = struct {
 
 test "kv: small value sso boundaries" {
     const alloc = testing.allocator;
-    try testing.expectEqual(@as(usize, 24), @sizeOf(SmallValue));
+    try testing.expectEqual(@as(usize, 16), @sizeOf(SmallValue));
 
-    var v = try SmallValue.init(alloc, "12345678901234567890123"); // 23 bytes
+    var v = try SmallValue.init(alloc, "123456789012345"); // 15 bytes
     defer v.deinit(alloc);
     try testing.expect(!v.isHeap());
-    try testing.expectEqualStrings("12345678901234567890123", v.slice());
+    try testing.expectEqualStrings("123456789012345", v.slice());
 
-    try v.set(alloc, "123456789012345678901234"); // 24 bytes -> heap
+    try v.set(alloc, "1234567890123456"); // 16 bytes -> heap
     try testing.expect(v.isHeap());
-    try testing.expectEqualStrings("123456789012345678901234", v.slice());
+    try testing.expectEqualStrings("1234567890123456", v.slice());
 
     try v.set(alloc, "tiny"); // back inline, heap freed
     try testing.expect(!v.isHeap());
@@ -1129,4 +1130,94 @@ test "kv: commandKey extraction" {
     try testing.expect(Store.commandKey("BOGUS k") == null);
     try testing.expect(Store.commandKey("GET") == null);
     try testing.expect(Store.commandKey("") == null);
+}
+
+/// Counting allocator (TigerBeetle's counting_allocator pattern):
+/// wraps a backing allocator and tracks live requested bytes, so
+/// memory budgets are measured, not guessed.
+pub const CountingAllocator = struct {
+    backing: std.mem.Allocator,
+    live_bytes: usize = 0,
+    live_allocs: usize = 0,
+    peak_bytes: usize = 0,
+
+    pub fn allocator(self: *CountingAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable: std.mem.Allocator.VTable = .{
+        .alloc = alloc,
+        .resize = resize,
+        .remap = remap,
+        .free = free,
+    };
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        const ptr = self.backing.rawAlloc(len, alignment, ret_addr) orelse return null;
+        self.live_bytes += len;
+        self.live_allocs += 1;
+        self.peak_bytes = @max(self.peak_bytes, self.live_bytes);
+        return ptr;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        if (!self.backing.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        self.live_bytes = self.live_bytes - memory.len + new_len;
+        self.peak_bytes = @max(self.peak_bytes, self.live_bytes);
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        const ptr = self.backing.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        self.live_bytes = self.live_bytes - memory.len + new_len;
+        self.peak_bytes = @max(self.peak_bytes, self.live_bytes);
+        return ptr;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.live_bytes -= memory.len;
+        self.live_allocs -= 1;
+        self.backing.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+test "kv: state memory footprint is budgeted" {
+    // Bench-shaped state per connection: 25 value keys, 1 counter,
+    // 1 set with 10 members x ~1 tag. Budget is bytes per
+    // connection of state; regression here is RSS at 200k conns.
+    var counting = CountingAllocator{ .backing = std.heap.page_allocator };
+    const alloc = counting.allocator();
+    var store = Store.init(alloc, "node-a", null, null);
+    defer store.deinit();
+
+    const conns = 1000;
+    var key_buf: [64]u8 = undefined;
+    var val_buf: [64]u8 = undefined;
+    for (0..conns) |conn| {
+        for (0..25) |i| {
+            const key = try std.fmt.bufPrint(&key_buf, "k{d}:{d}", .{ conn, i });
+            const val = try std.fmt.bufPrint(&val_buf, "v{d}", .{i});
+            try store.set(key, val);
+        }
+        const cnt = try std.fmt.bufPrint(&key_buf, "cnt{d}", .{conn});
+        _ = try store.incr(cnt);
+        const set_key = try std.fmt.bufPrint(&key_buf, "s{d}", .{conn});
+        for (0..10) |m| {
+            const member = try std.fmt.bufPrint(&val_buf, "m{d}", .{m});
+            var tag_buf: [128]u8 = undefined;
+            _ = try store.addSetFast(set_key, member, &tag_buf);
+        }
+    }
+    const per_conn = counting.live_bytes / conns;
+    std.debug.print(
+        "footprint: {d} live bytes, {d} allocs, {d} B/conn state\n",
+        .{ counting.live_bytes, counting.live_allocs, per_conn },
+    );
+    // Measured 2026-12-11 after compact CRDTs; budget leaves ~15%
+    // headroom so growth is a deliberate, reviewed change.
+    try testing.expect(per_conn <= 2600);
 }

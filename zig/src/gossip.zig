@@ -470,20 +470,18 @@ pub const Gossip = struct {
                 }
                 var cit = shard.counters.iterator();
                 while (cit.next()) |e| {
-                    var eit = e.value_ptr.entries.iterator();
-                    while (eit.next()) |entry| {
-                        const msg = std.fmt.bufPrint(&buf, "OP INCR {s} {s} {d}", .{ e.key_ptr.*, entry.key_ptr.*, entry.value_ptr.* }) catch continue;
+                    var entry_index: usize = 0;
+                    while (e.value_ptr.entryAt(entry_index)) |entry| : (entry_index += 1) {
+                        const msg = std.fmt.bufPrint(&buf, "OP INCR {s} {s} {d}", .{ e.key_ptr.*, entry.node, entry.value }) catch continue;
                         const owned = self.allocator.dupe(u8, msg) catch continue;
                         msgs.append(self.allocator, owned) catch self.allocator.free(owned);
                     }
                 }
                 var sit = shard.sets.iterator();
                 while (sit.next()) |e| {
-                    var ait = e.value_ptr.adds.iterator();
-                    while (ait.next()) |member_entry| {
-                        var tit = member_entry.value_ptr.tags.keyIterator();
-                        while (tit.next()) |tag| {
-                            const msg = std.fmt.bufPrint(&buf, "OP ADDSET {s} {s} {s}", .{ e.key_ptr.*, member_entry.key_ptr.*, tag.* }) catch continue;
+                    for (e.value_ptr.adds.items) |*pair| {
+                        {
+                            const msg = std.fmt.bufPrint(&buf, "OP ADDSET {s} {s} {s}", .{ e.key_ptr.*, pair.member.slice(), pair.tag.slice() }) catch continue;
                             const owned = self.allocator.dupe(u8, msg) catch continue;
                             msgs.append(self.allocator, owned) catch self.allocator.free(owned);
                         }
