@@ -31,6 +31,21 @@ CRASH/QUIT), plus VM-only commands:
 | `SPIN` | `-ERR actor out of fuel (restarted)` | runaway-actor / fairness demo |
 | `HOTSWAP` | `+OK hot-swapped generation <n>` | restart all actors onto the next module version (embedded v1↔v2 toggle, or reload `--vm-module` file) |
 
+## File layout
+
+Raw Zig and VM Zig are separate files; shared modules are the
+genuinely common parts both variants import.
+
+| File | Variant | Contents |
+|---|---|---|
+| `zig/src/vm.zig` | VM | zwasm host runtime: actor pool, supervision, fuel, hot-swap, host imports, `serveVm` |
+| `zig/src/vm_guest.zig` | VM | guest actor (wasm32-freestanding, v1+v2 embedded): protocol parsing + reply formatting |
+| `zig/vm-test.py` | VM | live smoke test for `--vm` mode |
+| `zig/src/event_loop.zig` | raw (+shared loop) | epoll reactors, single/multi-core; generic `LineExecutor` hook VM plugs into — never imports VM code |
+| `zig/src/actor.zig`, `supervisor.zig`, `scheduler.zig`, `lockfree.zig`, `uring.zig`, `net.zig`, `tls.zig`, `quic.zig`, `dpdk.zig`, `ebpf.zig`, `gpu.zig`, `simd.zig`, `numa.zig` | raw | raw runtime pieces |
+| `zig/src/kv.zig`, `wal.zig`, `snapshot.zig`, `gossip.zig`, `crdt.zig`, `lsm.zig`, `sys.zig` | shared | store, WAL, snapshots, replication, CRDTs — both variants execute against these |
+| `zig/src/main.zig` | glue | CLI + variant selection only; `--vm` branch constructs the Vm and calls `vm.serveVm`, no VM logic inline |
+
 ## Architecture
 
 - Host (Zig): epoll loop, store, WAL, snapshots, gossip,

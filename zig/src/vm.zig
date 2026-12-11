@@ -25,6 +25,7 @@ const std = @import("std");
 const zwasm = @import("zwasm");
 const kv_mod = @import("kv.zig");
 const sys_mod = @import("sys.zig");
+const event_loop_mod = @import("event_loop.zig");
 
 const Store = kv_mod.Store;
 const Caller = zwasm.Caller;
@@ -47,7 +48,7 @@ pub const Options = struct {
     module_path: ?[]const u8 = null,
 };
 
-pub const Outcome = enum { replied, quit, crashed };
+pub const Outcome = event_loop_mod.LineOutcome;
 
 const Actor = struct {
     id: u32,
@@ -303,7 +304,33 @@ pub const Vm = struct {
     pub fn engineKind(self: *Vm) []const u8 {
         return @tagName(self.actors.items[0].inst.engine());
     }
+
+    /// Plug into the raw event loop through its generic executor
+    /// hook — event_loop.zig never imports this file.
+    pub fn executor(self: *Vm) event_loop_mod.LineExecutor {
+        return .{ .ctx = self, .exec_fn = execThunk };
+    }
+
+    fn execThunk(ctx: *anyopaque, conn_id: u32, line: []const u8, out: *std.ArrayList(u8)) anyerror!Outcome {
+        const self: *Vm = @ptrCast(@alignCast(ctx));
+        return self.execute(conn_id, line, out);
+    }
 };
+
+/// VM serving entry: single epoll loop (zwasm is single-threaded
+/// per process), every line executed inside a WASM actor.
+pub fn serveVm(
+    allocator: std.mem.Allocator,
+    store: *Store,
+    port: u16,
+    vm: *Vm,
+) !void {
+    std.debug.print(
+        "net: epoll vm path active (zwasm {s}, {d} actors, fuel {d}/msg)\n",
+        .{ vm.engineKind(), vm.pool_len, vm.fuel },
+    );
+    try event_loop_mod.serveWithExecutor(allocator, store, port, vm.executor());
+}
 
 // -- host imports ----------------------------------------------------------
 

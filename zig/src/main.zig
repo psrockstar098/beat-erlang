@@ -417,7 +417,7 @@ pub fn main(init: std.process.Init) !void {
             "beat-zig: VM Zig on zwasm ({s} engine, {d} actors, fuel {d}/msg)\n",
             .{ vm.engineKind(), vm.pool_len, vm.fuel },
         );
-        try event_loop_mod.serveVm(allocator, &store, cfg.port, vm);
+        try vm_mod.serveVm(allocator, &store, cfg.port, vm);
         return;
     }
 
