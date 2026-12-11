@@ -83,11 +83,10 @@ cd zig && zig build -j2
 cd apps/erlang && make && make test
 bash run.sh --port 5556 --data-dir /tmp/beat-erl
 
-# Benchmarks (same workload both sides; --connections/ramp up to 1,000,000)
-python3 bench/compare.py --ramp 1000,5000,10000,20000 --duration 5 --workload mixed
-python3 bench/compare.py --connections 1000 --duration 10 --workload mixed
-python3 bench/run.py --impl zig --kill-test --port 5555 --data-dir /tmp/bench-zig
-python3 bench/run.py --impl erlang --failover --port 5556 --data-dir /tmp/bench-erl
+# Benchmarks (C++ harness; headline ramp starts at 50k connections)
+bash bench/run.sh compare   # zig-single, zig-multi, Erlang: 50k/100k/200k
+bash bench/run.sh run --impl zig --kill-test --port 5555 --data-dir /tmp/bench-zig
+bash bench/run.sh run --impl erlang --failover --port 5556 --data-dir /tmp/bench-erl
 ```
 
 Tests: Zig 32 passed / 3 skipped unit (LSM/QUIC/DPDK libs absent
@@ -121,7 +120,7 @@ CI compare runs zig-single, zig-multi and Erlang.
 ```
 apps/erlang/   OTP reference
 zig/           Zig library (STATUS.md has verify commands)
-bench/         harness (compare.py, run.py) + results/
+bench/         C++ harness (bench.cpp, run.sh) + results/
 .github/workflows/bench.yml   CI: build, tests, ramp on push/PR
 ```
 

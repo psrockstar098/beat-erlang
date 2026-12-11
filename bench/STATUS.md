@@ -152,3 +152,42 @@ records both as skipped in `results/20261211-025227.*`.
   paths; rerun is the headline result. Kept here, not hidden.
 - Headline after optimization: mixed 13177.2 vs 4590.0 ops/s,
   ping 11711.3 vs 7880.0, 1000 conns/10 s, this VM.
+
+## 2026-12-11 C++ harness + 50k minimum
+
+- Python harness replaced by `bench/bench.cpp` (C++17, epoll client,
+  multi-threaded; `bench/run.sh` builds with g++). Same workload,
+  ramp semantics, error classification and JSON fields; new fields:
+  idle baseline (RSS+CPU at 0 conns, 1 s), server/client CPU%,
+  ops/core, bytes/conn. Kill-test/failover ported; dryrun reference
+  server is now a `bench dryrun-server` mode. `run.py`, `ramp.py`,
+  `dryrun_server.py` deleted.
+- Dominic's order: minimum 50k connections, no more 1k benchmarks.
+  Headline ramp is 50000,100000,200000 (compare default). Above 20k
+  the client auto-binds 127/8 loopback aliases (~20k conns/source
+  IP; verified locally 127.0.0.2 / 127.0.1.1 / 127.1.0.1 bind and
+  connect). Compare gives each impl its own source range
+  (127.0/127.1/127.2) against TIME_WAIT exhaustion. Erlang launched
+  with `ERL_FLAGS="+Q 1048576"` so OTP's 65536-port default does not
+  cap the ramp. Connect batches stay 500/wait-complete (no SYN
+  flood); connect vs measure errors reported separately.
+- Local A/B, zig-single, identical params (harness verification at
+  small scale only — this VM's fd hard limit is 4096 and cannot be
+  raised, so 50k cannot run here; Erlang not installed locally):
+  fixed 1000/10 s mixed: Python 10406.4 ops/s p50 89.525 ms vs
+  C++ 25129.5 ops/s p50 23.516 ms (server CPU 48.5%, client 53.8%).
+  Ramp 1000,3000/5 s: Python 11545.7/12223.9 ops/s p50
+  88.621/225.102 ms vs C++ 15312.2/15081.5 ops/s p50
+  31.681/119.379 ms (client CPU 34-39%, server ~30%: shared-VM
+  latency bound, neither saturated). C++ pipeline 32, fixed
+  1000/5 s: 77369.7 ops/s — server capacity far past the Python
+  ceiling. Kill-test zig: recovery 73.6 ms, data survived.
+  Failover zig: key visible on B in 0.8 ms.
+- CI workflow still calls `python3 bench/compare.py --ramp
+  1000,5000,10000,20000` (gh token scopes gist/read:org/repo, no
+  workflow scope — verified). `bench/compare.py` is now a
+  transitional shim that runs the C++ 50k+ ramp and says so;
+  results files record true levels. Permanent fix: edit the
+  workflow line via GitHub web UI to
+  `bash bench/run.sh compare --ramp 50000,100000,200000 --duration 5 --workload mixed`
+  and delete the shim.

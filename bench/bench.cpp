@@ -1,0 +1,3280 @@
+// beat-erlang benchmark harness — C++17, stdlib + POSIX only.
+//
+// Replaces the Python harness (compare.py / run.py / ramp.py) because the
+// Python load generator was the bottleneck: ramp ops/s measured the
+// client, not the server. Measurement semantics are preserved from the
+// Python harness so results stay comparable:
+//
+//   * same deterministic workload (mixed rotation / ping), one request
+//     at a time per connection by default (--pipeline N to change,
+//     labelled in output when not 1);
+//   * ramp mode: cumulative connection levels, batches of 500 connects
+//     with a 15 s batch deadline, per-level held/ops/p50/p99/RSS/
+//     connect+measure errors with client-vs-server classification,
+//     ceiling report;
+//   * fixed mode: N connections, reconnect on failure, peak held;
+//   * kill-test and failover checks with the same JSON fields;
+//   * compare mode: zig-single, zig-multi, Erlang sequentially with
+//     identical parameters, results/<stamp>.json + .md, exit 2 if any
+//     impl is skipped/errored (no hollow green);
+//   * server RSS from /proc (VmHWM peak, VmRSS current), fd soft limit
+//     raised toward hard, ephemeral-port range reported.
+//
+// What changed: the client is epoll-based with multiple threads
+// (--client-threads, default CPU count), so it stops being the limit.
+// Client and server CPU seconds are reported per level as evidence.
+// Headline ramp starts at 50k connections (50000,100000,200000);
+// one source IP caps ~28k ephemeral ports per destination, so the
+// client auto-binds across 127/8 loopback aliases above 20k
+// connections (--source-ips / --source-ip-base to override), which
+// is what makes 50k+ from one machine possible at all.
+//
+// Usage:
+//   bench compare [--ramp A,B,C] [--connections N] [--duration S]
+//                 [--workload mixed|ping] [--pipeline N]
+//   bench run --impl zig|erlang|dryrun [--ramp A,B,C]
+//             [--connections N] [--duration S] [--port P]
+//             --data-dir D [--workload W] [--workers W]
+//             [--kill-test] [--failover] [--out FILE]
+//   bench dryrun-server --port P --data-dir D   (reference server)
+//
+// Exit codes: 0 ok, 2 impl not built / bad arguments, 1 harness error.
+
+#include <arpa/inet.h>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <fcntl.h>
+#include <fstream>
+#include <iostream>
+#include <limits.h>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <random>
+#include <set>
+#include <sstream>
+#include <string>
+#include <sys/epoll.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+#include <atomic>
+#include <algorithm>
+
+namespace {
+
+constexpr long kMaxConnections = 1000000;
+constexpr size_t kLatencySampleCap = 200000;
+
+// ------------------------------------------------------------------ utils
+
+double now_s() {
+  using namespace std::chrono;
+  return duration_cast<duration<double>>(steady_clock::now().time_since_epoch())
+      .count();
+}
+
+void sleep_s(double s) {
+  if (s > 0) std::this_thread::sleep_for(std::chrono::duration<double>(s));
+}
+
+double round_to(double v, int decimals) {
+  double f = std::pow(10.0, decimals);
+  return std::round(v * f) / f;
+}
+
+// Format like Python str(round(v, d)): shortest decimal, always a
+// fractional part ("57859.0", "23.695", "17.0").
+std::string fmt_py(double v) {
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "%.10g", v);
+  std::string s = buf;
+  if (s.find_first_of(".eEnN") == std::string::npos) s += ".0";
+  return s;
+}
+
+std::string trim(const std::string& s) {
+  size_t a = s.find_first_not_of(" \t\r\n");
+  if (a == std::string::npos) return "";
+  size_t b = s.find_last_not_of(" \t\r\n");
+  return s.substr(a, b - a + 1);
+}
+
+std::string to_upper(std::string s) {
+  for (char& c : s) c = static_cast<char>(std::toupper((unsigned char)c));
+  return s;
+}
+
+std::string to_lower(std::string s) {
+  for (char& c : s) c = static_cast<char>(std::tolower((unsigned char)c));
+  return s;
+}
+
+bool read_file(const std::string& path, std::string& out) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) return false;
+  std::ostringstream ss;
+  ss << f.rdbuf();
+  out = ss.str();
+  return true;
+}
+
+bool path_exists(const std::string& path) {
+  struct stat st;
+  return ::stat(path.c_str(), &st) == 0;
+}
+
+std::string exe_dir() {
+  char buf[PATH_MAX];
+  ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+  if (n <= 0) return ".";
+  buf[n] = '\0';
+  std::string p = buf;
+  size_t slash = p.rfind('/');
+  return slash == std::string::npos ? "." : p.substr(0, slash);
+}
+
+std::string expand_path(const std::string& path, const std::string& root) {
+  std::string p = path;
+  if (!p.empty() && p[0] == '~' && (p.size() == 1 || p[1] == '/')) {
+    const char* home = std::getenv("HOME");
+    if (home) p = std::string(home) + p.substr(1);
+  }
+  // $VAR expansion (simple, like os.path.expandvars for our templates)
+  std::string out;
+  for (size_t i = 0; i < p.size();) {
+    if (p[i] == '$' && i + 1 < p.size() &&
+        (std::isalpha((unsigned char)p[i + 1]) || p[i + 1] == '_')) {
+      size_t j = i + 1;
+      while (j < p.size() &&
+             (std::isalnum((unsigned char)p[j]) || p[j] == '_'))
+        ++j;
+      const char* v = std::getenv(p.substr(i + 1, j - i - 1).c_str());
+      out += v ? v : p.substr(i, j - i);
+      i = j;
+    } else {
+      out += p[i++];
+    }
+  }
+  if (out.empty() || out[0] != '/') out = root + "/" + out;
+  return out;
+}
+
+// Minimal shlex.split equivalent (whitespace, single/double quotes,
+// backslash escapes) — config command templates are simple.
+std::vector<std::string> shlex_split(const std::string& s) {
+  std::vector<std::string> out;
+  std::string cur;
+  bool in_token = false;
+  char quote = 0;
+  for (size_t i = 0; i < s.size(); ++i) {
+    char c = s[i];
+    if (quote) {
+      if (c == quote) {
+        quote = 0;
+      } else if (c == '\\' && quote == '"' && i + 1 < s.size()) {
+        cur += s[++i];
+      } else {
+        cur += c;
+      }
+      in_token = true;
+    } else if (c == '\'' || c == '"') {
+      quote = c;
+      in_token = true;
+    } else if (c == '\\' && i + 1 < s.size()) {
+      cur += s[++i];
+      in_token = true;
+    } else if (std::isspace((unsigned char)c)) {
+      if (in_token) {
+        out.push_back(cur);
+        cur.clear();
+        in_token = false;
+      }
+    } else {
+      cur += c;
+      in_token = true;
+    }
+  }
+  if (in_token) out.push_back(cur);
+  return out;
+}
+
+std::string replace_all(std::string s, const std::string& from,
+                        const std::string& to) {
+  size_t pos = 0;
+  while ((pos = s.find(from, pos)) != std::string::npos) {
+    s.replace(pos, from.size(), to);
+    pos += to.size();
+  }
+  return s;
+}
+
+void mkdir_p(const std::string& path) {
+  std::string cur;
+  size_t i = 0;
+  if (!path.empty() && path[0] == '/') {
+    cur = "/";
+    i = 1;
+  }
+  while (i <= path.size()) {
+    size_t slash = path.find('/', i);
+    std::string part = path.substr(i, slash == std::string::npos
+                                           ? std::string::npos
+                                           : slash - i);
+    if (!part.empty() && part != ".") {
+      if (!cur.empty() && cur.back() != '/') cur += "/";
+      cur += part;
+      ::mkdir(cur.c_str(), 0777);
+    }
+    if (slash == std::string::npos) break;
+    i = slash + 1;
+  }
+}
+
+// ------------------------------------------------------------------- JSON
+
+struct Json {
+  enum Type { Null, Bool, Int, Double, String, Array, Object } type = Null;
+  bool b = false;
+  long long i = 0;
+  double d = 0;
+  std::string s;
+  std::vector<Json> arr;
+  std::vector<std::pair<std::string, Json>> obj;
+
+  Json() = default;
+  Json(std::nullptr_t) {}
+  Json(bool v) : type(Bool), b(v) {}
+  Json(int v) : type(Int), i(v) {}
+  Json(long v) : type(Int), i(v) {}
+  Json(long long v) : type(Int), i(v) {}
+  Json(size_t v) : type(Int), i((long long)v) {}
+  Json(double v) : type(Double), d(v) {}
+  Json(const char* v) : type(String), s(v) {}
+  Json(const std::string& v) : type(String), s(v) {}
+
+  static Json array() {
+    Json j;
+    j.type = Array;
+    return j;
+  }
+  static Json object() {
+    Json j;
+    j.type = Object;
+    return j;
+  }
+  void set(const std::string& key, Json value) {
+    for (auto& kv : obj)
+      if (kv.first == key) {
+        kv.second = std::move(value);
+        return;
+      }
+    obj.emplace_back(key, std::move(value));
+  }
+  const Json* get(const std::string& key) const {
+    if (type != Object) return nullptr;
+    for (const auto& kv : obj)
+      if (kv.first == key) return &kv.second;
+    return nullptr;
+  }
+  std::string as_string(const std::string& fallback = "") const {
+    return type == String ? s : fallback;
+  }
+  double as_double(double fallback = 0) const {
+    if (type == Double) return d;
+    if (type == Int) return (double)i;
+    return fallback;
+  }
+  bool is_null() const { return type == Null; }
+
+  std::string dump(int indent = -1) const {
+    std::string out;
+    dump_into(out, indent, 0);
+    return out;
+  }
+
+ private:
+  static void dump_string(std::string& out, const std::string& s) {
+    out += '"';
+    for (size_t k = 0; k < s.size();) {
+      unsigned char c = s[k];
+      switch (c) {
+        case '"': out += "\\\""; ++k; continue;
+        case '\\': out += "\\\\"; ++k; continue;
+        case '\n': out += "\\n"; ++k; continue;
+        case '\r': out += "\\r"; ++k; continue;
+        case '\t': out += "\\t"; ++k; continue;
+        case '\b': out += "\\b"; ++k; continue;
+        case '\f': out += "\\f"; ++k; continue;
+        default: break;
+      }
+      if (c < 0x20) {
+        char buf[8];
+        std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+        out += buf;
+        ++k;
+      } else if (c < 0x80) {
+        out += (char)c;
+        ++k;
+      } else {
+        // Decode UTF-8, emit \uXXXX like Python ensure_ascii.
+        uint32_t cp = 0;
+        int len = (c >= 0xF0) ? 4 : (c >= 0xE0) ? 3 : 2;
+        if (k + len > s.size()) len = 1;
+        if (len == 1) {
+          cp = c;
+        } else {
+          cp = c & (0x7F >> len);
+          for (int m = 1; m < len; ++m)
+            cp = (cp << 6) | (s[k + m] & 0x3F);
+        }
+        char buf[16];
+        if (cp > 0xFFFF) {
+          uint32_t v = cp - 0x10000;
+          std::snprintf(buf, sizeof(buf), "\\u%04x\\u%04x",
+                        0xD800 + (v >> 10), 0xDC00 + (v & 0x3FF));
+        } else {
+          std::snprintf(buf, sizeof(buf), "\\u%04x", cp);
+        }
+        out += buf;
+        k += len;
+      }
+    }
+    out += '"';
+  }
+
+  void dump_into(std::string& out, int indent, int level) const {
+    switch (type) {
+      case Null: out += "null"; return;
+      case Bool: out += b ? "true" : "false"; return;
+      case Int: out += std::to_string(i); return;
+      case Double: out += fmt_py(d); return;
+      case String: dump_string(out, s); return;
+      case Array: {
+        if (arr.empty()) {
+          out += "[]";
+          return;
+        }
+        out += "[";
+        for (size_t k = 0; k < arr.size(); ++k) {
+          if (k) out += ",";
+          if (indent >= 0) out += "\n" + std::string(indent * (level + 1), ' ');
+          arr[k].dump_into(out, indent, level + 1);
+        }
+        if (indent >= 0) out += "\n" + std::string(indent * level, ' ');
+        out += "]";
+        return;
+      }
+      case Object: {
+        if (obj.empty()) {
+          out += "{}";
+          return;
+        }
+        out += "{";
+        for (size_t k = 0; k < obj.size(); ++k) {
+          if (k) out += ",";
+          if (indent >= 0) out += "\n" + std::string(indent * (level + 1), ' ');
+          dump_string(out, obj[k].first);
+          out += ": ";
+          obj[k].second.dump_into(out, indent, level + 1);
+        }
+        if (indent >= 0) out += "\n" + std::string(indent * level, ' ');
+        out += "}";
+        return;
+      }
+    }
+  }
+};
+
+struct JsonParser {
+  const char* p;
+  const char* end;
+  bool ok = true;
+
+  void ws() {
+    while (p < end && std::isspace((unsigned char)*p)) ++p;
+  }
+  bool eat(char c) {
+    ws();
+    if (p < end && *p == c) {
+      ++p;
+      return true;
+    }
+    return false;
+  }
+  Json parse_value() {
+    ws();
+    if (p >= end) {
+      ok = false;
+      return Json();
+    }
+    switch (*p) {
+      case '{': return parse_object();
+      case '[': return parse_array();
+      case '"': return Json(parse_string());
+      case 't':
+        if (match("true")) return Json(true);
+        break;
+      case 'f':
+        if (match("false")) return Json(false);
+        break;
+      case 'n':
+        if (match("null")) return Json();
+        break;
+      default: return parse_number();
+    }
+    ok = false;
+    return Json();
+  }
+  bool match(const char* lit) {
+    size_t n = std::strlen(lit);
+    if ((size_t)(end - p) >= n && std::strncmp(p, lit, n) == 0) {
+      p += n;
+      return true;
+    }
+    return false;
+  }
+  Json parse_object() {
+    Json j = Json::object();
+    ++p;  // {
+    if (eat('}')) return j;
+    while (true) {
+      ws();
+      if (p >= end || *p != '"') {
+        ok = false;
+        return j;
+      }
+      std::string key = parse_string();
+      if (!eat(':')) {
+        ok = false;
+        return j;
+      }
+      j.set(key, parse_value());
+      if (eat('}')) return j;
+      if (!eat(',')) {
+        ok = false;
+        return j;
+      }
+    }
+  }
+  Json parse_array() {
+    Json j = Json::array();
+    ++p;  // [
+    if (eat(']')) return j;
+    while (true) {
+      j.arr.push_back(parse_value());
+      if (eat(']')) return j;
+      if (!eat(',')) {
+        ok = false;
+        return j;
+      }
+    }
+  }
+  std::string parse_string() {
+    std::string out;
+    ++p;  // opening quote
+    while (p < end && *p != '"') {
+      char c = *p++;
+      if (c == '\\' && p < end) {
+        char e = *p++;
+        switch (e) {
+          case 'n': out += '\n'; break;
+          case 't': out += '\t'; break;
+          case 'r': out += '\r'; break;
+          case 'b': out += '\b'; break;
+          case 'f': out += '\f'; break;
+          case '/': out += '/'; break;
+          case '\\': out += '\\'; break;
+          case '"': out += '"'; break;
+          case 'u': {
+            if (end - p < 4) {
+              ok = false;
+              break;
+            }
+            uint32_t cp = (uint32_t)std::strtoul(
+                std::string(p, p + 4).c_str(), nullptr, 16);
+            p += 4;
+            if (cp >= 0xD800 && cp <= 0xDBFF && end - p >= 6 &&
+                p[0] == '\\' && p[1] == 'u') {
+              uint32_t lo = (uint32_t)std::strtoul(
+                  std::string(p + 2, p + 6).c_str(), nullptr, 16);
+              if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                p += 6;
+              }
+            }
+            if (cp < 0x80) {
+              out += (char)cp;
+            } else if (cp < 0x800) {
+              out += (char)(0xC0 | (cp >> 6));
+              out += (char)(0x80 | (cp & 0x3F));
+            } else if (cp < 0x10000) {
+              out += (char)(0xE0 | (cp >> 12));
+              out += (char)(0x80 | ((cp >> 6) & 0x3F));
+              out += (char)(0x80 | (cp & 0x3F));
+            } else {
+              out += (char)(0xF0 | (cp >> 18));
+              out += (char)(0x80 | ((cp >> 12) & 0x3F));
+              out += (char)(0x80 | ((cp >> 6) & 0x3F));
+              out += (char)(0x80 | (cp & 0x3F));
+            }
+            break;
+          }
+          default: out += e; break;
+        }
+      } else {
+        out += c;
+      }
+    }
+    if (p < end) ++p;  // closing quote
+    return out;
+  }
+  Json parse_number() {
+    const char* start = p;
+    if (p < end && *p == '-') ++p;
+    bool is_double = false;
+    while (p < end && (std::isdigit((unsigned char)*p) || *p == '.' ||
+                       *p == 'e' || *p == 'E' || *p == '+' || *p == '-')) {
+      if (*p == '.' || *p == 'e' || *p == 'E') is_double = true;
+      ++p;
+    }
+    std::string num(start, p);
+    if (num.empty() || num == "-") {
+      ok = false;
+      return Json();
+    }
+    if (is_double) return Json(std::strtod(num.c_str(), nullptr));
+    return Json((long long)std::strtoll(num.c_str(), nullptr, 10));
+  }
+};
+
+bool parse_json(const std::string& text, Json& out) {
+  JsonParser parser{text.data(), text.data() + text.size(), true};
+  out = parser.parse_value();
+  return parser.ok;
+}
+
+// ------------------------------------------------------- fd limit / ports
+
+Json raise_fd_limit() {
+  Json result = Json::object();
+  result.set("soft_before", Json());
+  result.set("soft_after", Json());
+  result.set("hard", Json());
+  result.set("raised", Json(false));
+  result.set("error", Json());
+  struct rlimit rl;
+  if (::getrlimit(RLIMIT_NOFILE, &rl) != 0) {
+    result.set("error",
+               Json(std::string("OSError: ") + std::strerror(errno)));
+    return result;
+  }
+  auto as_py = [](rlim_t v) -> Json {
+    if (v == RLIM_INFINITY) return Json(-1LL);
+    return Json((long long)v);
+  };
+  result.set("soft_before", as_py(rl.rlim_cur));
+  result.set("soft_after", as_py(rl.rlim_cur));
+  result.set("hard", as_py(rl.rlim_max));
+  // Python harness raised soft->hard only when hard was finite. When
+  // hard is unlimited, raise soft to a sane cap instead of leaving it
+  // at the default (needed for large ramps on tuned hosts).
+  rlim_t target = rl.rlim_cur;
+  if (rl.rlim_max == RLIM_INFINITY) {
+    target = std::max<rlim_t>(rl.rlim_cur, 1048576);
+  } else if (rl.rlim_cur < rl.rlim_max) {
+    target = rl.rlim_max;
+  }
+  if (target > rl.rlim_cur) {
+    struct rlimit want = rl;
+    want.rlim_cur = target;
+    if (::setrlimit(RLIMIT_NOFILE, &want) == 0) {
+      struct rlimit after;
+      if (::getrlimit(RLIMIT_NOFILE, &after) == 0) {
+        result.set("soft_after", as_py(after.rlim_cur));
+        result.set("raised", Json(after.rlim_cur > rl.rlim_cur));
+      }
+    } else {
+      result.set("error",
+                 Json(std::string("OSError: ") + std::strerror(errno)));
+    }
+  }
+  return result;
+}
+
+Json ephemeral_port_range() {
+  std::string text;
+  if (!read_file("/proc/sys/net/ipv4/ip_local_port_range", text))
+    return Json();
+  long low = 0, high = 0;
+  if (std::sscanf(text.c_str(), "%ld %ld", &low, &high) != 2) return Json();
+  Json j = Json::object();
+  j.set("low", Json(low));
+  j.set("high", Json(high));
+  j.set("count", Json(high - low + 1));
+  return j;
+}
+
+// ------------------------------------------------------------ error kinds
+
+struct ErrorCounts {
+  long total = 0;
+  long client = 0, server = 0, ambiguous = 0;
+  std::map<std::string, long> by_category;
+
+  void add(const std::string& side, const std::string& category,
+           long count = 1) {
+    total += count;
+    if (side == "client")
+      client += count;
+    else if (side == "server")
+      server += count;
+    else
+      ambiguous += count;
+    by_category[category] += count;
+  }
+  void merge(const ErrorCounts& other) {
+    total += other.total;
+    client += other.client;
+    server += other.server;
+    ambiguous += other.ambiguous;
+    for (const auto& kv : other.by_category) by_category[kv.first] += kv.second;
+  }
+  Json as_dict() const {
+    Json j = Json::object();
+    j.set("total", Json(total));
+    Json sides = Json::object();
+    sides.set("client", Json(client));
+    sides.set("server", Json(server));
+    sides.set("ambiguous", Json(ambiguous));
+    j.set("by_side", sides);
+    Json cats = Json::object();
+    for (const auto& kv : by_category) cats.set(kv.first, Json(kv.second));
+    j.set("by_category", cats);
+    return j;
+  }
+};
+
+// Same classification tables as the Python harness: label failures as
+// client, server, or ambiguous instead of blaming the server whenever
+// a target cannot be reached.
+std::pair<std::string, std::string> classify_error(int err_no,
+                                                   const std::string& phase,
+                                                   bool server_alive,
+                                                   bool timeout = false) {
+  if (!server_alive) return {"server", "server_process_exited"};
+  if (timeout) return {"ambiguous", phase + "_timeout"};
+  switch (err_no) {
+    case EMFILE: return {"client", "client_fd_limit"};
+    case ENFILE: return {"client", "client_system_fd_limit"};
+    case EADDRNOTAVAIL:
+      return {"client", "client_ephemeral_port_exhaustion"};
+    case EADDRINUSE: return {"client", "client_local_address_in_use"};
+    case ENOBUFS: return {"client", "client_kernel_buffer_exhaustion"};
+    case ENOMEM: return {"client", "client_memory_exhaustion"};
+    case ECONNREFUSED: return {"server", "server_connection_refused"};
+    case ECONNRESET: return {"server", "server_connection_reset"};
+    case EPIPE: return {"server", "server_connection_closed"};
+    case ECONNABORTED: return {"server", "server_connection_aborted"};
+    case ETIMEDOUT: return {"ambiguous", phase + "_timeout"};
+    default: break;
+  }
+  const char* name = err_no ? ::strerrorname_np(err_no) : nullptr;
+  std::string cat = phase + "_" +
+                    (name ? to_lower(name) : std::string("unknown"));
+  return {"ambiguous", cat};
+}
+
+// ---------------------------------------------------------------- workload
+
+// Deterministic per-worker command sequence, identical to the Python
+// harness (no randomness). One command per step.
+std::string workload_command(long worker_id, long step,
+                             const std::string& workload) {
+  if (workload == "ping") return "PING";
+  std::string key =
+      "k" + std::to_string(worker_id) + ":" + std::to_string(step % 50);
+  switch (step % 8) {
+    case 0: return "PING";
+    case 1: return "SET " + key + " v" + std::to_string(step);
+    case 2: return "GET " + key;
+    case 3: return "INCR cnt" + std::to_string(worker_id);
+    case 4:
+      return "ADDSET s" + std::to_string(worker_id) + " m" +
+             std::to_string(step % 10);
+    case 5:
+      return "HASSET s" + std::to_string(worker_id) + " m" +
+             std::to_string(step % 10);
+    case 6: return "GET " + key;
+    default: return "PING";
+  }
+}
+
+// ------------------------------------------------------------- /proc bits
+
+bool read_rss_mb(pid_t pid, const char* field, double& out_mb) {
+  std::string text;
+  if (!read_file("/proc/" + std::to_string(pid) + "/status", text))
+    return false;
+  std::string needle = std::string(field) + ":";
+  size_t pos = text.find(needle);
+  if (pos == std::string::npos) return false;
+  long kb = std::strtol(text.c_str() + pos + needle.size(), nullptr, 10);
+  out_mb = kb / 1024.0;
+  return true;
+}
+
+bool read_cpu_s(pid_t pid, double& out_s) {
+  std::string text;
+  if (!read_file("/proc/" + std::to_string(pid) + "/stat", text))
+    return false;
+  // comm may contain spaces/parens; fields after the last ')'.
+  size_t close = text.rfind(')');
+  if (close == std::string::npos) return false;
+  std::istringstream ss(text.substr(close + 1));
+  std::string field;
+  long long utime = 0, stime = 0;
+  // After comm: state is field 3 overall; utime=14, stime=15.
+  for (int idx = 3; idx <= 15 && (ss >> field); ++idx) {
+    if (idx == 14) utime = std::strtoll(field.c_str(), nullptr, 10);
+    if (idx == 15) stime = std::strtoll(field.c_str(), nullptr, 10);
+  }
+  long ticks = ::sysconf(_SC_CLK_TCK);
+  if (ticks <= 0) return false;
+  out_s = (double)(utime + stime) / (double)ticks;
+  return true;
+}
+
+double self_cpu_s() {
+  struct rusage ru;
+  if (::getrusage(RUSAGE_SELF, &ru) != 0) return 0;
+  return ru.ru_utime.tv_sec + ru.ru_utime.tv_usec / 1e6 +
+         ru.ru_stime.tv_sec + ru.ru_stime.tv_usec / 1e6;
+}
+
+}  // namespace
+
+namespace {
+
+// ------------------------------------------------------------------ config
+
+struct BenchConfig {
+  std::string bench_dir;  // directory containing config.json
+  std::string root;       // repo root (parent of bench/)
+  Json json;
+
+  static bool load(BenchConfig& cfg, std::string& err) {
+    std::vector<std::string> candidates = {
+        exe_dir() + "/config.json",
+        "bench/config.json",
+        "config.json",
+    };
+    for (const std::string& path : candidates) {
+      std::string text;
+      if (!read_file(path, text)) continue;
+      if (!parse_json(text, cfg.json)) {
+        err = "cannot parse " + path;
+        return false;
+      }
+      char resolved[PATH_MAX];
+      std::string dir = path.substr(0, path.rfind('/'));
+      if (dir.empty()) dir = ".";
+      if (::realpath(dir.c_str(), resolved)) dir = resolved;
+      cfg.bench_dir = dir;
+      size_t slash = dir.rfind('/');
+      cfg.root = slash == std::string::npos ? "." : dir.substr(0, slash);
+      if (cfg.root.empty()) cfg.root = "/";
+      return true;
+    }
+    err = "bench/config.json not found (looked beside the binary and "
+          "in ./bench)";
+    return false;
+  }
+
+  const Json* impl_entry(const std::string& impl) const {
+    return json.get(impl);
+  }
+  const Json* defaults() const { return json.get("defaults"); }
+};
+
+// --------------------------------------------------------- server process
+
+class Server {
+ public:
+  Server(const BenchConfig& cfg, std::string impl, int port,
+         std::string data_dir, std::string peers = "",
+         std::string workers = "", bool has_workers = false)
+      : impl_(std::move(impl)), port_(port), data_dir_(std::move(data_dir)) {
+    const Json* entry = cfg.impl_entry(impl_);
+    std::string raw = entry ? entry->get("command")->as_string() : "";
+    raw = replace_all(raw, "{port}", std::to_string(port_));
+    raw = replace_all(raw, "{data_dir}", data_dir_);
+    raw = replace_all(raw, "{root}", cfg.root);
+    if (!peers.empty()) raw += " --peers " + peers;
+    if (has_workers && impl_ == "zig") raw += " --workers " + workers;
+    for (const std::string& tok : shlex_split(raw)) {
+      // Leading VAR=value tokens become environment for the child
+      // (e.g. ERL_FLAGS="+Q 1048576" so Erlang's port limit does not
+      // cap the 50k+ ramp before the server itself does).
+      if (argv_.empty()) {
+        size_t eq = tok.find('=');
+        if (eq != std::string::npos && eq > 0 &&
+            tok.find('/') > eq &&
+            std::all_of(tok.begin(), tok.begin() + eq, [](char c) {
+              return std::isupper((unsigned char)c) || c == '_' ||
+                     std::isdigit((unsigned char)c);
+            })) {
+          env_.emplace_back(tok.substr(0, eq), tok.substr(eq + 1));
+          continue;
+        }
+      }
+      argv_.push_back(tok.find('/') != std::string::npos
+                          ? expand_path(tok, cfg.root)
+                          : tok);
+    }
+  }
+
+  ~Server() { stop(); }
+
+  int port() const { return port_; }
+  pid_t pid() const { return pid_; }
+
+  bool alive() {
+    if (pid_ <= 0) return false;
+    if (exited_) return false;
+    int status = 0;
+    pid_t r = ::waitpid(pid_, &status, WNOHANG);
+    if (r == pid_) {
+      exited_ = true;
+      exit_status_ = status;
+      return false;
+    }
+    return true;
+  }
+
+  // Throws std::runtime_error with the server's stdout on failure,
+  // failing fast if the server exits early (same as Python harness).
+  void start(double timeout_s = 30) {
+    mkdir_p(data_dir_);
+    int pipefd[2];
+    if (::pipe(pipefd) != 0)
+      throw std::runtime_error(std::string("pipe: ") + std::strerror(errno));
+    pid_t pid = ::fork();
+    if (pid < 0)
+      throw std::runtime_error(std::string("fork: ") + std::strerror(errno));
+    if (pid == 0) {
+      ::dup2(pipefd[1], STDOUT_FILENO);
+      ::dup2(pipefd[1], STDERR_FILENO);
+      ::close(pipefd[0]);
+      ::close(pipefd[1]);
+      for (const auto& kv : env_)
+        ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
+      std::vector<char*> cargv;
+      for (auto& a : argv_) cargv.push_back(a.data());
+      cargv.push_back(nullptr);
+      ::execvp(cargv[0], cargv.data());
+      std::fprintf(stderr, "exec %s failed: %s\n", cargv[0],
+                   std::strerror(errno));
+      _exit(127);
+    }
+    ::close(pipefd[1]);
+    pid_ = pid;
+    exited_ = false;
+    ready_ = false;
+    {
+      std::lock_guard<std::mutex> lock(lines_mu_);
+      lines_.clear();
+    }
+    reader_stop_ = false;
+    int read_fd = pipefd[0];
+    reader_ = std::thread([this, read_fd] { drain_stdout(read_fd); });
+
+    double deadline = now_s() + timeout_s;
+    while (true) {
+      if (ready_) break;
+      if (!alive()) {
+        int code = exit_code();
+        std::string out = join_lines(0);
+        stop();
+        throw std::runtime_error("server exited early with code " +
+                                 std::to_string(code) + "; stdout: " + out);
+      }
+      if (now_s() >= deadline) {
+        std::string out = join_lines(20);
+        stop();
+        throw std::runtime_error(
+            "server did not print 'listening on 0.0.0.0:" +
+            std::to_string(port_) + "' within " +
+            fmt_py(timeout_s) + "s; stdout so far: " + out);
+      }
+      sleep_s(0.02);
+    }
+    if (!alive())
+      throw std::runtime_error("server exited early with code " +
+                               std::to_string(exit_code()));
+  }
+
+  void kill_hard() {  // SIGKILL, wait for exit
+    if (pid_ > 0 && alive()) {
+      ::kill(pid_, SIGKILL);
+      int status = 0;
+      ::waitpid(pid_, &status, 0);
+      exited_ = true;
+      exit_status_ = status;
+    }
+    join_reader();
+    pid_ = -1;
+  }
+
+  void stop() {
+    if (pid_ > 0 && alive()) {
+      ::kill(pid_, SIGTERM);
+      double deadline = now_s() + 5;
+      while (now_s() < deadline && alive()) sleep_s(0.02);
+      if (alive()) {
+        ::kill(pid_, SIGKILL);
+        int status = 0;
+        ::waitpid(pid_, &status, 0);
+        exited_ = true;
+        exit_status_ = status;
+      }
+    }
+    join_reader();
+    pid_ = -1;
+  }
+
+  Json current_rss_mb() {
+    double mb;
+    if (pid_ > 0 && alive() && read_rss_mb(pid_, "VmRSS", mb))
+      return Json(round_to(mb, 1));
+    return Json();
+  }
+
+  void poll_rss() {
+    double mb;
+    if (pid_ > 0 && alive() && read_rss_mb(pid_, "VmHWM", mb)) {
+      if (!has_max_rss_ || mb > max_rss_mb_) {
+        max_rss_mb_ = mb;
+        has_max_rss_ = true;
+      }
+    }
+  }
+  void reset_max_rss() { has_max_rss_ = false; }
+  Json max_rss_mb() const {
+    return has_max_rss_ ? Json(round_to(max_rss_mb_, 1)) : Json();
+  }
+
+  bool cpu_s(double& out) {
+    return pid_ > 0 && read_cpu_s(pid_, out);
+  }
+
+ private:
+  int exit_code() const {
+    if (WIFEXITED(exit_status_)) return WEXITSTATUS(exit_status_);
+    if (WIFSIGNALED(exit_status_)) return -WTERMSIG(exit_status_);
+    return exit_status_;
+  }
+
+  std::string join_lines(size_t tail) {
+    std::lock_guard<std::mutex> lock(lines_mu_);
+    size_t begin = 0;
+    if (tail && lines_.size() > tail) begin = lines_.size() - tail;
+    std::string out;
+    for (size_t i = begin; i < lines_.size(); ++i) {
+      if (i > begin) out += " | ";
+      out += lines_[i];
+    }
+    return out;
+  }
+
+  void drain_stdout(int fd) {
+    std::string expect = "listening on 0.0.0.0:" + std::to_string(port_);
+    std::string buf;
+    char chunk[4096];
+    while (!reader_stop_) {
+      struct pollfd pfd { fd, POLLIN, 0 };
+      int r = ::poll(&pfd, 1, 100);
+      if (r < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      if (r == 0) continue;
+      ssize_t n = ::read(fd, chunk, sizeof(chunk));
+      if (n <= 0) break;
+      buf.append(chunk, (size_t)n);
+      size_t pos;
+      while ((pos = buf.find('\n')) != std::string::npos) {
+        std::string line = trim(buf.substr(0, pos));
+        buf.erase(0, pos + 1);
+        {
+          std::lock_guard<std::mutex> lock(lines_mu_);
+          lines_.push_back(line);
+          if (lines_.size() > 1000) lines_.erase(lines_.begin());
+        }
+        if (line.find(expect) != std::string::npos) ready_ = true;
+      }
+    }
+    ::close(fd);
+  }
+
+  void join_reader() {
+    reader_stop_ = true;
+    if (reader_.joinable()) reader_.join();
+  }
+
+  std::string impl_;
+  int port_;
+  std::string data_dir_;
+  std::vector<std::string> argv_;
+  std::vector<std::pair<std::string, std::string>> env_;
+  pid_t pid_ = -1;
+  bool exited_ = false;
+  int exit_status_ = 0;
+  std::atomic<bool> ready_{false};
+  std::atomic<bool> reader_stop_{false};
+  std::thread reader_;
+  std::mutex lines_mu_;
+  std::vector<std::string> lines_;
+  bool has_max_rss_ = false;
+  double max_rss_mb_ = 0;
+};
+
+// ------------------------------------------------------------ one command
+
+void set_nodelay(int fd) {
+  int one = 1;
+  ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+}
+
+// Send one command on a fresh connection. Returns reply (trimmed) or
+// empty + ok=false. Latency includes connect, like the Python harness.
+bool one_cmd(int port, const std::string& cmd, std::string& reply,
+             double& latency_ms, double timeout_s = 5.0) {
+  double t0 = now_s();
+  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return false;
+  struct timeval tv;
+  tv.tv_sec = (time_t)timeout_s;
+  tv.tv_usec = (suseconds_t)((timeout_s - tv.tv_sec) * 1e6);
+  ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons((uint16_t)port);
+  ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+  if (::connect(fd, (sockaddr*)&addr, sizeof(addr)) != 0) {
+    ::close(fd);
+    return false;
+  }
+  set_nodelay(fd);
+  std::string wire = cmd + "\n";
+  size_t sent = 0;
+  while (sent < wire.size()) {
+    ssize_t n = ::send(fd, wire.data() + sent, wire.size() - sent,
+                       MSG_NOSIGNAL);
+    if (n <= 0) {
+      ::close(fd);
+      return false;
+    }
+    sent += (size_t)n;
+  }
+  std::string buf;
+  char chunk[4096];
+  while (buf.find('\n') == std::string::npos) {
+    ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
+    if (n <= 0) {
+      ::close(fd);
+      return false;
+    }
+    buf.append(chunk, (size_t)n);
+  }
+  ::close(fd);
+  reply = trim(buf.substr(0, buf.find('\n')));
+  latency_ms = (now_s() - t0) * 1000;
+  return true;
+}
+
+// ------------------------------------------------------ dryrun ref server
+// Tiny reference implementation of the wire protocol, used only to
+// prove the harness measures correctly. NOT a contender. Persists
+// state as JSON in --data-dir on mutation (SET/INCR/ADDSET; DEL does
+// not persist, matching the original Python reference exactly) so
+// kill-test can be exercised. --peers accepted and ignored.
+
+struct DryStore {
+  std::string dir;
+  std::string path;
+  std::map<std::string, std::string> kv;
+  std::map<std::string, std::set<std::string>> sets;
+
+  void load() {
+    std::string text;
+    if (!read_file(path, text)) return;
+    Json j;
+    if (!parse_json(text, j)) return;
+    if (const Json* kvj = j.get("kv"))
+      for (const auto& e : kvj->obj) kv[e.first] = e.second.as_string();
+    if (const Json* sj = j.get("sets"))
+      for (const auto& e : sj->obj)
+        for (const auto& m : e.second.arr) sets[e.first].insert(m.as_string());
+  }
+  void save() {
+    mkdir_p(dir);
+    Json j = Json::object();
+    Json kvj = Json::object();
+    for (const auto& e : kv) kvj.set(e.first, Json(e.second));
+    Json sj = Json::object();
+    for (const auto& e : sets) {
+      Json arr = Json::array();
+      for (const auto& m : e.second) arr.arr.push_back(Json(m));
+      sj.set(e.first, arr);
+    }
+    j.set("kv", kvj);
+    j.set("sets", sj);
+    std::string tmp = path + ".tmp";
+    {
+      std::ofstream f(tmp, std::ios::binary);
+      f << j.dump();
+    }
+    ::rename(tmp.c_str(), path.c_str());
+  }
+};
+
+// Returns reply, or empty with close_conn=true (QUIT/CRASH).
+std::string dry_handle(DryStore& store, const std::string& line,
+                       bool& close_conn) {
+  close_conn = false;
+  std::vector<std::string> parts;
+  size_t start = 0;
+  while (true) {
+    size_t sp = line.find(' ', start);
+    if (sp == std::string::npos) {
+      parts.push_back(line.substr(start));
+      break;
+    }
+    parts.push_back(line.substr(start, sp - start));
+    start = sp + 1;
+  }
+  std::string cmd = parts.empty() ? "" : to_upper(parts[0]);
+  if (cmd == "PING") return "+PONG";
+  if (cmd == "SET" && parts.size() == 3) {
+    store.kv[parts[1]] = parts[2];
+    store.save();
+    return "+OK";
+  }
+  if (cmd == "GET" && parts.size() == 2) {
+    auto it = store.kv.find(parts[1]);
+    return it == store.kv.end() ? "$-1" : "$" + it->second;
+  }
+  if (cmd == "DEL" && parts.size() == 2) {
+    return store.kv.erase(parts[1]) ? ":1" : ":0";
+  }
+  if (cmd == "INCR" && parts.size() == 2) {
+    std::string cur = "0";
+    auto it = store.kv.find(parts[1]);
+    if (it != store.kv.end()) cur = it->second;
+    char* endp = nullptr;
+    long long v = std::strtoll(cur.c_str(), &endp, 10);
+    if (endp == cur.c_str() || *endp != '\0') return "-ERR bad value";
+    ++v;
+    store.kv[parts[1]] = std::to_string(v);
+    store.save();
+    return ":" + std::to_string(v);
+  }
+  if (cmd == "ADDSET" && parts.size() == 3) {
+    store.sets[parts[1]].insert(parts[2]);
+    store.save();
+    return "+OK";
+  }
+  if (cmd == "HASSET" && parts.size() == 3) {
+    auto it = store.sets.find(parts[1]);
+    bool has = it != store.sets.end() && it->second.count(parts[2]);
+    return has ? ":1" : ":0";
+  }
+  if (cmd == "QUIT" || cmd == "CRASH") {
+    close_conn = true;
+    return "";
+  }
+  return "-ERR unknown command";
+}
+
+int dryrun_server_main(int port, const std::string& data_dir) {
+  DryStore store;
+  store.dir = data_dir;
+  store.path = data_dir + "/dryrun.json";
+  mkdir_p(data_dir);
+  store.load();
+
+  int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  int one = 1;
+  ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  addr.sin_port = htons((uint16_t)port);
+  if (::bind(listen_fd, (sockaddr*)&addr, sizeof(addr)) != 0 ||
+      ::listen(listen_fd, 4096) != 0) {
+    std::fprintf(stderr, "dryrun listen failed: %s\n", std::strerror(errno));
+    return 1;
+  }
+  ::fcntl(listen_fd, F_SETFL, O_NONBLOCK);
+  int ep = ::epoll_create1(0);
+  epoll_event ev{};
+  ev.events = EPOLLIN;
+  ev.data.fd = listen_fd;
+  ::epoll_ctl(ep, EPOLL_CTL_ADD, listen_fd, &ev);
+  std::printf("listening on 0.0.0.0:%d\n", port);
+  std::fflush(stdout);
+
+  struct Client {
+    std::string inbuf;
+    std::string outbuf;
+    size_t out_off = 0;
+  };
+  std::map<int, Client> clients;
+  std::vector<epoll_event> events(1024);
+  while (true) {
+    int n = ::epoll_wait(ep, events.data(), (int)events.size(), -1);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return 1;
+    }
+    for (int i = 0; i < n; ++i) {
+      int fd = events[i].data.fd;
+      if (fd == listen_fd) {
+        while (true) {
+          int c = ::accept4(listen_fd, nullptr, nullptr, SOCK_NONBLOCK);
+          if (c < 0) break;
+          set_nodelay(c);
+          clients[c] = Client{};
+          epoll_event cev{};
+          cev.events = EPOLLIN;
+          cev.data.fd = c;
+          ::epoll_ctl(ep, EPOLL_CTL_ADD, c, &cev);
+        }
+        continue;
+      }
+      auto it = clients.find(fd);
+      if (it == clients.end()) continue;
+      Client& cl = it->second;
+      bool dead = false;
+      if (events[i].events & EPOLLIN) {
+        char buf[65536];
+        ssize_t r = ::recv(fd, buf, sizeof(buf), 0);
+        if (r <= 0) {
+          dead = true;
+        } else {
+          cl.inbuf.append(buf, (size_t)r);
+          size_t pos;
+          while ((pos = cl.inbuf.find('\n')) != std::string::npos) {
+            std::string line = trim(cl.inbuf.substr(0, pos));
+            cl.inbuf.erase(0, pos + 1);
+            bool close_conn = false;
+            std::string reply = dry_handle(store, line, close_conn);
+            if (close_conn) {
+              dead = true;
+              break;
+            }
+            cl.outbuf += reply + "\n";
+          }
+        }
+      }
+      if (!dead && cl.out_off < cl.outbuf.size()) {
+        ssize_t w = ::send(fd, cl.outbuf.data() + cl.out_off,
+                           cl.outbuf.size() - cl.out_off, MSG_NOSIGNAL);
+        if (w > 0) {
+          cl.out_off += (size_t)w;
+          if (cl.out_off == cl.outbuf.size()) {
+            cl.outbuf.clear();
+            cl.out_off = 0;
+          }
+        } else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+          dead = true;
+        }
+      }
+      if (dead) {
+        ::epoll_ctl(ep, EPOLL_CTL_DEL, fd, nullptr);
+        ::close(fd);
+        clients.erase(it);
+      } else {
+        epoll_event cev{};
+        cev.events = EPOLLIN | (cl.out_off < cl.outbuf.size() ? (uint32_t)EPOLLOUT : 0u);
+        cev.data.fd = fd;
+        ::epoll_ctl(ep, EPOLL_CTL_MOD, fd, &cev);
+      }
+    }
+  }
+}
+
+}  // namespace
+
+namespace {
+
+// ------------------------------------------------------------ load client
+
+struct ClientOptions {
+  int port = 5555;
+  std::string workload = "mixed";
+  int pipeline = 1;         // outstanding requests per connection
+  int client_threads = 0;   // 0 = CPU count
+  std::vector<std::string> source_ips;  // bind round-robin if non-empty
+  int source_ip_base = 0;   // 127.<base>.x.y when auto-generating
+
+  int threads() const {
+    if (client_threads > 0) return client_threads;
+    unsigned hc = std::thread::hardware_concurrency();
+    return hc ? (int)hc : 4;
+  }
+
+  // One source IP caps ~28k ephemeral ports per destination, so
+  // levels above 20k auto-bind across 127/8 loopback aliases
+  // (127.<base>.0.1, 127.<base>.0.2, ...; Linux treats all of 127/8
+  // as loopback, verified locally). ~20k connections per source IP
+  // leaves headroom under the ephemeral range. Compare mode gives
+  // each impl a different base so TIME_WAIT sockets from the
+  // previous impl cannot exhaust the next impl's port space.
+  void ensure_source_ips(long max_connections) {
+    if (!source_ips.empty() || max_connections <= 20000) return;
+    long count = (max_connections + 19999) / 20000;
+    for (long i = 0; i < count; ++i) {
+      source_ips.push_back("127." + std::to_string(source_ip_base) + "." +
+                           std::to_string(i / 250) + "." +
+                           std::to_string((i % 250) + 1));
+    }
+  }
+};
+
+struct Conn {
+  int fd = -1;
+  long worker_id = 0;
+  long step = 0;
+  std::string inbuf;
+  std::string outbuf;
+  size_t out_off = 0;
+  std::deque<double> stamps;  // queue time of each outstanding command
+  uint32_t interest = 0;      // current epoll mask
+  bool dead = false;
+
+  size_t awaiting() const { return stamps.size(); }
+  bool out_pending() const { return out_off < outbuf.size(); }
+};
+
+int make_client_socket(const ClientOptions& opts, long attempt_index,
+                       int& err_out) {
+  int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+  if (fd < 0) {
+    err_out = errno;
+    return -1;
+  }
+  int one = 1;
+  ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  if (!opts.source_ips.empty()) {
+    const std::string& ip =
+        opts.source_ips[(size_t)(attempt_index %
+                                 (long)opts.source_ips.size())];
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    local.sin_port = 0;
+    if (::inet_pton(AF_INET, ip.c_str(), &local.sin_addr) != 1 ||
+        ::bind(fd, (sockaddr*)&local, sizeof(local)) != 0) {
+      err_out = errno ? errno : EADDRNOTAVAIL;
+      ::close(fd);
+      return -1;
+    }
+  }
+  err_out = 0;
+  return fd;
+}
+
+sockaddr_in server_addr(int port) {
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons((uint16_t)port);
+  ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+  return addr;
+}
+
+// ------------------------------------------------------- ramp: connect
+
+struct RampClient {
+  ClientOptions opts;
+  std::vector<std::unique_ptr<Conn>> conns;
+  long next_worker_id = 0;
+  long attempt_index = 0;
+
+  long held() const { return (long)conns.size(); }
+
+  void close_all() {
+    for (auto& c : conns)
+      if (c->fd >= 0) ::close(c->fd);
+    conns.clear();
+  }
+
+  void accept_connected(int fd) {
+    set_nodelay(fd);
+    auto conn = std::make_unique<Conn>();
+    conn->fd = fd;
+    conn->worker_id = next_worker_id++;
+    conns.push_back(std::move(conn));
+  }
+
+  // Open enough new connections to reach target, in bounded batches.
+  // Mirrors the Python ramp: batch 500, 15 s batch deadline, stop the
+  // level on any error, client-side errors stop further attempts.
+  Json connect_to(long target, Server& server) {
+    ErrorCounts errors;
+    long held_before = held();
+    long attempted = 0, added = 0, not_attempted = 0;
+    double started = now_s();
+    double last_rss_poll = 0;
+    int ep = ::epoll_create1(0);
+
+    while (held() < target) {
+      if (!server.alive()) {
+        long remaining = target - held();
+        errors.add("server", "server_process_exited", remaining);
+        not_attempted += remaining;
+        break;
+      }
+      long batch_size = std::min(500L, target - held());
+      std::map<int, int> pending;  // fd -> fd
+      bool stop_after_batch = false;
+
+      for (long i = 0; i < batch_size; ++i) {
+        ++attempted;
+        int err = 0;
+        int fd = make_client_socket(opts, attempt_index++, err);
+        if (fd < 0) {
+          auto [side, cat] = classify_error(err, "connect", server.alive());
+          errors.add(side, cat);
+          if (side == "client") stop_after_batch = true;
+          continue;
+        }
+        sockaddr_in addr = server_addr(opts.port);
+        int r = ::connect(fd, (sockaddr*)&addr, sizeof(addr));
+        if (r == 0) {
+          accept_connected(fd);
+          ++added;
+        } else if (errno == EINPROGRESS || errno == EALREADY ||
+                   errno == EWOULDBLOCK) {
+          pending[fd] = fd;
+          epoll_event ev{};
+          ev.events = EPOLLOUT;
+          ev.data.fd = fd;
+          ::epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev);
+        } else {
+          auto [side, cat] =
+              classify_error(errno, "connect", server.alive());
+          errors.add(side, cat);
+          ::close(fd);
+          if (side == "client") stop_after_batch = true;
+        }
+      }
+
+      double batch_deadline = now_s() + 15.0;
+      std::vector<epoll_event> events(1024);
+      while (!pending.empty() && now_s() < batch_deadline) {
+        double now = now_s();
+        if (now - last_rss_poll >= 0.25) {
+          server.poll_rss();
+          last_rss_poll = now;
+        }
+        int timeout_ms =
+            (int)(std::min(0.25, std::max(0.0, batch_deadline - now)) * 1000);
+        int n = ::epoll_wait(ep, events.data(), (int)events.size(),
+                             timeout_ms);
+        for (int i = 0; i < n; ++i) {
+          int fd = events[i].data.fd;
+          if (!pending.count(fd)) continue;
+          pending.erase(fd);
+          ::epoll_ctl(ep, EPOLL_CTL_DEL, fd, nullptr);
+          int err = 0;
+          socklen_t len = sizeof(err);
+          ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len);
+          if (err == 0) {
+            accept_connected(fd);
+            ++added;
+          } else {
+            auto [side, cat] =
+                classify_error(err, "connect", server.alive());
+            errors.add(side, cat);
+            ::close(fd);
+            if (side == "client") stop_after_batch = true;
+          }
+        }
+        if (!server.alive()) break;
+      }
+
+      if (!pending.empty()) {
+        auto [side, cat] = classify_error(0, "connect", server.alive(),
+                                          /*timeout=*/server.alive());
+        errors.add(side, cat, (long)pending.size());
+        for (auto& kv : pending) {
+          ::epoll_ctl(ep, EPOLL_CTL_DEL, kv.first, nullptr);
+          ::close(kv.first);
+        }
+        pending.clear();
+      }
+
+      server.poll_rss();
+      if (stop_after_batch && held() < target) {
+        not_attempted += target - held();
+        break;
+      }
+      if (errors.total && held() < target) {
+        not_attempted += target - held();
+        break;
+      }
+    }
+    ::close(ep);
+
+    Json j = Json::object();
+    j.set("held_before", Json(held_before));
+    j.set("attempted", Json(attempted));
+    j.set("added", Json(added));
+    j.set("held_after_connect", Json(held()));
+    j.set("not_attempted", Json(not_attempted));
+    j.set("connect_errors", errors.as_dict());
+    j.set("connect_s", Json(round_to(now_s() - started, 3)));
+    return j;
+  }
+};
+
+// ------------------------------------------------------- ramp: measure
+
+struct MeasureStats {
+  long ops = 0;
+  double latency_sum_ms = 0;
+  double latency_max_ms = -1;
+  std::vector<double> sample;
+  ErrorCounts errors;
+  long in_flight = 0;
+  long held_after = 0;
+};
+
+struct MeasureShared {
+  ClientOptions opts;
+  double deadline = 0;
+  double drain_deadline = 0;
+  std::atomic<bool> server_dead{false};
+};
+
+// Queue one command on conn; try to flush immediately. Returns false
+// on send error (errno in err_out).
+bool queue_command(Conn& conn, const ClientOptions& opts, int ep,
+                   int& err_out) {
+  std::string cmd =
+      workload_command(conn.worker_id, conn.step, opts.workload);
+  conn.step += 1;
+  conn.outbuf += cmd;
+  conn.outbuf += '\n';
+  conn.stamps.push_back(now_s());
+  err_out = 0;
+  while (conn.out_pending()) {
+    ssize_t n = ::send(conn.fd, conn.outbuf.data() + conn.out_off,
+                       conn.outbuf.size() - conn.out_off, MSG_NOSIGNAL);
+    if (n > 0) {
+      conn.out_off += (size_t)n;
+    } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      break;
+    } else {
+      err_out = errno ? errno : EPIPE;
+      return false;
+    }
+  }
+  if (!conn.out_pending()) {
+    conn.outbuf.clear();
+    conn.out_off = 0;
+  }
+  uint32_t want = EPOLLIN | (conn.out_pending() ? (uint32_t)EPOLLOUT : 0u);
+  if (want != conn.interest) {
+    epoll_event ev{};
+    ev.events = want;
+    ev.data.ptr = &conn;
+    ::epoll_ctl(ep, EPOLL_CTL_MOD, conn.fd, &ev);
+    conn.interest = want;
+  }
+  return true;
+}
+
+void measure_worker(std::vector<Conn*> partition, MeasureShared& shared,
+                    MeasureStats& stats) {
+  int ep = ::epoll_create1(0);
+  std::mt19937_64 rng(20261211);
+  long alive_conns = 0;
+  for (Conn* conn : partition) {
+    conn->inbuf.clear();
+    conn->outbuf.clear();
+    conn->out_off = 0;
+    conn->stamps.clear();
+    conn->dead = false;
+    epoll_event ev{};
+    ev.events = EPOLLIN;
+    ev.data.ptr = conn;
+    ::epoll_ctl(ep, EPOLL_CTL_ADD, conn->fd, &ev);
+    conn->interest = EPOLLIN;
+    ++alive_conns;
+  }
+
+  auto remove_conn = [&](Conn* conn) {
+    if (conn->dead) return;
+    conn->dead = true;
+    ::epoll_ctl(ep, EPOLL_CTL_DEL, conn->fd, nullptr);
+    ::close(conn->fd);
+    conn->fd = -1;
+    --alive_conns;
+  };
+
+  // Initial commands on every connection (unconditional, like Python).
+  for (Conn* conn : partition) {
+    for (int k = 0; k < shared.opts.pipeline; ++k) {
+      int err = 0;
+      if (!queue_command(*conn, shared.opts, ep, err)) {
+        auto [side, cat] =
+            classify_error(err, "measure", !shared.server_dead.load());
+        stats.errors.add(side, cat);
+        remove_conn(conn);
+        break;
+      }
+    }
+  }
+
+  std::vector<epoll_event> events(4096);
+  char buf[65536];
+  while (alive_conns > 0) {
+    double now = now_s();
+    if (now >= shared.drain_deadline) break;
+    long awaiting = 0;
+    for (Conn* conn : partition)
+      if (!conn->dead) awaiting += (long)conn->awaiting();
+    if (now >= shared.deadline && awaiting == 0) break;
+
+    int timeout_ms = (int)(std::min(0.1, std::max(0.0, shared.drain_deadline - now)) * 1000);
+    int n = ::epoll_wait(ep, events.data(), (int)events.size(), timeout_ms);
+    if (shared.server_dead.load() && n <= 0) break;
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    for (int i = 0; i < n; ++i) {
+      Conn* conn = (Conn*)events[i].data.ptr;
+      if (conn->dead) continue;
+      uint32_t mask = events[i].events;
+      bool failed = false;
+      int fail_err = 0;
+
+      if ((mask & EPOLLOUT) && conn->out_pending()) {
+        while (conn->out_pending()) {
+          ssize_t w = ::send(conn->fd, conn->outbuf.data() + conn->out_off,
+                             conn->outbuf.size() - conn->out_off,
+                             MSG_NOSIGNAL);
+          if (w > 0) {
+            conn->out_off += (size_t)w;
+          } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            break;
+          } else {
+            failed = true;
+            fail_err = errno ? errno : EPIPE;
+            break;
+          }
+        }
+        if (!conn->out_pending()) {
+          conn->outbuf.clear();
+          conn->out_off = 0;
+          if (conn->interest != EPOLLIN) {
+            epoll_event ev{};
+            ev.events = EPOLLIN;
+            ev.data.ptr = conn;
+            ::epoll_ctl(ep, EPOLL_CTL_MOD, conn->fd, &ev);
+            conn->interest = EPOLLIN;
+          }
+        }
+      }
+      if (failed) {
+        auto [side, cat] =
+            classify_error(fail_err, "measure", !shared.server_dead.load());
+        stats.errors.add(side, cat);
+        remove_conn(conn);
+        continue;
+      }
+
+      if (mask & (EPOLLIN | EPOLLHUP | EPOLLERR)) {
+        ssize_t r = ::recv(conn->fd, buf, sizeof(buf), 0);
+        if (r == 0) {
+          auto [side, cat] = classify_error(ECONNRESET, "measure",
+                                            !shared.server_dead.load());
+          stats.errors.add(side, cat);
+          remove_conn(conn);
+          continue;
+        }
+        if (r < 0) {
+          if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+          auto [side, cat] =
+              classify_error(errno, "measure", !shared.server_dead.load());
+          stats.errors.add(side, cat);
+          remove_conn(conn);
+          continue;
+        }
+        conn->inbuf.append(buf, (size_t)r);
+        size_t pos;
+        bool conn_failed = false;
+        while ((pos = conn->inbuf.find('\n')) != std::string::npos) {
+          std::string reply = trim(conn->inbuf.substr(0, pos));
+          conn->inbuf.erase(0, pos + 1);
+          if (reply.rfind("-ERR", 0) == 0) {
+            stats.errors.add("server", "server_error_reply");
+            remove_conn(conn);
+            conn_failed = true;
+            break;
+          }
+          if (!conn->stamps.empty()) {
+            double latency_ms = (now_s() - conn->stamps.front()) * 1000;
+            conn->stamps.pop_front();
+            stats.ops += 1;
+            stats.latency_sum_ms += latency_ms;
+            stats.latency_max_ms =
+                std::max(stats.latency_max_ms, latency_ms);
+            if (stats.sample.size() < kLatencySampleCap) {
+              stats.sample.push_back(latency_ms);
+            } else {
+              std::uniform_int_distribution<long> dist(0, stats.ops - 1);
+              long idx = dist(rng);
+              if (idx < (long)kLatencySampleCap)
+                stats.sample[(size_t)idx] = latency_ms;
+            }
+          }
+          // Top up outstanding commands while before the deadline.
+          while ((int)conn->awaiting() < shared.opts.pipeline &&
+                 now_s() < shared.deadline) {
+            int err = 0;
+            if (!queue_command(*conn, shared.opts, ep, err)) {
+              auto [side, cat] = classify_error(
+                  err, "measure", !shared.server_dead.load());
+              stats.errors.add(side, cat);
+              remove_conn(conn);
+              conn_failed = true;
+              break;
+            }
+          }
+          if (conn_failed) break;
+          if (shared.opts.pipeline == 1) {
+            // One outstanding command per connection; any extra
+            // buffered line is protocol drift, not another op
+            // (matches Python). It stays buffered for the next event.
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  for (Conn* conn : partition) {
+    if (!conn->dead) {
+      stats.in_flight += (long)conn->awaiting();
+      ::epoll_ctl(ep, EPOLL_CTL_DEL, conn->fd, nullptr);
+      conn->stamps.clear();
+      conn->outbuf.clear();
+      conn->out_off = 0;
+      conn->inbuf.clear();
+      conn->interest = 0;
+    }
+  }
+  stats.held_after = alive_conns;
+  ::close(ep);
+}
+
+double percentile_ms(std::vector<double>& sorted_sample, double p) {
+  if (sorted_sample.empty()) return -1;
+  size_t idx = std::min(sorted_sample.size() - 1,
+                        (size_t)(p * (double)(sorted_sample.size() - 1)));
+  return round_to(sorted_sample[idx], 3);
+}
+
+// Idle baseline: server RSS + CPU with 0 connections, sampled over a
+// 1 s window after start, so bytes-per-connection is honest.
+Json idle_baseline(Server& server) {
+  double cpu0 = 0, cpu1 = 0;
+  bool have_cpu = server.cpu_s(cpu0);
+  double t0 = now_s();
+  sleep_s(1.0);
+  double elapsed = now_s() - t0;
+  Json j = Json::object();
+  j.set("idle_rss_mb", server.current_rss_mb());
+  if (have_cpu && server.cpu_s(cpu1) && elapsed > 0) {
+    j.set("idle_cpu_pct",
+          Json(round_to(100.0 * (cpu1 - cpu0) / elapsed, 1)));
+  } else {
+    j.set("idle_cpu_pct", Json());
+  }
+  j.set("idle_window_s", Json(round_to(elapsed, 3)));
+  return j;
+}
+
+// CPU/memory derived fields shared by ramp levels and fixed runs.
+// cpu_pct is normalized so 100% = one core saturated; cpu_cores is
+// cores consumed; ops_per_core = ops_sec / server cores consumed.
+void add_cpu_fields(Json& j, double server_cpu_delta, bool have_server_cpu,
+                    double client_cpu_delta, double elapsed, double ops_sec,
+                    Json rss_after_mb, const Json& idle, long held) {
+  if (have_server_cpu && elapsed > 0) {
+    double cores = server_cpu_delta / elapsed;
+    j.set("server_cpu_s", Json(round_to(server_cpu_delta, 3)));
+    j.set("server_cpu_pct", Json(round_to(100.0 * cores, 1)));
+    j.set("server_cpu_cores", Json(round_to(cores, 2)));
+    if (cores > 0.001)
+      j.set("ops_per_core", Json(round_to(ops_sec / cores, 1)));
+    else
+      j.set("ops_per_core", Json());
+  } else {
+    j.set("server_cpu_s", Json());
+    j.set("server_cpu_pct", Json());
+    j.set("server_cpu_cores", Json());
+    j.set("ops_per_core", Json());
+  }
+  if (elapsed > 0) {
+    double cores = client_cpu_delta / elapsed;
+    j.set("client_cpu_s", Json(round_to(client_cpu_delta, 3)));
+    j.set("client_cpu_pct", Json(round_to(100.0 * cores, 1)));
+    j.set("client_cpu_cores", Json(round_to(cores, 2)));
+  }
+  const Json* idle_rss = idle.get("idle_rss_mb");
+  if (held > 0 && !rss_after_mb.is_null() && idle_rss &&
+      !idle_rss->is_null()) {
+    double bytes = (rss_after_mb.as_double() - idle_rss->as_double()) *
+                   1024.0 * 1024.0 / (double)held;
+    j.set("bytes_per_conn", Json((long long)std::llround(bytes)));
+  } else {
+    j.set("bytes_per_conn", Json());
+  }
+}
+
+std::string limiting_factor(const ErrorCounts& connect_errors,
+                            const ErrorCounts& measure_errors,
+                            bool server_alive) {
+  long client = connect_errors.client + measure_errors.client;
+  long server = connect_errors.server + measure_errors.server;
+  long ambiguous = connect_errors.ambiguous + measure_errors.ambiguous;
+  if (!server_alive || server > client) return "server";
+  if (client > 0 && client >= server) return "client";
+  if (ambiguous > 0) return "ambiguous";
+  return "none";
+}
+
+Json run_ramp(Server& server, const std::vector<long>& levels,
+              double duration, const ClientOptions& opts,
+              const Json& fd_limit) {
+  Json idle = idle_baseline(server);
+  RampClient client;
+  client.opts = opts;
+  Json level_results = Json::array();
+  long highest_full_level = 0;
+  long max_held = 0;
+  Json ceiling;
+
+  for (long target : levels) {
+    server.reset_max_rss();
+    server.poll_rss();
+    Json rss_before = server.current_rss_mb();
+    Json connect = client.connect_to(target, server);
+    long held_after_connect = connect.get("held_after_connect")->i;
+    max_held = std::max(max_held, held_after_connect);
+
+    Json measure = Json::object();
+    ErrorCounts measure_errors;
+    double server_cpu0 = 0, server_cpu1 = 0;
+    bool have_server_cpu = server.cpu_s(server_cpu0);
+    double client_cpu0 = self_cpu_s();
+    if (client.held() > 0 && server.alive()) {
+      MeasureShared shared;
+      shared.opts = opts;
+      int threads = std::max(1, std::min(opts.threads(),
+                                         (int)client.conns.size()));
+      std::vector<std::vector<Conn*>> partitions(threads);
+      for (size_t i = 0; i < client.conns.size(); ++i)
+        partitions[i % threads].push_back(client.conns[i].get());
+      std::vector<MeasureStats> per_thread(threads);
+      double started = now_s();
+      shared.deadline = started + duration;
+      shared.drain_deadline =
+          shared.deadline + std::min(2.0, std::max(0.25, duration));
+      std::vector<std::thread> workers;
+      for (int t = 0; t < threads; ++t)
+        workers.emplace_back(measure_worker, partitions[t],
+                             std::ref(shared), std::ref(per_thread[t]));
+      // Monitor: RSS polling + server-death flag for workers.
+      double last_poll = 0;
+      bool any_alive = true;
+      while (any_alive) {
+        if (!server.alive()) shared.server_dead = true;
+        double now = now_s();
+        if (now - last_poll >= 0.25) {
+          server.poll_rss();
+          last_poll = now;
+        }
+        if (now >= shared.drain_deadline + 1.0) break;
+        sleep_s(0.02);
+        // Workers exit on their own at drain deadline; join below
+        // bounds the wait. Peek via deadline only.
+        if (now >= shared.drain_deadline) break;
+        any_alive = true;
+      }
+      for (auto& w : workers) w.join();
+      double elapsed = now_s() - started;
+
+      MeasureStats total;
+      for (auto& s : per_thread) {
+        total.ops += s.ops;
+        total.latency_sum_ms += s.latency_sum_ms;
+        total.latency_max_ms =
+            std::max(total.latency_max_ms, s.latency_max_ms);
+        total.sample.insert(total.sample.end(), s.sample.begin(),
+                            s.sample.end());
+        total.errors.merge(s.errors);
+        total.in_flight += s.in_flight;
+        total.held_after += s.held_after;
+      }
+      // Drop dead connections from the carried set.
+      client.conns.erase(
+          std::remove_if(client.conns.begin(), client.conns.end(),
+                         [](const std::unique_ptr<Conn>& c) {
+                           return c->dead;
+                         }),
+          client.conns.end());
+      long in_flight = total.in_flight;
+      if (!server.alive() && client.held() > 0) {
+        total.errors.add("server", "server_process_exited", client.held());
+        client.close_all();
+        in_flight = 0;
+        total.held_after = 0;
+      }
+      measure_errors = total.errors;
+      std::sort(total.sample.begin(), total.sample.end());
+      double ops_sec = elapsed > 0 ? round_to(total.ops / elapsed, 1) : 0;
+      measure.set("held_before_measure", Json(held_after_connect));
+      measure.set("held_after_measure", Json(total.held_after));
+      measure.set("ops_total", Json(total.ops));
+      measure.set("ops_sec", Json(ops_sec));
+      double p50 = percentile_ms(total.sample, 0.50);
+      double p99 = percentile_ms(total.sample, 0.99);
+      measure.set("p50_ms", p50 < 0 ? Json() : Json(p50));
+      measure.set("p99_ms", p99 < 0 ? Json() : Json(p99));
+      measure.set("max_ms", total.latency_max_ms < 0
+                                ? Json()
+                                : Json(round_to(total.latency_max_ms, 3)));
+      measure.set("mean_ms", total.ops ? Json(round_to(total.latency_sum_ms /
+                                                           total.ops,
+                                                       3))
+                                       : Json());
+      measure.set("latency_sample_size", Json(total.sample.size()));
+      measure.set("errors", total.errors.as_dict());
+      measure.set("in_flight_at_end", Json(in_flight));
+      measure.set("duration_s", Json(round_to(elapsed, 3)));
+      // CPU fields filled after rss_after is known, below.
+      measure.set("_elapsed", Json(elapsed));
+      measure.set("_ops_sec_raw", Json(ops_sec));
+      measure.set("_held_after", Json(total.held_after));
+    } else {
+      measure.set("held_before_measure", Json(client.held()));
+      measure.set("held_after_measure", Json(client.held()));
+      measure.set("ops_total", Json(0L));
+      measure.set("ops_sec", Json(0L));
+      measure.set("p50_ms", Json());
+      measure.set("p99_ms", Json());
+      measure.set("max_ms", Json());
+      measure.set("mean_ms", Json());
+      measure.set("latency_sample_size", Json(0L));
+      measure.set("errors", ErrorCounts().as_dict());
+      measure.set("in_flight_at_end", Json(0L));
+      measure.set("duration_s", Json(0L));
+      measure.set("_elapsed", Json(0.0));
+      measure.set("_ops_sec_raw", Json(0.0));
+      measure.set("_held_after", Json(client.held()));
+    }
+    double client_cpu1 = self_cpu_s();
+    have_server_cpu = have_server_cpu && server.cpu_s(server_cpu1);
+    server.poll_rss();
+
+    bool full = held_after_connect >= target && server.alive();
+    if (full) highest_full_level = target;
+    // Rebuild connect error counts for limiting factor.
+    ErrorCounts connect_errors;
+    if (const Json* ce = connect.get("connect_errors")) {
+      if (const Json* sides = ce->get("by_side")) {
+        connect_errors.client = sides->get("client")->i;
+        connect_errors.server = sides->get("server")->i;
+        connect_errors.ambiguous = sides->get("ambiguous")->i;
+      }
+    }
+    std::string limiting =
+        limiting_factor(connect_errors, measure_errors, server.alive());
+
+    Json level = Json::object();
+    level.set("target_connections", Json(target));
+    for (const auto& kv : connect.obj) level.set(kv.first, kv.second);
+    double elapsed = measure.get("_elapsed")->as_double();
+    double ops_sec = measure.get("_ops_sec_raw")->as_double();
+    long held_after = measure.get("_held_after")->i;
+    for (const auto& kv : measure.obj)
+      if (kv.first[0] != '_') level.set(kv.first, kv.second);
+    level.set("connections_held", Json(held_after_connect));
+    level.set("server_rss_before_mb", rss_before);
+    Json rss_after = server.current_rss_mb();
+    level.set("server_rss_after_mb", rss_after);
+    level.set("server_max_rss_mb", server.max_rss_mb());
+    add_cpu_fields(level, server_cpu1 - server_cpu0, have_server_cpu,
+                   client_cpu1 - client_cpu0, elapsed, ops_sec, rss_after,
+                   idle, held_after);
+    level.set("server_alive_after_level", Json(server.alive()));
+    level.set("level_fully_held", Json(full));
+    level.set("limiting_factor", Json(limiting));
+    level_results.arr.push_back(level);
+
+    if (!full) {
+      ceiling = Json::object();
+      ceiling.set("failed_target", Json(target));
+      ceiling.set("highest_fully_held_level", Json(highest_full_level));
+      ceiling.set("max_connections_held", Json(max_held));
+      ceiling.set("limiting_factor", Json(limiting));
+      ceiling.set(
+          "interpretation",
+          Json(limiting == "client"
+                   ? "client limit reached; this does not prove the "
+                     "server ceiling"
+                   : limiting == "server"
+                         ? "server-side failure at this target"
+                         : "failure side is ambiguous from the observed "
+                           "errors"));
+      break;
+    }
+  }
+  client.close_all();
+
+  if (ceiling.is_null()) {
+    ceiling = Json::object();
+    ceiling.set("failed_target", Json());
+    ceiling.set("highest_fully_held_level", Json(highest_full_level));
+    ceiling.set("max_connections_held", Json(max_held));
+    ceiling.set("limiting_factor", Json("none"));
+    ceiling.set("interpretation",
+                Json("every requested level was fully held; the ceiling "
+                     "is above the largest requested level, not measured"));
+  }
+
+  Json result = Json::object();
+  result.set("idle_baseline", idle);
+  result.set("levels", level_results);
+  result.set("ceiling", ceiling);
+  result.set("client_fd_limit", fd_limit);
+  result.set("client_ephemeral_port_range", ephemeral_port_range());
+  result.set("client_note",
+             Json("One load-generator process/source IP to one destination "
+                  "IP:port is bounded by its fd limit and ephemeral ports. "
+                  "A client-limited level must not be reported as a server "
+                  "ceiling."));
+  return result;
+}
+
+}  // namespace
+
+#include <filesystem>
+
+namespace {
+
+// --------------------------------------------------------- fixed load mode
+
+struct FixedShared {
+  ClientOptions opts;
+  double deadline = 0;
+  std::atomic<long> ops{0};
+  std::atomic<long> errors{0};
+  std::atomic<long> connected_now{0};
+  std::atomic<long> connected_peak{0};
+};
+
+struct FixedSlot {
+  Conn conn;
+  enum State { Connecting, Connected, WaitReconnect, Done } state =
+      WaitReconnect;
+  double reconnect_at = 0;
+  double connect_deadline = 0;
+  bool counted_connected = false;
+};
+
+void fixed_worker(std::vector<long> worker_ids, FixedShared& shared,
+                  std::vector<double>& latencies) {
+  int ep = ::epoll_create1(0);
+  std::vector<FixedSlot> slots(worker_ids.size());
+  for (size_t i = 0; i < slots.size(); ++i) {
+    slots[i].conn.worker_id = worker_ids[i];
+    slots[i].reconnect_at = 0;  // connect immediately
+  }
+  long attempt_index = worker_ids.empty() ? 0 : worker_ids[0];
+
+  auto close_slot = [&](FixedSlot& slot) {
+    if (slot.conn.fd >= 0) {
+      ::epoll_ctl(ep, EPOLL_CTL_DEL, slot.conn.fd, nullptr);
+      ::close(slot.conn.fd);
+      slot.conn.fd = -1;
+    }
+    if (slot.counted_connected) {
+      shared.connected_now -= 1;
+      slot.counted_connected = false;
+    }
+    slot.conn.inbuf.clear();
+    slot.conn.outbuf.clear();
+    slot.conn.out_off = 0;
+    slot.conn.stamps.clear();
+    slot.conn.interest = 0;
+  };
+
+  auto start_connect = [&](FixedSlot& slot) {
+    int err = 0;
+    int fd = make_client_socket(shared.opts, attempt_index++, err);
+    if (fd < 0) {
+      shared.errors += 1;
+      slot.state = FixedSlot::WaitReconnect;
+      slot.reconnect_at = now_s() + 0.05;
+      return;
+    }
+    slot.conn.fd = fd;
+    sockaddr_in addr = server_addr(shared.opts.port);
+    int r = ::connect(fd, (sockaddr*)&addr, sizeof(addr));
+    if (r == 0) {
+      set_nodelay(fd);
+      slot.state = FixedSlot::Connected;
+      slot.counted_connected = true;
+      long now_connected = ++shared.connected_now;
+      long peak = shared.connected_peak.load();
+      while (now_connected > peak &&
+             !shared.connected_peak.compare_exchange_weak(peak,
+                                                          now_connected)) {
+      }
+      epoll_event ev{};
+      ev.events = EPOLLIN;
+      ev.data.ptr = &slot;
+      ::epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev);
+      slot.conn.interest = EPOLLIN;
+    } else if (errno == EINPROGRESS || errno == EALREADY ||
+               errno == EWOULDBLOCK) {
+      slot.state = FixedSlot::Connecting;
+      slot.connect_deadline = now_s() + 5.0;
+      epoll_event ev{};
+      ev.events = EPOLLOUT;
+      ev.data.ptr = &slot;
+      ::epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev);
+      slot.conn.interest = EPOLLOUT;
+    } else {
+      ::close(fd);
+      slot.conn.fd = -1;
+      shared.errors += 1;
+      slot.state = FixedSlot::WaitReconnect;
+      slot.reconnect_at = now_s() + 0.05;
+    }
+  };
+
+  auto op_failed = [&](FixedSlot& slot) {
+    shared.errors += 1;
+    close_slot(slot);
+    if (now_s() < shared.deadline) {
+      slot.state = FixedSlot::WaitReconnect;
+      slot.reconnect_at = now_s() + 0.02;
+    } else {
+      slot.state = FixedSlot::Done;
+    }
+  };
+
+  std::vector<epoll_event> events(4096);
+  char buf[65536];
+  while (true) {
+    double now = now_s();
+    bool all_done = true;
+    double next_timer = now + 0.05;
+    for (auto& slot : slots) {
+      if (slot.state == FixedSlot::Done) continue;
+      all_done = false;
+      if (slot.state == FixedSlot::WaitReconnect) {
+        if (now >= shared.deadline) {
+          slot.state = FixedSlot::Done;
+        } else if (now >= slot.reconnect_at) {
+          start_connect(slot);
+        } else {
+          next_timer = std::min(next_timer, slot.reconnect_at);
+        }
+      } else if (slot.state == FixedSlot::Connecting) {
+        next_timer = std::min(next_timer, slot.connect_deadline);
+        if (now >= slot.connect_deadline) {
+          close_slot(slot);
+          shared.errors += 1;
+          if (now < shared.deadline) {
+            slot.state = FixedSlot::WaitReconnect;
+            slot.reconnect_at = now + 0.05;
+          } else {
+            slot.state = FixedSlot::Done;
+          }
+        }
+      } else if (slot.state == FixedSlot::Connected) {
+        // Top up outstanding commands before the deadline.
+        while ((int)slot.conn.awaiting() < shared.opts.pipeline &&
+               now < shared.deadline) {
+          int err = 0;
+          if (!queue_command(slot.conn, shared.opts, ep, err)) {
+            op_failed(slot);
+            break;
+          }
+        }
+        if (slot.state == FixedSlot::Connected &&
+            slot.conn.awaiting() == 0 && now >= shared.deadline) {
+          close_slot(slot);
+          slot.state = FixedSlot::Done;
+        } else if (!slot.conn.stamps.empty()) {
+          next_timer =
+              std::min(next_timer, slot.conn.stamps.front() + 5.0);
+          if (now >= slot.conn.stamps.front() + 5.0) op_failed(slot);
+        }
+      }
+    }
+    if (all_done) break;
+
+    int timeout_ms =
+        (int)(std::max(0.0, std::min(0.05, next_timer - now_s())) * 1000);
+    int n = ::epoll_wait(ep, events.data(), (int)events.size(), timeout_ms);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    for (int i = 0; i < n; ++i) {
+      FixedSlot* slot = (FixedSlot*)events[i].data.ptr;
+      if (slot->state == FixedSlot::Connecting) {
+        int err = 0;
+        socklen_t len = sizeof(err);
+        ::getsockopt(slot->conn.fd, SOL_SOCKET, SO_ERROR, &err, &len);
+        if (err == 0) {
+          set_nodelay(slot->conn.fd);
+          slot->state = FixedSlot::Connected;
+          slot->counted_connected = true;
+          long now_connected = ++shared.connected_now;
+          long peak = shared.connected_peak.load();
+          while (now_connected > peak &&
+                 !shared.connected_peak.compare_exchange_weak(
+                     peak, now_connected)) {
+          }
+          epoll_event ev{};
+          ev.events = EPOLLIN;
+          ev.data.ptr = slot;
+          ::epoll_ctl(ep, EPOLL_CTL_MOD, slot->conn.fd, &ev);
+          slot->conn.interest = EPOLLIN;
+        } else {
+          close_slot(*slot);
+          shared.errors += 1;
+          if (now_s() < shared.deadline) {
+            slot->state = FixedSlot::WaitReconnect;
+            slot->reconnect_at = now_s() + 0.05;
+          } else {
+            slot->state = FixedSlot::Done;
+          }
+        }
+        continue;
+      }
+      if (slot->state != FixedSlot::Connected) continue;
+      uint32_t mask = events[i].events;
+      if ((mask & EPOLLOUT) && slot->conn.out_pending()) {
+        bool failed = false;
+        while (slot->conn.out_pending()) {
+          ssize_t w = ::send(slot->conn.fd,
+                             slot->conn.outbuf.data() + slot->conn.out_off,
+                             slot->conn.outbuf.size() - slot->conn.out_off,
+                             MSG_NOSIGNAL);
+          if (w > 0) {
+            slot->conn.out_off += (size_t)w;
+          } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            break;
+          } else {
+            failed = true;
+            break;
+          }
+        }
+        if (failed) {
+          op_failed(*slot);
+          continue;
+        }
+        if (!slot->conn.out_pending()) {
+          slot->conn.outbuf.clear();
+          slot->conn.out_off = 0;
+          if (slot->conn.interest != EPOLLIN) {
+            epoll_event ev{};
+            ev.events = EPOLLIN;
+            ev.data.ptr = slot;
+            ::epoll_ctl(ep, EPOLL_CTL_MOD, slot->conn.fd, &ev);
+            slot->conn.interest = EPOLLIN;
+          }
+        }
+      }
+      if (mask & (EPOLLIN | EPOLLHUP | EPOLLERR)) {
+        ssize_t r = ::recv(slot->conn.fd, buf, sizeof(buf), 0);
+        if (r <= 0) {
+          if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+          op_failed(*slot);
+          continue;
+        }
+        slot->conn.inbuf.append(buf, (size_t)r);
+        size_t pos;
+        bool failed = false;
+        while ((pos = slot->conn.inbuf.find('\n')) != std::string::npos) {
+          std::string reply = trim(slot->conn.inbuf.substr(0, pos));
+          slot->conn.inbuf.erase(0, pos + 1);
+          if (reply.rfind("-ERR", 0) == 0) {
+            failed = true;
+            break;
+          }
+          if (!slot->conn.stamps.empty()) {
+            latencies.push_back((now_s() - slot->conn.stamps.front()) *
+                                1000);
+            slot->conn.stamps.pop_front();
+            shared.ops += 1;
+          }
+          if (shared.opts.pipeline == 1) break;
+        }
+        if (failed) op_failed(*slot);
+      }
+    }
+  }
+  ::close(ep);
+}
+
+Json run_fixed(Server& server, long connections, double duration,
+               const ClientOptions& opts) {
+  Json idle = idle_baseline(server);
+  FixedShared shared;
+  shared.opts = opts;
+  int threads = std::max(1, std::min(opts.threads(), (int)connections));
+  std::vector<std::vector<long>> partitions(threads);
+  for (long i = 0; i < connections; ++i)
+    partitions[i % threads].push_back(i);
+  std::vector<std::vector<double>> per_thread_lat(threads);
+
+  double server_cpu0 = 0, server_cpu1 = 0;
+  bool have_server_cpu = server.cpu_s(server_cpu0);
+  double client_cpu0 = self_cpu_s();
+  double started = now_s();
+  shared.deadline = started + duration;
+  std::vector<std::thread> workers;
+  for (int t = 0; t < threads; ++t)
+    workers.emplace_back(fixed_worker, partitions[t], std::ref(shared),
+                         std::ref(per_thread_lat[t]));
+  Json last_rss = server.current_rss_mb();
+  double last_poll = 0;
+  // Poll RSS while workers run; join with periodic checks is not
+  // available, so watch deadline + drain bound (op timeout 5 s).
+  while (now_s() < shared.deadline + 6.0) {
+    double now = now_s();
+    if (now - last_poll >= 0.25) {
+      server.poll_rss();
+      Json cur = server.current_rss_mb();
+      if (!cur.is_null()) last_rss = cur;
+      last_poll = now;
+    }
+    if (now >= shared.deadline && shared.connected_now.load() == 0) break;
+    sleep_s(0.02);
+  }
+  for (auto& w : workers) w.join();
+  double elapsed = now_s() - started;
+  double client_cpu1 = self_cpu_s();
+  have_server_cpu = have_server_cpu && server.cpu_s(server_cpu1);
+  server.poll_rss();
+
+  std::vector<double> lat;
+  for (auto& v : per_thread_lat) lat.insert(lat.end(), v.begin(), v.end());
+  std::sort(lat.begin(), lat.end());
+  double sum = 0;
+  for (double v : lat) sum += v;
+  long ops = shared.ops.load();
+  double ops_sec = elapsed > 0 ? round_to(ops / elapsed, 1) : 0;
+  double p50 = percentile_ms(lat, 0.50);
+  double p99 = percentile_ms(lat, 0.99);
+
+  Json j = Json::object();
+  j.set("idle_baseline", idle);
+  j.set("connections_requested", Json(connections));
+  j.set("connections_held", Json(shared.connected_peak.load()));
+  j.set("ops_total", Json(ops));
+  j.set("ops_sec", Json(ops_sec));
+  j.set("p50_ms", p50 < 0 ? Json() : Json(p50));
+  j.set("p99_ms", p99 < 0 ? Json() : Json(p99));
+  j.set("max_ms", lat.empty() ? Json() : Json(round_to(lat.back(), 3)));
+  j.set("mean_ms",
+        lat.empty() ? Json() : Json(round_to(sum / (double)lat.size(), 3)));
+  j.set("errors", Json(shared.errors.load()));
+  j.set("server_max_rss_mb", server.max_rss_mb());
+  j.set("server_rss_after_mb", last_rss);
+  add_cpu_fields(j, server_cpu1 - server_cpu0, have_server_cpu,
+                 client_cpu1 - client_cpu0, elapsed, ops_sec, last_rss, idle,
+                 shared.connected_peak.load());
+  j.set("duration_s", Json(round_to(elapsed, 3)));
+  return j;
+}
+
+// ----------------------------------------------------- kill-test/failover
+
+Json run_kill_test(const BenchConfig& cfg, const std::string& impl, int port,
+                   const std::string& data_dir, double ready_timeout) {
+  Server server(cfg, impl, port, data_dir);
+  try {
+    server.start(ready_timeout);
+    std::string reply;
+    double lat = 0;
+    if (!one_cmd(port, "SET bench-kill-key survive-me", reply, lat) ||
+        reply != "+OK") {
+      Json j = Json::object();
+      j.set("mode", Json("kill-test"));
+      j.set("impl", Json(impl));
+      j.set("ok", Json(false));
+      j.set("error", Json("SET before kill failed, reply='" + reply + "'"));
+      server.stop();
+      return j;
+    }
+    server.kill_hard();
+    double t0 = now_s();
+    server.start(ready_timeout);
+    Json first_ping_ms;
+    for (int i = 0; i < 100; ++i) {
+      if (one_cmd(port, "PING", reply, lat) && reply == "+PONG") {
+        first_ping_ms = Json(round_to((now_s() - t0) * 1000, 1));
+        break;
+      }
+      sleep_s(0.1);
+    }
+    std::string got;
+    bool got_ok = one_cmd(port, "GET bench-kill-key", got, lat);
+    Json j = Json::object();
+    j.set("mode", Json("kill-test"));
+    j.set("impl", Json(impl));
+    j.set("recovery_ms", first_ping_ms);
+    j.set("time_to_first_ping_ms", first_ping_ms);
+    j.set("data_survived", Json(got_ok && got == "$survive-me"));
+    j.set("get_after_restart", got_ok ? Json(got) : Json());
+    server.stop();
+    return j;
+  } catch (...) {
+    server.stop();  // never orphan the server
+    throw;
+  }
+}
+
+Json run_failover(const BenchConfig& cfg, const std::string& impl, int port,
+                  const std::string& data_dir, double ready_timeout,
+                  double failover_timeout) {
+  int port_a = port, port_b = port + 1;
+  Server node_a(cfg, impl, port_a, data_dir + "/node-a",
+                "127.0.0.1:" + std::to_string(port_b));
+  Server node_b(cfg, impl, port_b, data_dir + "/node-b",
+                "127.0.0.1:" + std::to_string(port_a));
+  try {
+    node_a.start(ready_timeout);
+    node_b.start(ready_timeout);
+    std::string reply;
+    double lat = 0;
+    if (!one_cmd(port_a, "SET bench-failover-key replicated", reply, lat) ||
+        reply != "+OK") {
+      Json j = Json::object();
+      j.set("mode", Json("failover"));
+      j.set("impl", Json(impl));
+      j.set("ok", Json(false));
+      j.set("error", Json("SET on node A failed, reply='" + reply + "'"));
+      node_a.stop();
+      node_b.stop();
+      return j;
+    }
+    node_a.kill_hard();
+    double t0 = now_s();
+    bool visible = false;
+    double deadline = t0 + failover_timeout;
+    while (now_s() < deadline) {
+      std::string got;
+      if (one_cmd(port_b, "GET bench-failover-key", got, lat) &&
+          got == "$replicated") {
+        visible = true;
+        break;
+      }
+      sleep_s(0.1);
+    }
+    Json j = Json::object();
+    j.set("mode", Json("failover"));
+    j.set("impl", Json(impl));
+    j.set("failover_ms",
+          visible ? Json(round_to((now_s() - t0) * 1000, 1)) : Json());
+    j.set("key_visible_on_b", Json(visible));
+    node_a.stop();
+    node_b.stop();
+    return j;
+  } catch (...) {
+    node_a.stop();
+    node_b.stop();
+    throw;
+  }
+}
+
+// ------------------------------------------------------------- run driver
+
+struct RunOptions {
+  std::string impl;
+  long connections = 1000;
+  double duration = 10;
+  std::vector<long> ramp;  // empty = fixed mode
+  int port = -1;
+  std::string data_dir;
+  std::string workload = "mixed";
+  bool kill_test = false;
+  bool failover = false;
+  std::string workers;
+  bool has_workers = false;
+  ClientOptions client;
+};
+
+// Returns {result_json, exit_code}. Throws runtime_error on harness
+// error (server failed to start), like the Python harness exit 1.
+std::pair<Json, int> run_impl(const BenchConfig& cfg, const RunOptions& o,
+                              const Json& fd_limit) {
+  const Json* defaults = cfg.defaults();
+  double ready_timeout =
+      defaults && defaults->get("ready_timeout_s")
+          ? defaults->get("ready_timeout_s")->as_double(30)
+          : 30;
+  double failover_timeout =
+      defaults && defaults->get("failover_timeout_s")
+          ? defaults->get("failover_timeout_s")->as_double(30)
+          : 30;
+  int port = o.port;
+  if (port < 0) {
+    const char* key = o.impl == "zig" ? "zig_port" : "erlang_port";
+    port = defaults && defaults->get(key)
+               ? (int)defaults->get(key)->as_double(5555)
+               : 5555;
+  }
+
+  const Json* entry = cfg.impl_entry(o.impl);
+  std::string binary =
+      entry && entry->get("binary") ? entry->get("binary")->as_string() : "";
+  std::string binary_path = expand_path(binary, cfg.root);
+  if (!path_exists(binary_path)) {
+    std::string reason = entry && entry->get("missing_message")
+                             ? entry->get("missing_message")->as_string()
+                             : "not available";
+    std::fprintf(stderr, "%s: %s does not exist; skipping, no results "
+                         "fabricated.\n",
+                 reason.c_str(), binary_path.c_str());
+    Json j = Json::object();
+    j.set("impl", Json(o.impl));
+    j.set("skipped", Json(true));
+    j.set("reason", Json(reason));
+    return {j, 2};
+  }
+
+  ClientOptions client = o.client;
+  client.port = port;
+  client.workload = o.workload;
+  long max_connections = o.connections;
+  for (long level : o.ramp) max_connections = std::max(max_connections, level);
+  client.ensure_source_ips(max_connections);
+
+  Json result;
+  if (o.kill_test) {
+    result = run_kill_test(cfg, o.impl, port, o.data_dir, ready_timeout);
+  } else if (o.failover) {
+    result = run_failover(cfg, o.impl, port, o.data_dir, ready_timeout,
+                          failover_timeout);
+  } else {
+    Server server(cfg, o.impl, port, o.data_dir, "", o.workers,
+                  o.has_workers);
+    server.start(ready_timeout);
+    try {
+      if (!o.ramp.empty()) {
+        Json ramp = run_ramp(server, o.ramp, o.duration, client, fd_limit);
+        result = Json::object();
+        result.set("mode", Json("ramp"));
+        result.set("impl", Json(o.impl));
+        result.set("workload", Json(o.workload));
+        Json levels = Json::array();
+        for (long l : o.ramp) levels.arr.push_back(Json(l));
+        result.set("requested_levels", levels);
+        result.set("duration_per_level_s", Json(o.duration));
+        for (const auto& kv : ramp.obj) result.set(kv.first, kv.second);
+      } else {
+        Json load = run_fixed(server, o.connections, o.duration, client);
+        result = Json::object();
+        result.set("mode", Json("load"));
+        result.set("impl", Json(o.impl));
+        result.set("workload", Json(o.workload));
+        result.set("client_fd_limit", fd_limit);
+        result.set("client_ephemeral_port_range", ephemeral_port_range());
+        for (const auto& kv : load.obj) result.set(kv.first, kv.second);
+      }
+    } catch (...) {
+      server.stop();
+      throw;
+    }
+    server.stop();
+  }
+  result.set("port", Json(port));
+  if (o.impl == "zig")
+    result.set("workers",
+               Json(o.has_workers ? o.workers : "auto (server default)"));
+  result.set("harness", Json("cpp"));
+  result.set("pipeline", Json(client.pipeline));
+  result.set("client_threads", Json(client.threads()));
+  Json source_ips = Json::array();
+  for (const std::string& ip : client.source_ips)
+    source_ips.arr.push_back(Json(ip));
+  result.set("source_ips", source_ips);
+  return {result, 0};
+}
+
+// ---------------------------------------------------------- compare driver
+
+std::string fmt_json(const Json* v, const std::string& suffix = "") {
+  if (!v || v->is_null()) return "n/a";
+  switch (v->type) {
+    case Json::Int: return std::to_string(v->i) + suffix;
+    case Json::Double: return fmt_py(v->d) + suffix;
+    case Json::Bool: return v->b ? "true" : "false";
+    case Json::String: return v->s + suffix;
+    default: return "n/a";
+  }
+}
+
+long error_total(const Json* errors) {
+  if (!errors) return 0;
+  if (errors->type == Json::Object) {
+    const Json* total = errors->get("total");
+    return total ? total->i : 0;
+  }
+  return errors->i;
+}
+
+std::vector<std::string> ramp_md_lines(
+    const std::vector<std::pair<std::string, Json>>& results,
+    const std::vector<long>& levels, double duration,
+    const std::string& workload) {
+  std::string level_list;
+  for (size_t i = 0; i < levels.size(); ++i) {
+    if (i) level_list += ",";
+    level_list += std::to_string(levels[i]);
+  }
+  std::vector<std::string> lines = {
+      "Ramp levels: " + level_list + "; " + fmt_py(duration) +
+          "s measured per level; workload: " + workload +
+          ". Connections are cumulative: connections opened for one "
+          "level stay open for the next. Both impls use identical "
+          "parameters and run sequentially.",
+      "",
+  };
+  for (const auto& [label, result] : results) {
+    lines.push_back("## " + label);
+    lines.push_back("");
+    const Json* skipped = result.get("skipped");
+    const Json* error = result.get("error");
+    if ((skipped && skipped->b) || error) {
+      lines.push_back("SKIPPED/ERROR — " +
+                      (result.get("reason")
+                           ? result.get("reason")->as_string()
+                           : error->as_string()));
+      lines.push_back("");
+      continue;
+    }
+    lines.push_back(
+        "| Target | Held | Ops/sec | p50 | p99 | Connect errors | "
+        "Measure errors | Server max RSS | Server CPU | Client CPU | "
+        "Ops/core | Bytes/conn | Limiting factor |");
+    lines.push_back(
+        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|");
+    if (const Json* lv = result.get("levels")) {
+      for (const Json& level : lv->arr) {
+        lines.push_back(
+            "| " + fmt_json(level.get("target_connections")) + " | " +
+            fmt_json(level.get("connections_held")) + " | " +
+            fmt_json(level.get("ops_sec")) + " | " +
+            fmt_json(level.get("p50_ms"), " ms") + " | " +
+            fmt_json(level.get("p99_ms"), " ms") + " | " +
+            std::to_string(error_total(level.get("connect_errors"))) +
+            " | " + std::to_string(error_total(level.get("errors"))) +
+            " | " + fmt_json(level.get("server_max_rss_mb"), " MB") +
+            " | " + fmt_json(level.get("server_cpu_pct"), "%") + " | " +
+            fmt_json(level.get("client_cpu_pct"), "%") + " | " +
+            fmt_json(level.get("ops_per_core")) + " | " +
+            fmt_json(level.get("bytes_per_conn")) + " | " +
+            fmt_json(level.get("limiting_factor")) + " |");
+      }
+    }
+    const Json* ceiling = result.get("ceiling");
+    const Json* idle = result.get("idle_baseline");
+    lines.push_back("");
+    lines.push_back(
+        "Ceiling: highest fully held level " +
+        fmt_json(ceiling ? ceiling->get("highest_fully_held_level")
+                         : nullptr) +
+        "; max held " +
+        fmt_json(ceiling ? ceiling->get("max_connections_held") : nullptr) +
+        "; failed target " +
+        fmt_json(ceiling ? ceiling->get("failed_target") : nullptr) +
+        "; limiting factor " +
+        fmt_json(ceiling ? ceiling->get("limiting_factor") : nullptr) +
+        ". " +
+        (ceiling && ceiling->get("interpretation")
+             ? ceiling->get("interpretation")->as_string()
+             : ""));
+    lines.push_back(
+        "Idle baseline (0 connections): RSS " +
+        fmt_json(idle ? idle->get("idle_rss_mb") : nullptr, " MB") +
+        ", CPU " + fmt_json(idle ? idle->get("idle_cpu_pct") : nullptr, "%") +
+        ". Bytes/conn = (RSS after measure - idle RSS) / held. "
+        "CPU% normalized: 100% = one core.");
+    const Json* fd = result.get("client_fd_limit");
+    const Json* eph = result.get("client_ephemeral_port_range");
+    lines.push_back("Client fd limit: " + (fd ? fd->dump() : "n/a") +
+                    "; ephemeral ports: " + (eph ? eph->dump() : "n/a") +
+                    ".");
+    lines.push_back("");
+  }
+  lines.push_back(
+      "Honest limits: one load-generator process/source IP to one "
+      "destination IP:port is bounded by its file-descriptor limit "
+      "and ephemeral-port range (about 28k ports with the common "
+      "32768-60999 range). A client-limited ramp level does not prove "
+      "the server ceiling. A true 500k-1M test needs a large server "
+      "host, multiple client IPs or load-generator machines, and "
+      "sysctl/fd tuning on both sides.");
+  return lines;
+}
+
+std::vector<std::string> load_md_lines(
+    const std::vector<std::pair<std::string, Json>>& results,
+    long connections, double duration, const std::string& workload) {
+  std::vector<std::string> lines = {
+      "Connections: " + std::to_string(connections) +
+          ", duration: " + fmt_py(duration) + "s, workload: " + workload +
+          ". Same parameters for both impls, run sequentially.",
+      "",
+  };
+  std::string header = "| Metric |";
+  std::string sep = "|---|";
+  for (const auto& [label, _] : results) {
+    header += " " + label + " |";
+    sep += "---|";
+  }
+  lines.push_back(header);
+  lines.push_back(sep);
+  auto row = [&](const std::string& label, const std::string& key,
+                 const std::string& suffix = "") {
+    std::string line = "| " + label + " |";
+    for (const auto& [_, result] : results)
+      line += " " + fmt_json(result.get(key), suffix) + " |";
+    lines.push_back(line);
+  };
+  row("Connections requested", "connections_requested");
+  row("Connections held", "connections_held");
+  row("Ops total", "ops_total");
+  row("Ops/sec", "ops_sec");
+  row("p50 latency", "p50_ms", " ms");
+  row("p99 latency", "p99_ms", " ms");
+  row("Max latency", "max_ms", " ms");
+  row("Mean latency", "mean_ms", " ms");
+  row("Errors", "errors");
+  row("Server max RSS", "server_max_rss_mb", " MB");
+  row("Server CPU", "server_cpu_pct", "%");
+  row("Client CPU", "client_cpu_pct", "%");
+  row("Ops/core", "ops_per_core");
+  row("Bytes/conn", "bytes_per_conn");
+  row("Duration", "duration_s", " s");
+  lines.push_back("");
+  for (const auto& [label, result] : results) {
+    const Json* skipped = result.get("skipped");
+    if (skipped && skipped->b)
+      lines.push_back("- " + label + ": SKIPPED — " +
+                      result.get("reason")->as_string());
+    else if (result.get("error"))
+      lines.push_back("- " + label + ": ERROR — " +
+                      result.get("error")->as_string());
+  }
+  lines.push_back("");
+  lines.push_back(
+      "Honest limits: a single client process/source IP cannot open "
+      "500k-1M connections to one server IP:port; ephemeral ports and "
+      "file descriptors stop it first. Use --ramp to find the ceiling "
+      "on the current hardware, and multiple client IPs/machines for "
+      "a true 500k-1M run.");
+  return lines;
+}
+
+int compare_main(const BenchConfig& cfg, const RunOptions& base) {
+  Json fd_limit = raise_fd_limit();
+  const Json* defaults = cfg.defaults();
+  int zig_port = defaults && defaults->get("zig_port")
+                     ? (int)defaults->get("zig_port")->as_double(5555)
+                     : 5555;
+  int erlang_port = defaults && defaults->get("erlang_port")
+                        ? (int)defaults->get("erlang_port")->as_double(5556)
+                        : 5556;
+  char stamp_buf[32];
+  std::time_t t = std::time(nullptr);
+  std::strftime(stamp_buf, sizeof(stamp_buf), "%Y%m%d-%H%M%S",
+                std::localtime(&t));
+  std::string stamp = stamp_buf;
+  std::string results_dir = cfg.bench_dir + "/results";
+  mkdir_p(results_dir);
+
+  // /tmp hygiene: it is a 512 MB tmpfs on this VM. Remove stale bench
+  // run dirs so they cannot accumulate and fill it.
+  std::error_code ec;
+  for (const auto& entry : std::filesystem::directory_iterator("/tmp", ec)) {
+    std::string name = entry.path().filename().string();
+    if (name.rfind("beat-bench-", 0) == 0)
+      std::filesystem::remove_all(entry.path(), ec);
+  }
+
+  struct Entry {
+    std::string label, impl;
+    int port;
+    std::string workers;
+    bool has_workers;
+    int source_ip_base;
+  };
+  // Zig runs twice: --workers 1 (exact single-core path) and
+  // --workers auto (multi-core reactors, the fair fight against
+  // Erlang's all-scheduler BEAM). Erlang has no worker knob.
+  // Each impl gets its own 127.<base>.x.y source range so TIME_WAIT
+  // sockets from the previous impl cannot exhaust the next impl's
+  // ephemeral-port space at 50k+ connections.
+  std::vector<Entry> entries = {
+      {"zig-single", "zig", zig_port, "1", true, 0},
+      {"zig-multi", "zig", zig_port, "auto", true, 1},
+      {"erlang", "erlang", erlang_port, "", false, 2},
+  };
+  std::vector<std::pair<std::string, Json>> results;
+  for (const Entry& e : entries) {
+    // Bench data lives on /tmp (tmpfs): fsync is ~0.0 ms there vs
+    // ~12.7 ms median on this VM's workspace disk.
+    std::string data_dir = "/tmp/beat-bench-" + e.label + "-" + stamp;
+    std::printf("== %s (port %d) ==\n", e.label.c_str(), e.port);
+    std::fflush(stdout);
+    RunOptions o = base;
+    o.impl = e.impl;
+    o.port = e.port;
+    o.data_dir = data_dir;
+    o.workers = e.workers;
+    o.has_workers = e.has_workers;
+    if (o.client.source_ips.empty())
+      o.client.source_ip_base = e.source_ip_base;
+    Json result;
+    int exit_code = 0;
+    try {
+      auto [r, code] = run_impl(cfg, o, fd_limit);
+      result = r;
+      exit_code = code;
+    } catch (const std::exception& ex) {
+      result = Json::object();
+      result.set("impl", Json(e.impl));
+      result.set("error", Json(std::string(ex.what())));
+      exit_code = 1;
+    }
+    result.set("harness_exit_code", Json(exit_code));
+    results.emplace_back(e.label, result);
+
+    const Json* skipped = result.get("skipped");
+    if ((skipped && skipped->b) || result.get("error")) {
+      std::printf("   skipped/error: %s\n",
+                  result.get("reason")
+                      ? result.get("reason")->as_string().c_str()
+                      : result.get("error")->as_string().c_str());
+    } else if (!base.ramp.empty()) {
+      const Json* ceiling = result.get("ceiling");
+      std::printf(
+          "   highest fully held %s, max held %s, limiting factor %s\n",
+          fmt_json(ceiling->get("highest_fully_held_level")).c_str(),
+          fmt_json(ceiling->get("max_connections_held")).c_str(),
+          fmt_json(ceiling->get("limiting_factor")).c_str());
+      if (const Json* lv = result.get("levels")) {
+        for (const Json& level : lv->arr) {
+          std::printf(
+              "   target %s: held %s, %s ops/s, p99 %s ms, connect "
+              "errors %ld, measure errors %ld, RSS %s MB, server CPU "
+              "%s%%, client CPU %s%%, %s B/conn\n",
+              fmt_json(level.get("target_connections")).c_str(),
+              fmt_json(level.get("connections_held")).c_str(),
+              fmt_json(level.get("ops_sec")).c_str(),
+              fmt_json(level.get("p99_ms")).c_str(),
+              error_total(level.get("connect_errors")),
+              error_total(level.get("errors")),
+              fmt_json(level.get("server_max_rss_mb")).c_str(),
+              fmt_json(level.get("server_cpu_pct")).c_str(),
+              fmt_json(level.get("client_cpu_pct")).c_str(),
+              fmt_json(level.get("bytes_per_conn")).c_str());
+        }
+      }
+    } else {
+      std::printf("   %s ops/s, p99 %s ms, errors %s\n",
+                  fmt_json(result.get("ops_sec")).c_str(),
+                  fmt_json(result.get("p99_ms")).c_str(),
+                  fmt_json(result.get("errors")).c_str());
+    }
+    std::fflush(stdout);
+  }
+
+  Json payload = Json::object();
+  payload.set("timestamp", Json(stamp));
+  payload.set("harness", Json("cpp"));
+  payload.set("pipeline", Json(base.client.pipeline));
+  payload.set("client_threads", Json(base.client.threads()));
+  payload.set("mode", Json(base.ramp.empty() ? "load" : "ramp"));
+  payload.set("connections",
+              base.ramp.empty() ? Json(base.connections) : Json());
+  if (base.ramp.empty()) {
+    payload.set("ramp_levels", Json());
+  } else {
+    Json levels = Json::array();
+    for (long l : base.ramp) levels.arr.push_back(Json(l));
+    payload.set("ramp_levels", levels);
+  }
+  payload.set("duration_s", Json(base.duration));
+  payload.set("duration_per_level_s",
+              base.ramp.empty() ? Json() : Json(base.duration));
+  payload.set("workload", Json(base.workload));
+  Json results_json = Json::object();
+  for (const auto& [label, result] : results)
+    results_json.set(label, result);
+  payload.set("results", results_json);
+
+  std::string json_path = results_dir + "/" + stamp + ".json";
+  {
+    std::ofstream f(json_path);
+    f << payload.dump(2) << "\n";
+  }
+  std::vector<std::string> lines = {
+      "# beat-erlang comparison — " + stamp, "",
+      "Harness: C++ (bench/bench.cpp), pipeline " +
+          std::to_string(base.client.pipeline) + ", client threads " +
+          std::to_string(base.client.threads()) + ".",
+      "",
+  };
+  std::vector<std::string> body =
+      base.ramp.empty()
+          ? load_md_lines(results, base.connections, base.duration,
+                          base.workload)
+          : ramp_md_lines(results, base.ramp, base.duration, base.workload);
+  lines.insert(lines.end(), body.begin(), body.end());
+  std::string md_path = results_dir + "/" + stamp + ".md";
+  {
+    std::ofstream f(md_path);
+    for (const std::string& line : lines) f << line << "\n";
+  }
+  std::printf("\n");
+  for (const std::string& line : lines) std::printf("%s\n", line.c_str());
+  std::printf("\nWrote %s\nWrote %s\n", json_path.c_str(), md_path.c_str());
+
+  // A skipped/errored implementation is not a successful comparison.
+  for (const auto& [_, result] : results) {
+    const Json* skipped = result.get("skipped");
+    if ((skipped && skipped->b) || result.get("error")) return 2;
+  }
+  return 0;
+}
+
+// -------------------------------------------------------------------- main
+
+struct Args {
+  std::map<std::string, std::string> values;
+  std::set<std::string> flags;
+  bool has(const std::string& k) const {
+    return values.count(k) || flags.count(k);
+  }
+  std::string get(const std::string& k,
+                  const std::string& fallback = "") const {
+    auto it = values.find(k);
+    return it == values.end() ? fallback : it->second;
+  }
+};
+
+bool parse_args(int argc, char** argv, int start, Args& args,
+                std::string& err) {
+  static const std::set<std::string> bool_flags = {"kill-test", "failover",
+                                                   "help"};
+  for (int i = start; i < argc; ++i) {
+    std::string a = argv[i];
+    if (a.rfind("--", 0) != 0) {
+      err = "unexpected argument: " + a;
+      return false;
+    }
+    std::string key = a.substr(2);
+    std::string value;
+    size_t eq = key.find('=');
+    if (eq != std::string::npos) {
+      value = key.substr(eq + 1);
+      key = key.substr(0, eq);
+      args.values[key] = value;
+    } else if (bool_flags.count(key)) {
+      args.flags.insert(key);
+    } else if (i + 1 < argc) {
+      args.values[key] = argv[++i];
+    } else {
+      err = "missing value for --" + key;
+      return false;
+    }
+  }
+  return true;
+}
+
+bool parse_long(const std::string& s, long& out) {
+  if (s.empty()) return false;
+  char* endp = nullptr;
+  out = std::strtol(s.c_str(), &endp, 10);
+  return endp && *endp == '\0';
+}
+
+bool parse_double(const std::string& s, double& out) {
+  if (s.empty()) return false;
+  char* endp = nullptr;
+  out = std::strtod(s.c_str(), &endp);
+  return endp && *endp == '\0';
+}
+
+bool parse_ramp_arg(const std::string& s, std::vector<long>& levels,
+                    std::string& err) {
+  size_t start = 0;
+  while (start <= s.size()) {
+    size_t comma = s.find(',', start);
+    std::string part = trim(s.substr(
+        start, comma == std::string::npos ? std::string::npos
+                                          : comma - start));
+    if (!part.empty()) {
+      long v;
+      if (!parse_long(part, v)) {
+        err = "--ramp must be comma-separated integers";
+        return false;
+      }
+      levels.push_back(v);
+    }
+    if (comma == std::string::npos) break;
+    start = comma + 1;
+  }
+  if (levels.empty()) {
+    err = "--ramp must contain at least one level";
+    return false;
+  }
+  for (long v : levels) {
+    if (v < 1 || v > kMaxConnections) {
+      err = "ramp levels must be between 1 and " +
+            std::to_string(kMaxConnections);
+      return false;
+    }
+  }
+  for (size_t i = 1; i < levels.size(); ++i) {
+    if (levels[i] <= levels[i - 1]) {
+      err = "ramp levels must be strictly increasing with no duplicates";
+      return false;
+    }
+  }
+  return true;
+}
+
+const char* kUsage =
+    "usage:\n"
+    "  bench compare [--ramp A,B,C] [--connections N] [--duration S]\n"
+    "                [--workload mixed|ping] [--pipeline N]\n"
+    "                [--client-threads N] [--source-ips ip1,ip2]\n"
+    "                (default ramp: 50000,100000,200000, 5 s/level)\n"
+    "  bench run --impl zig|erlang|dryrun [--ramp A,B,C]\n"
+    "            [--connections N] [--duration S] [--port P]\n"
+    "            --data-dir D [--workload W] [--workers W]\n"
+    "            [--kill-test] [--failover] [--out FILE]\n"
+    "            [--pipeline N] [--client-threads N] [--source-ips ...]\n"
+    "            [--source-ip-base N]  (127.<base>.x.y auto aliases)\n"
+    "  bench dryrun-server --port P --data-dir D\n";
+
+bool fill_common_options(const Args& args, RunOptions& o, std::string& err) {
+  if (args.has("connections")) {
+    if (!parse_long(args.get("connections"), o.connections) ||
+        o.connections < 1 || o.connections > kMaxConnections) {
+      err = "connections must be between 1 and " +
+            std::to_string(kMaxConnections);
+      return false;
+    }
+  }
+  if (args.has("duration")) {
+    if (!parse_double(args.get("duration"), o.duration) || o.duration <= 0) {
+      err = "--duration must be positive";
+      return false;
+    }
+  }
+  if (args.has("ramp") && !parse_ramp_arg(args.get("ramp"), o.ramp, err))
+    return false;
+  o.workload = args.get("workload", o.workload);
+  if (o.workload != "mixed" && o.workload != "ping") {
+    err = "--workload must be mixed or ping";
+    return false;
+  }
+  if (args.has("pipeline")) {
+    long v;
+    if (!parse_long(args.get("pipeline"), v) || v < 1 || v > 1024) {
+      err = "--pipeline must be between 1 and 1024";
+      return false;
+    }
+    o.client.pipeline = (int)v;
+  }
+  if (args.has("client-threads")) {
+    long v;
+    if (!parse_long(args.get("client-threads"), v) || v < 0 || v > 64) {
+      err = "--client-threads must be between 0 (auto) and 64";
+      return false;
+    }
+    o.client.client_threads = (int)v;
+  }
+  if (args.has("source-ip-base")) {
+    long v;
+    if (!parse_long(args.get("source-ip-base"), v) || v < 0 || v > 250) {
+      err = "--source-ip-base must be between 0 and 250";
+      return false;
+    }
+    o.client.source_ip_base = (int)v;
+  }
+  if (args.has("source-ips")) {
+    std::string s = args.get("source-ips");
+    size_t start = 0;
+    while (start <= s.size()) {
+      size_t comma = s.find(',', start);
+      std::string ip = trim(s.substr(
+          start, comma == std::string::npos ? std::string::npos
+                                            : comma - start));
+      if (!ip.empty()) {
+        in_addr a;
+        if (::inet_pton(AF_INET, ip.c_str(), &a) != 1) {
+          err = "bad --source-ips address: " + ip;
+          return false;
+        }
+        o.client.source_ips.push_back(ip);
+      }
+      if (comma == std::string::npos) break;
+      start = comma + 1;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  std::signal(SIGPIPE, SIG_IGN);
+  std::string subcommand = "run";
+  int arg_start = 1;
+  if (argc > 1 && argv[1][0] != '-') {
+    subcommand = argv[1];
+    arg_start = 2;
+  }
+  Args args;
+  std::string err;
+  if (!parse_args(argc, argv, arg_start, args, err)) {
+    std::fprintf(stderr, "error: %s\n%s", err.c_str(), kUsage);
+    return 2;
+  }
+  if (args.has("help")) {
+    std::printf("%s", kUsage);
+    return 0;
+  }
+
+  if (subcommand == "dryrun-server") {
+    long port;
+    if (!parse_long(args.get("port"), port) || args.get("data-dir").empty()) {
+      std::fprintf(stderr, "error: dryrun-server needs --port and "
+                           "--data-dir\n%s",
+                   kUsage);
+      return 2;
+    }
+    return dryrun_server_main((int)port, args.get("data-dir"));
+  }
+
+  BenchConfig cfg;
+  if (!BenchConfig::load(cfg, err)) {
+    std::fprintf(stderr, "harness error: %s\n", err.c_str());
+    return 1;
+  }
+
+  RunOptions o;
+  if (!fill_common_options(args, o, err)) {
+    std::fprintf(stderr, "error: %s\n%s", err.c_str(), kUsage);
+    return 2;
+  }
+
+  if (subcommand == "compare") {
+    // Headline ramp starts at 50k connections (Dominic's order: no
+    // more 1k-connection benchmarks). Explicit --ramp/--connections
+    // still work for local harness checks.
+    if (!args.has("ramp") && !args.has("connections"))
+      o.ramp = {50000, 100000, 200000};
+    if (!args.has("duration")) o.duration = 5;
+    return compare_main(cfg, o);
+  }
+  if (subcommand != "run") {
+    std::fprintf(stderr, "error: unknown subcommand %s\n%s",
+                 subcommand.c_str(), kUsage);
+    return 2;
+  }
+
+  o.impl = args.get("impl");
+  if (o.impl != "zig" && o.impl != "erlang" && o.impl != "dryrun") {
+    std::fprintf(stderr, "error: --impl must be zig, erlang, or dryrun\n%s",
+                 kUsage);
+    return 2;
+  }
+  o.data_dir = args.get("data-dir");
+  if (o.data_dir.empty()) {
+    std::fprintf(stderr, "error: --data-dir is required\n%s", kUsage);
+    return 2;
+  }
+  if (args.has("port")) {
+    long p;
+    if (!parse_long(args.get("port"), p)) {
+      std::fprintf(stderr, "error: bad --port\n%s", kUsage);
+      return 2;
+    }
+    o.port = (int)p;
+  }
+  o.kill_test = args.has("kill-test");
+  o.failover = args.has("failover");
+  if (!args.has("connections") && o.ramp.empty() && !o.kill_test &&
+      !o.failover)
+    o.connections = 50000;  // minimum headline level
+  if (args.has("workers")) {
+    o.workers = args.get("workers");
+    o.has_workers = true;
+  }
+
+  Json fd_limit = raise_fd_limit();
+  try {
+    auto [result, code] = run_impl(cfg, o, fd_limit);
+    std::printf("%s\n", result.dump(2).c_str());
+    std::string out = args.get("out");
+    if (!out.empty()) {
+      size_t slash = out.rfind('/');
+      if (slash != std::string::npos) mkdir_p(out.substr(0, slash));
+      std::ofstream f(out);
+      f << result.dump(2) << "\n";
+    }
+    return code;
+  } catch (const std::exception& ex) {
+    std::fprintf(stderr, "harness error: %s\n", ex.what());
+    return 1;
+  }
+}
