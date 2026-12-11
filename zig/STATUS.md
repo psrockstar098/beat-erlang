@@ -280,3 +280,68 @@ listening on 0.0.0.0:5555
   ops/s (the fdatasync stall, removed). Local 1000-conn harness
   unchanged within noise (10,720 -> 10,451 ops/s, client-bound).
   3000 idle connections: 6.1 MB RSS total.
+
+## 2026-12-11 optimization pass 4 (AI Studio Extra High review applied)
+
+- Source: Gemini 4 Hydrogen (AI Studio, Thinking Extra High) review
+  of the same hot path; additions over the Medium pass above.
+  Every bug claim was verified against the code before fixing;
+  all eight held. Rank 2 (multi-core SO_REUSEPORT reactors +
+  key-partitioned Store shards, cross-core ops over SpscRing +
+  eventfd) was NOT implemented: major architecture change, pending
+  Dominic's decision. Gemini's projection for it (1.5M-4M+ ops/s)
+  is a claim, not a measurement; its Rank 1 projection (250-500k
+  ops/s on the CI ramp) was also not met — the ramp is bounded by
+  the Python load generator and one-request-at-a-time clients.
+- WAL (Rank 1+6): fdatasync moved to a background thread with
+  atomic written/synced sequence counters, no mutex held during
+  sync; event loop no longer wakes every 1 ms for WAL sync.
+  appendParts formats records directly into the pending buffer
+  (checksum over the written region, on-disk bytes identical),
+  hex-pair table, streaming replay in 1 MiB chunks (64 MiB cap
+  gone; corrupt no-newline chunk = truncated tail). Durability
+  unchanged: write-to-kernel before replies (SIGKILL-safe),
+  power-loss window ~2 ms + one fdatasync. Spawn failure falls
+  back to inline group-commit. No hard backpressure if
+  written-synced grows under sustained write pressure (noted,
+  not implemented).
+- Event loop (Rank 3+4): connections are 32-byte slots in a
+  chunked table that never moves; ready ring/dirty/epoll carry
+  (id, generation) references, stale refs skipped — structurally
+  kills the use-after-recycle corruption. Shared 32 KiB scratch
+  recv, pooled leftover/output buffers (4096 max, valgrind
+  annotations paired), ready ring buffer, backlog 65535,
+  TCP_NODELAY on listen fd, RLIMIT_NOFILE raised in main, batch
+  limits 4096/4096/16384 (per-conn cap 32).
+- Bugs fixed: RDHUP 100% CPU spin + dropped replies on half-close
+  (peerEof flushes pending out, RDHUP dropped when paused/
+  closing; verified 0.010 s CPU over 2 s with 200 half-closed
+  conns, replies delivered); EMFILE accept busy-loop (pause on
+  fd quota, resume on close); max_line_len bypass when the
+  newline arrived in the same read (verified rejected, not
+  executed); HashMap uninitialized slot on OOM in kv/crdt/
+  snapshot (reserve + dupe before insert); SpscRing/MpmcQueue
+  wraparound panics (wrapping arithmetic); Scheduler.start error
+  leak (errdefer stop/join/free).
+- Store (Rank 5): 24-byte SmallValue SSO (23-byte inline, manual
+  tag; snapshot/gossip read via .slice()); del via
+  getEntry/removeByPtr with empty-map guards; branchless
+  validToken; single-pass tokenizer; length-bucket dispatch;
+  16-byte SIMD newline pass. Batch store locking rejected:
+  uncontended futex mutex is already syscall-free and snapshot
+  save holds the lock for its whole scan.
+- Lockfree/scheduler (Rank 7): cache-line-aligned positions,
+  cached peer cursors in SpscRing; stealHalf was already O(n)
+  from pass 3.
+- Verified locally: 30 passed / 3 skipped unit, smoke all pass
+  (CRASH, SIGKILL, replication, mTLS), targeted half-close /
+  line-length / no-spin / crash checks pass. Pipelined A/B vs
+  dd8fc26, alternating runs, replies + INCR total verified:
+  disk 200k-op median 303k -> 828k ops/s; tmpfs 1M-op median
+  1.12M -> 1.23M ops/s (200k-op tmpfs runs were noise-dominated).
+  Local 1000-conn harness 6,212 -> 7,013 ops/s (client-bound).
+- CI ramp run 48775123060 (commit 3b939a3): Zig 54,283 ops/s @1k
+  -> 48,099 @20k, p99 26 -> 437 ms, RSS 16.4 -> 145.1 MB, 0
+  errors; Erlang 5,523 -> 2,946 ops/s, 16,804 errors @20k.
+  Ops/s below the previous run for both sides (runner variance,
+  ~20% between runs); RSS and 20k p99 improved.

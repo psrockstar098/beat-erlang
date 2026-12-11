@@ -11,28 +11,31 @@ snapshots, gossip replication on both sides.
 
 ## Results — CI connection ramp (2026-12-11)
 
-Run [48771821914](https://github.com/psrockstar098/beat-erlang/actions/runs/48771821914)
-(commit `4e2cf5f`, AI Studio/Gemini 4 Hydrogen review applied):
-mixed workload, 5 s per level, connections cumulative, both sides
-identical parameters. Both held every level.
+Run [48775123060](https://github.com/psrockstar098/beat-erlang/actions/runs/48775123060)
+(commit `3b939a3`, AI Studio/Gemini 4 Hydrogen Medium + Extra High
+reviews applied): mixed workload, 5 s per level, connections
+cumulative, both sides identical parameters. Both held every level.
 
 | Held | Zig ops/s | Zig p99 | Zig RSS | Zig errors | Erlang ops/s | Erlang p99 | Erlang RSS | Erlang errors |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1000 | 77818.6 | 19.55 ms | 23.2 MB | 0 | 6614.6 | 416.385 ms | 78.7 MB | 0 |
-| 5000 | 62556.8 | 96.767 ms | 62.2 MB | 0 | 3591.4 | 2532.71 ms | 128.8 MB | 0 |
-| 10000 | 61401.6 | 237.373 ms | 106.0 MB | 0 | 4422.6 | 4822.131 ms | 439.6 MB | 4653 |
-| 20000 | 58921.2 | 509.293 ms | 185.7 MB | 0 | 3727.1 | 4890.077 ms | 1235.8 MB | 14973 |
+| 1000 | 54283.2 | 26.134 ms | 16.4 MB | 0 | 5523.3 | 427.084 ms | 80.5 MB | 0 |
+| 5000 | 49565.5 | 113.666 ms | 48.9 MB | 0 | 3782.2 | 2596.833 ms | 122.7 MB | 0 |
+| 10000 | 48919.4 | 230.529 ms | 78.6 MB | 0 | 5809.7 | 4276.315 ms | 196.8 MB | 0 |
+| 20000 | 48098.5 | 437.13 ms | 145.1 MB | 0 | 2946.2 | 5028.096 ms | 904.1 MB | 16804 |
 
-Zig: 0 errors at every level. The jump from the previous ramp
-(42,241 -> 77,819 ops/s at 1000; 39,660 -> 58,921 at 20,000, run
-[48768627727](https://github.com/psrockstar098/beat-erlang/actions/runs/48768627727))
-is the WAL fix: `append` no longer fdatasyncs mid-batch (was every
-128 records, a ~51k ops/s ceiling); sync is coalesced on the same
-2 ms window, write-before-reply unchanged. Erlang did not move up
-with it, so this is not a fast runner. Erlang broke under load at
-10,000+ (server-limited errors). Earlier: the first Zig build lost
-badly (1841.3 mixed ops/s at 1000 connections, local VM); after
-optimization it reached 13177.2 vs Erlang 4590.0 locally.
+Zig: 0 errors at every level, RSS down at every level vs the
+previous ramp (185.7 -> 145.1 MB at 20,000; 32-byte connection
+slots, idle connections hold no heap buffers), p99 down at 20,000
+(509 -> 437 ms). Ops/s is lower than the previous run
+(77,819 -> 54,283 at 1000, run
+[48771821914](https://github.com/psrockstar098/beat-erlang/actions/runs/48771821914))
+and Erlang moved down too (6,615 -> 5,523): runner variance, not
+a claimed win or regression. Locally, pipelined A/B against the
+previous commit measured disk median 303k -> 828k ops/s (WAL
+fdatasync is now a background thread; write-before-reply and the
+~2 ms power-loss window unchanged). Erlang broke under load at
+20,000 (server-limited errors). Earlier: the first Zig build lost
+badly (1841.3 mixed ops/s at 1000 connections, local VM).
 Kill-test recovery: Zig 204.8 ms, Erlang 507.9 ms, data survived
 both. Full result files in `bench/results/`.
 
@@ -83,7 +86,8 @@ python3 bench/run.py --impl zig --kill-test --port 5555 --data-dir /tmp/bench-zi
 python3 bench/run.py --impl erlang --failover --port 5556 --data-dir /tmp/bench-erl
 ```
 
-Tests: Zig 31/31 unit tests, Erlang 11/11 eunit. On this VM
+Tests: Zig 30 passed / 3 skipped unit (LSM/QUIC/DPDK libs absent
+here; CI has the full set), Erlang 11/11 eunit. On this VM
 `zig build test` hangs; the reliable direct invocation is in
 `zig/STATUS.md`.
 
