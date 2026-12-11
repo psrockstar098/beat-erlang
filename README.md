@@ -107,7 +107,9 @@ kill-test/failover. CI runs all of it on every push to main.
 
 ## Honest limits
 
-- 500k–1M connections untested: needs a large host and several load-generator
+- 500k connections: attempt wired into CI (kernel tuning + separate
+  500k ramps after the 200k compare), no held number claimed until a run
+  artifact proves it. 1M+ needs a large host and several load-generator
   machines. Client+server sharing one 4 vCPU runner caps measurement first.
 - VM is an interpreter on one host thread (zwasm limit), bounded actor pool
   (default 16), ~23.6 MB binary vs ~5.8 MB raw. mTLS/`--threaded` don't
