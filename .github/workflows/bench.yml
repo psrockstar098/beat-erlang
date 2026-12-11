@@ -1,0 +1,54 @@
+name: benchmark
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Erlang/OTP
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            erlang-base erlang-dev erlang-asn1 erlang-crypto \
+            erlang-public-key erlang-ssl erlang-eunit erlang-parsetools
+          erl -version
+
+      - name: Install Zig 0.17.1
+        run: |
+          curl -fsSL -o /tmp/zig.tar.xz \
+            https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
+          mkdir -p /tmp/zig
+          tar -xf /tmp/zig.tar.xz -C /tmp/zig --strip-components=1
+          echo "/tmp/zig" >> "$GITHUB_PATH"
+          zig version
+
+      - name: Build Zig library + server
+        working-directory: zig
+        run: |
+          zig build -j2
+          zig build test -j2
+
+      - name: Build Erlang app + tests
+        working-directory: apps/erlang
+        run: |
+          make
+          make test
+
+      - name: Run benchmarks (small scale, CI runners are small)
+        run: |
+          python3 bench/compare.py --connections 1000 --duration 10
+
+      - name: Upload benchmark results
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-results-${{ github.sha }}
+          path: bench/results/
+          if-no-files-found: error
