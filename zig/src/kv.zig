@@ -14,13 +14,23 @@
 //! LSM backend when configured. WAL durability is group-committed
 //! (see wal.zig): the serving loop writes the WAL batch to the
 //! kernel before releasing replies and a background thread
-//! fdatasyncs at most every 2 ms. The store is protected by a single
-//! mutex; the optimized serving path is a single event loop, so
-//! request threads no longer contend on it. Batch-locking the store
-//! once per event-loop round was considered and rejected: the
-//! uncontended futex mutex is already syscall-free, and snapshot
-//! save holds the lock for its whole scan, so longer batch holds
-//! would only stall snapshot/gossip for no measurable gain.
+//! fdatasyncs at most every 2 ms.
+//!
+//! Sharding: the store holds `shards.len` independent shards, each
+//! with its own mutex and maps. A key's owner shard is
+//! `simd.hashBytes(key) % shards.len`, so every operation on one key
+//! serializes on exactly one shard (per-key order is preserved) while
+//! different keys proceed in parallel. One shard is the original
+//! single-core store, byte for byte in behavior; N shards back the
+//! multi-core reactor mode, where each reactor owns one shard and
+//! cross-core operations are routed to the owner over SPSC rings
+//! (see event_loop.zig). WAL, LSM, and the replication callback are
+//! shared by all shards (WAL appends are mutex-batched inside
+//! wal.zig; RocksDB's C API is thread-safe for put/delete).
+//! Batch-locking a shard once per event-loop round was considered
+//! and rejected: the uncontended futex mutex is already syscall-free,
+//! and snapshot save holds a shard lock for its scan, so longer
+//! batch holds would only stall snapshot/gossip for no gain.
 //!
 //! Map inserts are OOM-safe: capacity is reserved and the key is
 //! duplicated before insertion, so a failed allocation can never
@@ -146,11 +156,46 @@ pub fn getOrPutOwned(
 }
 
 pub const Store = struct {
+    /// One key partition: own mutex, own maps. All operations on a
+    /// key take exactly this shard's mutex.
+    pub const Shard = struct {
+        mutex: sys.Mutex = .{},
+        values: std.StringHashMap(SmallValue),
+        counters: std.StringHashMap(crdt.GCounter),
+        sets: std.StringHashMap(crdt.OrSet),
+
+        fn init(allocator: std.mem.Allocator) Shard {
+            return .{
+                .values = std.StringHashMap(SmallValue).init(allocator),
+                .counters = std.StringHashMap(crdt.GCounter).init(allocator),
+                .sets = std.StringHashMap(crdt.OrSet).init(allocator),
+            };
+        }
+
+        fn deinit(self: *Shard, allocator: std.mem.Allocator) void {
+            var vit = self.values.iterator();
+            while (vit.next()) |e| {
+                allocator.free(e.key_ptr.*);
+                e.value_ptr.deinit(allocator);
+            }
+            self.values.deinit();
+            var cit = self.counters.iterator();
+            while (cit.next()) |e| {
+                allocator.free(e.key_ptr.*);
+                e.value_ptr.deinit();
+            }
+            self.counters.deinit();
+            var sit = self.sets.iterator();
+            while (sit.next()) |e| {
+                allocator.free(e.key_ptr.*);
+                e.value_ptr.deinit();
+            }
+            self.sets.deinit();
+        }
+    };
+
     allocator: std.mem.Allocator,
-    mutex: sys.Mutex = .{},
-    values: std.StringHashMap(SmallValue),
-    counters: std.StringHashMap(crdt.GCounter),
-    sets: std.StringHashMap(crdt.OrSet),
+    shards: []Shard,
     wal: ?*wal_mod.Wal = null,
     lsm: ?*lsm_mod.Lsm = null,
     node_id: []const u8,
@@ -158,20 +203,33 @@ pub const Store = struct {
     replicate_fn: ?ReplicateFn = null,
     replicate_ctx: ?*anyopaque = null,
 
+    /// Single-shard store: the original single-core behavior.
     pub fn init(
         allocator: std.mem.Allocator,
         node_id: []const u8,
         wal: ?*wal_mod.Wal,
         lsm: ?*lsm_mod.Lsm,
     ) Store {
+        return initShards(allocator, node_id, wal, lsm, 1) catch
+            @panic("Store.init: out of memory allocating one shard");
+    }
+
+    pub fn initShards(
+        allocator: std.mem.Allocator,
+        node_id: []const u8,
+        wal: ?*wal_mod.Wal,
+        lsm: ?*lsm_mod.Lsm,
+        shard_count: usize,
+    ) !Store {
         // Node id goes into fixed tag/WAL buffers; main validates
         // --node length, this assert catches library misuse.
         std.debug.assert(node_id.len >= 1 and node_id.len <= 64);
+        std.debug.assert(shard_count >= 1);
+        const shards = try allocator.alloc(Shard, shard_count);
+        for (shards) |*shard| shard.* = Shard.init(allocator);
         return .{
             .allocator = allocator,
-            .values = std.StringHashMap(SmallValue).init(allocator),
-            .counters = std.StringHashMap(crdt.GCounter).init(allocator),
-            .sets = std.StringHashMap(crdt.OrSet).init(allocator),
+            .shards = shards,
             .wal = wal,
             .lsm = lsm,
             .node_id = node_id,
@@ -179,24 +237,43 @@ pub const Store = struct {
     }
 
     pub fn deinit(self: *Store) void {
-        var vit = self.values.iterator();
-        while (vit.next()) |e| {
-            self.allocator.free(e.key_ptr.*);
-            e.value_ptr.deinit(self.allocator);
-        }
-        self.values.deinit();
-        var cit = self.counters.iterator();
-        while (cit.next()) |e| {
-            self.allocator.free(e.key_ptr.*);
-            e.value_ptr.deinit();
-        }
-        self.counters.deinit();
-        var sit = self.sets.iterator();
-        while (sit.next()) |e| {
-            self.allocator.free(e.key_ptr.*);
-            e.value_ptr.deinit();
-        }
-        self.sets.deinit();
+        for (self.shards) |*shard| shard.deinit(self.allocator);
+        self.allocator.free(self.shards);
+    }
+
+    pub fn shardCount(self: *const Store) usize {
+        return self.shards.len;
+    }
+
+    /// Owner shard index for a key. Stable for a given shard count;
+    /// every operation on the key routes here, which is what makes
+    /// per-key ordering hold across reactors.
+    pub fn ownerIndex(self: *const Store, key: []const u8) usize {
+        if (self.shards.len == 1) return 0;
+        return @intCast(simd.hashBytes(key) % @as(u64, @intCast(self.shards.len)));
+    }
+
+    pub fn shardFor(self: *Store, key: []const u8) *Shard {
+        return &self.shards[self.ownerIndex(key)];
+    }
+
+    /// The key a wire-protocol line operates on, or null for
+    /// keyless commands (PING/QUIT/CRASH/unknown/malformed). The
+    /// multi-core reactor routes by this; validation and error
+    /// replies still happen in executeInto on the owner, so a
+    /// malformed key command routed cross-core errors identically.
+    pub fn commandKey(line: []const u8) ?[]const u8 {
+        var tokens: [4][]const u8 = undefined;
+        const count = tokenize(line, &tokens) orelse return null;
+        if (count < 2) return null;
+        const cmd = tokens[0];
+        const is_key_cmd = std.mem.eql(u8, cmd, "SET") or
+            std.mem.eql(u8, cmd, "GET") or
+            std.mem.eql(u8, cmd, "DEL") or
+            std.mem.eql(u8, cmd, "INCR") or
+            std.mem.eql(u8, cmd, "ADDSET") or
+            std.mem.eql(u8, cmd, "HASSET");
+        return if (is_key_cmd) tokens[1] else null;
     }
 
     pub fn setReplicator(self: *Store, f: ?ReplicateFn, ctx: ?*anyopaque) void {
@@ -204,47 +281,47 @@ pub const Store = struct {
         self.replicate_ctx = ctx;
     }
 
-    // -- internal helpers; caller must hold `mutex` -----------------------
+    // -- internal helpers; caller must hold the shard's mutex -----------------------
 
-    fn putValueLocked(self: *Store, key: []const u8, value: []const u8) !void {
-        if (self.values.getPtr(key)) |existing| {
+    fn putValueLocked(self: *Store, shard: *Shard, key: []const u8, value: []const u8) !void {
+        if (shard.values.getPtr(key)) |existing| {
             return existing.set(self.allocator, value);
         }
         // Reserve + duplicate key and value before inserting: any
         // OOM leaves the map exactly as it was.
-        try self.values.ensureUnusedCapacity(1);
+        try shard.values.ensureUnusedCapacity(1);
         const owned_key = try self.allocator.dupe(u8, key);
         errdefer self.allocator.free(owned_key);
         var owned_value = try SmallValue.init(self.allocator, value);
         errdefer owned_value.deinit(self.allocator);
-        const gop = self.values.getOrPutAssumeCapacity(owned_key);
+        const gop = shard.values.getOrPutAssumeCapacity(owned_key);
         std.debug.assert(!gop.found_existing);
         gop.key_ptr.* = owned_key;
         gop.value_ptr.* = owned_value;
     }
 
-    fn removeValueLocked(self: *Store, key: []const u8) void {
-        if (self.values.fetchRemove(key)) |kv| {
+    fn removeValueLocked(self: *Store, shard: *Shard, key: []const u8) void {
+        if (shard.values.fetchRemove(key)) |kv| {
             self.allocator.free(kv.key);
             var value = kv.value;
             value.deinit(self.allocator);
         }
     }
 
-    fn removeCounterLocked(self: *Store, key: []const u8) void {
+    fn removeCounterLocked(self: *Store, shard: *Shard, key: []const u8) void {
         // Guard: most workloads have no counters; skip the hash
         // lookup on every SET/DEL when the map is empty.
-        if (self.counters.count() == 0) return;
-        if (self.counters.fetchRemove(key)) |kv| {
+        if (shard.counters.count() == 0) return;
+        if (shard.counters.fetchRemove(key)) |kv| {
             self.allocator.free(kv.key);
             var c = kv.value;
             c.deinit();
         }
     }
 
-    fn removeSetLocked(self: *Store, key: []const u8) void {
-        if (self.sets.count() == 0) return;
-        if (self.sets.fetchRemove(key)) |kv| {
+    fn removeSetLocked(self: *Store, shard: *Shard, key: []const u8) void {
+        if (shard.sets.count() == 0) return;
+        if (shard.sets.fetchRemove(key)) |kv| {
             self.allocator.free(kv.key);
             var s = kv.value;
             s.deinit();
@@ -258,11 +335,12 @@ pub const Store = struct {
     // -- public mutations (lock, WAL, replicate, LSM) ---------------------
 
     pub fn set(self: *Store, key: []const u8, value: []const u8) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const shard = self.shardFor(key);
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
         if (self.wal) |w| try w.appendSet(key, value);
-        try self.putValueLocked(key, value);
-        self.removeCounterLocked(key); // SET wins over a previous counter
+        try self.putValueLocked(shard, key, value);
+        self.removeCounterLocked(shard, key); // SET wins over a previous counter
         if (self.lsm) |l| try l.put(key, value);
         // Formatting the replication payload when no peer is
         // configured is pure waste on every mutation.
@@ -275,24 +353,25 @@ pub const Store = struct {
 
     /// Returns true when a key was actually deleted.
     pub fn del(self: *Store, key: []const u8) !bool {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const shard = self.shardFor(key);
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
         // One entry lookup for values; counters/sets only consulted
         // when non-empty. Removal is by pointer, no second hash.
-        const entry = self.values.getEntry(key);
-        const in_counters = self.counters.count() > 0 and self.counters.contains(key);
-        const in_sets = self.sets.count() > 0 and self.sets.contains(key);
+        const entry = shard.values.getEntry(key);
+        const in_counters = shard.counters.count() > 0 and shard.counters.contains(key);
+        const in_sets = shard.sets.count() > 0 and shard.sets.contains(key);
         if (entry == null and !in_counters and !in_sets) return false;
         if (self.wal) |w| try w.appendDel(key);
         if (entry) |e| {
             const owned_key = e.key_ptr.*;
             var value = e.value_ptr.*;
-            _ = self.values.removeByPtr(e.key_ptr);
+            _ = shard.values.removeByPtr(e.key_ptr);
             self.allocator.free(owned_key);
             value.deinit(self.allocator);
         }
-        if (in_counters) self.removeCounterLocked(key);
-        if (in_sets) self.removeSetLocked(key);
+        if (in_counters) self.removeCounterLocked(shard, key);
+        if (in_sets) self.removeSetLocked(shard, key);
         if (self.lsm) |l| try l.delete(key);
         if (self.replicate_fn != null) {
             var buf: [max_token_len + 8]u8 = undefined;
@@ -310,12 +389,13 @@ pub const Store = struct {
     /// `delta` is how much that replica's entry grows. Local calls use our
     /// own node id and delta 1; replication calls carry the remote values.
     pub fn incrBy(self: *Store, key: []const u8, node: []const u8, delta: i64) !i64 {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const shard = self.shardFor(key);
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
         const is_local = std.mem.eql(u8, node, self.node_id);
         const counter = try getOrPutOwned(
             crdt.GCounter,
-            &self.counters,
+            &shard.counters,
             self.allocator,
             key,
             crdt.GCounter.init(self.allocator),
@@ -330,7 +410,7 @@ pub const Store = struct {
         // Mirror into the plain value map so GET works.
         var num_buf: [32]u8 = undefined;
         const num = wal_mod.Wal.formatI64(&num_buf, total);
-        try self.putValueLocked(key, num);
+        try self.putValueLocked(shard, key, num);
         if (is_local and self.replicate_fn != null) {
             var buf: [max_token_len + 64]u8 = undefined;
             const payload = try std.fmt.bufPrint(&buf, "INCR {s} {s} {d}", .{ key, node, node_value });
@@ -359,8 +439,9 @@ pub const Store = struct {
         // caller's stack buffer (panic in @memcpy / formatI64).
         if (self.node_id.len + 1 + 20 > tag_buf.len)
             return error.NodeIdTooLong;
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const shard = self.shardFor(key);
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
         const seq = self.tag_seq.fetchAdd(1, .monotonic);
         @memcpy(tag_buf[0..self.node_id.len], self.node_id);
         tag_buf[self.node_id.len] = ':';
@@ -372,7 +453,7 @@ pub const Store = struct {
         if (self.wal) |w| try w.appendAddSet(key, member, tag);
         const set_ptr = try getOrPutOwned(
             crdt.OrSet,
-            &self.sets,
+            &shard.sets,
             self.allocator,
             key,
             crdt.OrSet.init(self.allocator),
@@ -387,16 +468,18 @@ pub const Store = struct {
     }
 
     pub fn hasSet(self: *Store, key: []const u8, member: []const u8) bool {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        const s = self.sets.get(key) orelse return false;
+        const shard = self.shardFor(key);
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
+        const s = shard.sets.get(key) orelse return false;
         return s.contains(member);
     }
 
     pub fn get(self: *Store, key: []const u8, allocator: std.mem.Allocator) !?[]u8 {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        const v = self.values.getPtr(key) orelse return null;
+        const shard = self.shardFor(key);
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
+        const v = shard.values.getPtr(key) orelse return null;
         return try allocator.dupe(u8, v.slice());
     }
 
@@ -406,9 +489,10 @@ pub const Store = struct {
         key: []const u8,
         out: *std.ArrayList(u8),
     ) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        if (self.values.getPtr(key)) |v| {
+        const shard = self.shardFor(key);
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
+        if (shard.values.getPtr(key)) |v| {
             try out.append(self.allocator, '$');
             try out.appendSlice(self.allocator, v.slice());
         } else {
@@ -428,27 +512,65 @@ pub const Store = struct {
         return if (self.wal) |w| w.hasUnsynced() else false;
     }
 
+    /// Merge a deserialized G-Counter into the owning shard and
+    /// mirror its total into the value map (snapshot load).
+    pub fn mergeCounter(self: *Store, key: []const u8, src: *crdt.GCounter) !void {
+        const shard = self.shardFor(key);
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
+        const counter = try getOrPutOwned(
+            crdt.GCounter,
+            &shard.counters,
+            self.allocator,
+            key,
+            crdt.GCounter.init(self.allocator),
+        );
+        try counter.merge(src);
+        var num_buf: [32]u8 = undefined;
+        const num = wal_mod.Wal.formatI64(&num_buf, counter.total());
+        try self.putValueLocked(shard, key, num);
+    }
+
+    /// Remove a member's tags on the owning shard (snapshot
+    /// tombstone rebuild).
+    pub fn removeSetMember(self: *Store, key: []const u8, member: []const u8) !void {
+        const shard = self.shardFor(key);
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
+        if (shard.sets.getPtr(key)) |set_ptr| {
+            const removed = try set_ptr.remove(member);
+            for (removed) |t| self.allocator.free(t);
+            self.allocator.free(removed);
+        }
+    }
+
     // -- apply a WAL / replication payload without re-logging --------------
 
     /// Apply one WAL record payload (`SET k v`, `DEL k`, `INCR k node d`,
     /// `ADDSET k member tag`). Used by WAL replay and gossip replication.
     /// Does not re-log to the WAL and does not re-replicate.
     pub fn applyPayload(self: *Store, payload: []const u8) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
         var it = std.mem.splitScalar(u8, payload, ' ');
         const op = it.next() orelse return;
+        // Every payload form carries the key as its second token;
+        // peek it to lock only the owning shard, then rewind.
+        const saved = it;
+        const key_peek = it.next() orelse return;
+        it = saved;
+        const shard = self.shardFor(key_peek);
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
         if (std.mem.eql(u8, op, "SET")) {
             const key = it.next() orelse return;
             const value = it.next() orelse return;
-            try self.putValueLocked(key, value);
-            self.removeCounterLocked(key);
+            try self.putValueLocked(shard, key, value);
+            self.removeCounterLocked(shard, key);
             if (self.lsm) |l| try l.put(key, value);
         } else if (std.mem.eql(u8, op, "DEL")) {
             const key = it.next() orelse return;
-            self.removeValueLocked(key);
-            self.removeCounterLocked(key);
-            self.removeSetLocked(key);
+            self.removeValueLocked(shard, key);
+            self.removeCounterLocked(shard, key);
+            self.removeSetLocked(shard, key);
             if (self.lsm) |l| try l.delete(key);
         } else if (std.mem.eql(u8, op, "INCR")) {
             const key = it.next() orelse return;
@@ -458,7 +580,7 @@ pub const Store = struct {
             const value = std.fmt.parseInt(i64, it.next() orelse return, 10) catch return;
             const counter = try getOrPutOwned(
                 crdt.GCounter,
-                &self.counters,
+                &shard.counters,
                 self.allocator,
                 key,
                 crdt.GCounter.init(self.allocator),
@@ -466,14 +588,14 @@ pub const Store = struct {
             try counter.setEntry(node, value);
             var num_buf: [32]u8 = undefined;
             const num = wal_mod.Wal.formatI64(&num_buf, counter.total());
-            try self.putValueLocked(key, num);
+            try self.putValueLocked(shard, key, num);
         } else if (std.mem.eql(u8, op, "ADDSET")) {
             const key = it.next() orelse return;
             const member = it.next() orelse return;
             const tag = it.next() orelse return;
             const set_ptr = try getOrPutOwned(
                 crdt.OrSet,
-                &self.sets,
+                &shard.sets,
                 self.allocator,
                 key,
                 crdt.OrSet.init(self.allocator),
@@ -814,3 +936,64 @@ test "kv: wal replay restores state" {
 }
 
 const testing = std.testing;
+
+test "kv: sharded store routes keys to owners" {
+    const alloc = testing.allocator;
+    var store = try Store.initShards(alloc, "node-a", null, null, 4);
+    defer store.deinit();
+    try testing.expectEqual(@as(usize, 4), store.shardCount());
+
+    // Keys spread across more than one shard, owner is stable.
+    var seen: [4]bool = @splat(false);
+    var buf: [32]u8 = undefined;
+    for (0..200) |i| {
+        const key = try std.fmt.bufPrint(&buf, "key{d}", .{i});
+        const owner = store.ownerIndex(key);
+        try testing.expect(owner < 4);
+        try testing.expectEqual(owner, store.ownerIndex(key));
+        seen[owner] = true;
+    }
+    var used: usize = 0;
+    for (seen) |s| used += @intFromBool(s);
+    try testing.expect(used > 1);
+
+    // Operations land on the owning shard and read back.
+    for (0..200) |i| {
+        const key = try std.fmt.bufPrint(&buf, "key{d}", .{i});
+        try store.set(key, "v");
+    }
+    for (0..200) |i| {
+        const key = try std.fmt.bufPrint(&buf, "key{d}", .{i});
+        const v = try store.get(key, alloc);
+        defer if (v) |x| alloc.free(x);
+        try testing.expectEqualStrings("v", v.?);
+        // The value physically lives in the owner shard's map.
+        const shard = store.shardFor(key);
+        shard.mutex.lock();
+        const present = shard.values.contains(key);
+        shard.mutex.unlock();
+        try testing.expect(present);
+    }
+
+    // Single-shard store: every key owned by shard 0.
+    var single = Store.init(alloc, "node-a", null, null);
+    defer single.deinit();
+    try testing.expectEqual(@as(usize, 1), single.shardCount());
+    try testing.expectEqual(@as(usize, 0), single.ownerIndex("anything"));
+}
+
+test "kv: commandKey extraction" {
+    try testing.expectEqualStrings("k", Store.commandKey("SET k v").?);
+    try testing.expectEqualStrings("k", Store.commandKey("GET k").?);
+    try testing.expectEqualStrings("k", Store.commandKey("DEL k").?);
+    try testing.expectEqualStrings("k", Store.commandKey("INCR k").?);
+    try testing.expectEqualStrings("k", Store.commandKey("ADDSET k m").?);
+    try testing.expectEqualStrings("k", Store.commandKey("HASSET k m").?);
+    try testing.expectEqualStrings("k", Store.commandKey("  GET   k  ").?);
+    try testing.expect(Store.commandKey("PING") == null);
+    try testing.expect(Store.commandKey("QUIT") == null);
+    try testing.expect(Store.commandKey("CRASH") == null);
+    try testing.expect(Store.commandKey("BOGUS k") == null);
+    try testing.expect(Store.commandKey("GET") == null);
+    try testing.expect(Store.commandKey("") == null);
+}

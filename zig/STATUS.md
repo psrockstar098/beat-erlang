@@ -288,8 +288,8 @@ listening on 0.0.0.0:5555
   Every bug claim was verified against the code before fixing;
   all eight held. Rank 2 (multi-core SO_REUSEPORT reactors +
   key-partitioned Store shards, cross-core ops over SpscRing +
-  eventfd) was NOT implemented: major architecture change, pending
-  Dominic's decision. Gemini's projection for it (1.5M-4M+ ops/s)
+  eventfd) was NOT implemented in this pass: major architecture
+  change, pending Dominic's decision (implemented in pass 5). Gemini's projection for it (1.5M-4M+ ops/s)
   is a claim, not a measurement; its Rank 1 projection (250-500k
   ops/s on the CI ramp) was also not met — the ramp is bounded by
   the Python load generator and one-request-at-a-time clients.
@@ -345,3 +345,70 @@ listening on 0.0.0.0:5555
   errors; Erlang 5,523 -> 2,946 ops/s, 16,804 errors @20k.
   Ops/s below the previous run for both sides (runner variance,
   ~20% between runs); RSS and 20k p99 improved.
+
+## 2026-12-11 pass 5 (Rank 2: single-core + multi-core selectable)
+
+- Dominic's order: support both. `--workers 1` = the exact
+  single-core epoll path above, behavior unchanged. `--workers N`
+  (2..16) = N SO_REUSEPORT reactor threads, shard i owned by
+  reactor i. `--workers 0`/`auto` (default) = CPU count capped
+  at 16 — Erlang uses all BEAM schedulers, so auto is the fair
+  fight; 1 stays for exact single-core numbers. Multi-core setup
+  failure (e.g. no SO_REUSEPORT) falls back to single-core epoll
+  with a log line. mTLS/`--threaded` keep their loops but execute
+  against the sharded store; reactors take precedence over
+  io_uring (one ring cannot use the other cores).
+- Store sharding is internal (`kv.zig`): per-shard mutex + maps,
+  owner = hash(key) % shards; WAL/LSM/replication shared. Every
+  existing caller (gossip, snapshot, TLS, threaded, io_uring)
+  routes by key under the owning shard's mutex. Snapshot locks
+  one shard at a time (not atomic across shards; recovery
+  replays the full WAL over it and every record form is
+  idempotent in WAL order). Gossip full-state iterates shards;
+  incoming replication routes internally.
+- Cross-core ops: cache-line-aligned SPSC ring per ordered
+  reactor pair + eventfd wakeup batched on a flag transition.
+  Owner executes, writes the WAL batch to the kernel, only then
+  pushes the reply — no reply is sent before its mutation is
+  SIGKILL-durable in either mode. Single WAL file kept (format,
+  replay, snapshot, tooling unchanged; appends already batched
+  under one mutex); power-loss window stays ~2 ms. Per-connection
+  FIFO via sequence numbers (window 256): local replies take
+  sequence slots while cross-core work is in flight; in-order
+  replies drain directly, only out-of-order replies are held
+  (pooled map), so an idle/sequential connection stores nothing.
+  Ring-full senders help drain their own incoming work instead
+  of blocking (symmetric-deadlock avoidance). CRASH/QUIT/EOF/
+  line-too-long semantics preserved with work in flight.
+- Bug found by benching: lost wakeup in the eventfd flag
+  protocol (sender true->true swap erased by receiver's plain
+  clear; ~4.5% of pipelined batches stalled exactly 1000 ms,
+  the epoll timeout). Fixed with seq_cst exchange-then-drain
+  until quiet, bounded passes + self-signal. A busy-poll spin
+  was tried and removed: on this shared 4-CPU box it starved
+  the client/peers and halved throughput.
+- Verified locally (4 shared CPUs, Python client): unit
+  32 passed / 3 skipped; smoke all pass with BEAT_WORKERS=1 and
+  BEAT_WORKERS=4 (protocol, CRASH, SIGKILL, two-node
+  replication, mTLS); zig/multi-test.py all pass (300 cross-shard
+  keys, 620-command pipelined FIFO exact order, QUIT behind
+  pipeline, 8x2000 concurrent INCR = exact 16000, CRASH with
+  work in flight, snapshot + SIGKILL + restart at workers=2,
+  snapshot-only recovery with WAL removed, 100-key gossip
+  multi-core). Connection slot is now 40 bytes (sequence state).
+- Local bench, identical params, medians of 3: pipelined mixed
+  1 conn tmpfs single 851,860 vs multi 139,833 ops/s (multi runs
+  138k-258k, noisy); 8 conns single 793,742 vs multi 337,839;
+  1 conn workspace disk single 484,557 vs multi 141,370.
+  Pipelined single-connection work pays a cross-core hop +
+  scheduler wakeup per batch in multi mode and 4 reactors
+  contend with the client on 4 shared CPUs — single-core wins
+  that shape here. 1000-conn harness (client-bound): single
+  10,594 ops/s p99 154 ms RSS 8.3 MB vs multi 9,500 ops/s
+  p99 126 ms RSS 13.6 MB. CI ramp (compare.py now runs
+  zig-single, zig-multi, Erlang) is the many-connection test.
+- Rejected/deferred: per-shard WAL files (replay/snapshot/
+  tooling complexity for no measured need); local execution of
+  remote-owned keys under the shard mutex (would erase the hop
+  but abandon owner-only execution, the design's point);
+  busy-poll spin (measured worse here, above).

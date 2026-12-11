@@ -21,26 +21,18 @@ const sys = @import("sys.zig");
 
 const Store = kv_mod.Store;
 
-pub fn save(store: *Store, path: []const u8) !void {
-    const allocator = store.allocator;
-    var body_aw: std.Io.Writer.Allocating = .init(allocator);
-    defer body_aw.deinit();
-    const w = &body_aw.writer;
-
-    store.mutex.lock();
-    defer store.mutex.unlock();
-
-    var vit = store.values.iterator();
+fn saveShard(shard: *Store.Shard, allocator: std.mem.Allocator, w: *std.Io.Writer) !void {
+    var vit = shard.values.iterator();
     while (vit.next()) |e| {
         try w.print("K {s} {s}\n", .{ e.key_ptr.*, e.value_ptr.slice() });
     }
-    var cit = store.counters.iterator();
+    var cit = shard.counters.iterator();
     while (cit.next()) |e| {
         const text = try e.value_ptr.serialize(allocator);
         defer allocator.free(text);
         try w.print("C {s} {s}\n", .{ e.key_ptr.*, text });
     }
-    var sit = store.sets.iterator();
+    var sit = shard.sets.iterator();
     while (sit.next()) |e| {
         const key = e.key_ptr.*;
         var ait = e.value_ptr.adds.iterator();
@@ -57,6 +49,25 @@ pub fn save(store: *Store, path: []const u8) !void {
                 try w.print("R {s} {s} {s}\n", .{ key, member_entry.key_ptr.*, tag.* });
             }
         }
+    }
+}
+
+pub fn save(store: *Store, path: []const u8) !void {
+    const allocator = store.allocator;
+    var body_aw: std.Io.Writer.Allocating = .init(allocator);
+    defer body_aw.deinit();
+    const w = &body_aw.writer;
+
+    // One shard at a time under its own mutex. The snapshot is not
+    // atomic across shards; that is safe because recovery replays
+    // the full WAL (never truncated by snapshots) in original
+    // per-key order over the snapshot, and every record form is
+    // idempotent under that replay (SET/DEL last-wins in WAL
+    // order, INCR absolute max-merge, ADDSET by tag).
+    for (store.shards) |*shard| {
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
+        try saveShard(shard, allocator, w);
     }
 
     // Digest over the body; write header + body to a temp file, then rename.
@@ -126,32 +137,7 @@ pub fn load(store: *Store, path: []const u8) !usize {
             const text = it.next() orelse continue;
             var counter_src = try @import("crdt.zig").GCounter.deserialize(allocator, text);
             defer counter_src.deinit();
-            store.mutex.lock();
-            defer store.mutex.unlock();
-            const counter = try kv_mod.getOrPutOwned(
-                @import("crdt.zig").GCounter,
-                &store.counters,
-                allocator,
-                key,
-                @import("crdt.zig").GCounter.init(allocator),
-            );
-            try counter.merge(&counter_src);
-            // Mirror the total into the plain value map so GET works.
-            var num_buf: [32]u8 = undefined;
-            const num = try std.fmt.bufPrint(&num_buf, "{d}", .{counter.total()});
-            if (store.values.getPtr(key)) |existing| {
-                try existing.set(allocator, num);
-            } else {
-                try store.values.ensureUnusedCapacity(1);
-                const owned_key = try allocator.dupe(u8, key);
-                errdefer allocator.free(owned_key);
-                var owned_value = try kv_mod.SmallValue.init(allocator, num);
-                errdefer owned_value.deinit(allocator);
-                const vop = store.values.getOrPutAssumeCapacity(owned_key);
-                std.debug.assert(!vop.found_existing);
-                vop.key_ptr.* = owned_key;
-                vop.value_ptr.* = owned_value;
-            }
+            try store.mergeCounter(key, &counter_src);
             applied += 1;
         } else if (std.mem.eql(u8, kind, "S") or std.mem.eql(u8, kind, "R")) {
             const member = it.next() orelse continue;
@@ -161,13 +147,7 @@ pub fn load(store: *Store, path: []const u8) !usize {
             try store.applyPayload(payload);
             if (std.mem.eql(u8, kind, "R")) {
                 // Rebuild the tombstone: remove the tag we just added.
-                store.mutex.lock();
-                if (store.sets.getPtr(key)) |s| {
-                    const removed = try s.remove(member);
-                    for (removed) |t| allocator.free(t);
-                    allocator.free(removed);
-                }
-                store.mutex.unlock();
+                try store.removeSetMember(key, member);
             }
             applied += 1;
         }

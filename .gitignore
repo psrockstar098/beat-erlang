@@ -23,3 +23,5 @@ bench/results/
 /tmp/erlang-install/
 # Bench working data (stale workspace-dir runs; compare.py uses /tmp now)
 bench/.bench-data/
+zig/.multi-data/
+__pycache__/

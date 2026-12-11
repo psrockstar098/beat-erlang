@@ -85,7 +85,8 @@ def read_current_rss_mb(pid):
 class Server:
     """One server subprocess, started from config.json."""
 
-    def __init__(self, config, impl, port, data_dir, peers=None):
+    def __init__(self, config, impl, port, data_dir, peers=None,
+                 workers=None):
         self.impl = impl
         self.port = port
         self.data_dir = data_dir
@@ -96,6 +97,8 @@ class Server:
         raw = entry["command"].format(port=port, data_dir=data_dir, root=ROOT)
         if peers:
             raw += f" --peers {peers}"
+        if workers is not None and impl == "zig":
+            raw += f" --workers {workers}"
         self.argv = [expand(tok) if "/" in tok else tok
                      for tok in shlex.split(raw)]
         self.proc = None
@@ -554,6 +557,9 @@ async def amain():
     ap.add_argument("--kill-test", action="store_true")
     ap.add_argument("--failover", action="store_true")
     ap.add_argument("--out", default=None, help="write JSON result here too")
+    ap.add_argument("--workers", default=None,
+                    help="zig only: --workers value (1 = single-core, "
+                         "N = N reactors, auto/0 = CPU count)")
     args = ap.parse_args()
 
     fd_limit = raise_fd_limit()
@@ -578,7 +584,8 @@ async def amain():
         elif args.failover:
             result = await run_failover(config, args.impl, port, args.data_dir)
         else:
-            server = Server(config, args.impl, port, args.data_dir)
+            server = Server(config, args.impl, port, args.data_dir,
+                            workers=args.workers)
             await server.start(timeout=defaults["ready_timeout_s"])
             try:
                 if args.ramp:
@@ -608,6 +615,8 @@ async def amain():
         return 1
 
     result["port"] = port
+    if args.impl == "zig":
+        result["workers"] = args.workers or "auto (server default)"
     print(json.dumps(result, indent=2))
     if args.out:
         os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)

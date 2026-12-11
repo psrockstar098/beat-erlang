@@ -63,6 +63,7 @@ Hand-built = written here; C-lib = proven C/asm library via
 | WAL | Implemented, hand-built group commit (fdatasync ≤ every 2 ms) | Implemented (`disk_log`, sync per mutation) |
 | Snapshots | Implemented, hand-built (SHA-256 digest, atomic rename) | Implemented (every 60 s + on demand) |
 | Actor model | Implemented (serving path = connection state machines; `--threaded` = actor-per-connection) | Built-in |
+| Multi-core | Implemented: `--workers 1` single-core, `--workers N` SO_REUSEPORT reactors + key-sharded store, `auto` (default) = CPU count | Built-in (BEAM schedulers) |
 | Supervision trees | Implemented, hand-built | Built-in (OTP) |
 | QUIC | C-lib scaffold ngtcp2 0.12.1, handshake blocked here, TCP fallback | Planned |
 
@@ -74,6 +75,7 @@ cd zig && zig build -j2
 ./zig-out/bin/beat-zig --port 5555 --data-dir /tmp/beat-zig
 # flags: --peers --node --tls-cert/--tls-key/--tls-ca --quic
 #        --no-uring --epoll --threaded --snapshot-secs
+#        --workers <n|auto>  (1 = single-core, auto = CPU count)
 
 # Erlang (needs Erlang/OTP 25+)
 cd apps/erlang && make && make test
@@ -86,10 +88,12 @@ python3 bench/run.py --impl zig --kill-test --port 5555 --data-dir /tmp/bench-zi
 python3 bench/run.py --impl erlang --failover --port 5556 --data-dir /tmp/bench-erl
 ```
 
-Tests: Zig 30 passed / 3 skipped unit (LSM/QUIC/DPDK libs absent
-here; CI has the full set), Erlang 11/11 eunit. On this VM
-`zig build test` hangs; the reliable direct invocation is in
-`zig/STATUS.md`.
+Tests: Zig 32 passed / 3 skipped unit (LSM/QUIC/DPDK libs absent
+here; CI has the full set), Erlang 11/11 eunit. Smoke suite runs
+in both modes (`BEAT_WORKERS=1` / `BEAT_WORKERS=4 zig/smoke-test.py`);
+`zig/multi-test.py` covers cross-shard FIFO, exact concurrent
+INCR, snapshot restart, gossip and SIGKILL with workers > 1.
+CI compare runs zig-single, zig-multi and Erlang.
 
 ## Honest limits
 

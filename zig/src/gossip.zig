@@ -445,31 +445,35 @@ pub const Gossip = struct {
     fn sendFullState(self: *Gossip, to: *const sys.SockaddrIn) void {
         var buf: [2048]u8 = undefined;
         const store = self.store;
-        store.mutex.lock();
-        defer store.mutex.unlock();
-        var vit = store.values.iterator();
-        while (vit.next()) |e| {
-            // Skip counter mirrors: counters are sent as INCR below.
-            if (store.counters.contains(e.key_ptr.*)) continue;
-            const msg = std.fmt.bufPrint(&buf, "OP SET {s} {s}", .{ e.key_ptr.*, e.value_ptr.slice() }) catch continue;
-            self.sendToAddr(to, msg);
-        }
-        var cit = store.counters.iterator();
-        while (cit.next()) |e| {
-            var eit = e.value_ptr.entries.iterator();
-            while (eit.next()) |entry| {
-                const msg = std.fmt.bufPrint(&buf, "OP INCR {s} {s} {d}", .{ e.key_ptr.*, entry.key_ptr.*, entry.value_ptr.* }) catch continue;
+        // One shard at a time under its own mutex; anti-entropy is
+        // eventually consistent, so no cross-shard atomicity needed.
+        for (store.shards) |*shard| {
+            shard.mutex.lock();
+            defer shard.mutex.unlock();
+            var vit = shard.values.iterator();
+            while (vit.next()) |e| {
+                // Skip counter mirrors: counters are sent as INCR below.
+                if (shard.counters.contains(e.key_ptr.*)) continue;
+                const msg = std.fmt.bufPrint(&buf, "OP SET {s} {s}", .{ e.key_ptr.*, e.value_ptr.slice() }) catch continue;
                 self.sendToAddr(to, msg);
             }
-        }
-        var sit = store.sets.iterator();
-        while (sit.next()) |e| {
-            var ait = e.value_ptr.adds.iterator();
-            while (ait.next()) |member_entry| {
-                var tit = member_entry.value_ptr.tags.keyIterator();
-                while (tit.next()) |tag| {
-                    const msg = std.fmt.bufPrint(&buf, "OP ADDSET {s} {s} {s}", .{ e.key_ptr.*, member_entry.key_ptr.*, tag.* }) catch continue;
+            var cit = shard.counters.iterator();
+            while (cit.next()) |e| {
+                var eit = e.value_ptr.entries.iterator();
+                while (eit.next()) |entry| {
+                    const msg = std.fmt.bufPrint(&buf, "OP INCR {s} {s} {d}", .{ e.key_ptr.*, entry.key_ptr.*, entry.value_ptr.* }) catch continue;
                     self.sendToAddr(to, msg);
+                }
+            }
+            var sit = shard.sets.iterator();
+            while (sit.next()) |e| {
+                var ait = e.value_ptr.adds.iterator();
+                while (ait.next()) |member_entry| {
+                    var tit = member_entry.value_ptr.tags.keyIterator();
+                    while (tit.next()) |tag| {
+                        const msg = std.fmt.bufPrint(&buf, "OP ADDSET {s} {s} {s}", .{ e.key_ptr.*, member_entry.key_ptr.*, tag.* }) catch continue;
+                        self.sendToAddr(to, msg);
+                    }
                 }
             }
         }

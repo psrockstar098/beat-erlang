@@ -4,6 +4,8 @@
 Covers: full wire protocol, CRASH isolation, SIGKILL durability (WAL +
 RocksDB), two-node replication, --no-uring fallback, and mTLS.
 Exits non-zero on the first failure; prints PASS lines as it goes.
+Set BEAT_WORKERS=1 or BEAT_WORKERS=4 to run the whole suite in
+single-core or multi-core mode (unset = server default, auto).
 """
 import os
 import shutil
@@ -60,6 +62,9 @@ def start_server(port, data_dir, extra=None, logname="server", wipe=True):
     log = open(os.path.join(BASE, logname + ".log"), "wb")
     args = [BIN, "--port", str(port), "--data-dir", data_dir,
             "--node", "node-" + str(port)]
+    workers = os.environ.get("BEAT_WORKERS")
+    if workers:
+        args += ["--workers", workers]
     if extra:
         args += extra
     p = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT)

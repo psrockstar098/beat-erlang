@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Run run.py for both impls with identical parameters and compare.
+"""Run run.py for zig single-core, zig multi-core, and erlang
+with identical parameters and compare.
 
   python3 bench/compare.py [--connections N] [--duration S] [--workload W]
   python3 bench/compare.py --ramp 1000,5000,10000,25000,50000 \
@@ -36,11 +37,13 @@ def load_config():
 
 
 def run_one(impl, connections, duration, workload, port, data_dir,
-            ramp=None):
+            ramp=None, workers=None):
     cmd = [sys.executable, os.path.join(HERE, "run.py"),
            "--impl", impl, "--duration", str(duration),
            "--port", str(port), "--data-dir", data_dir,
            "--workload", workload]
+    if workers is not None:
+        cmd += ["--workers", str(workers)]
     if ramp:
         cmd += ["--ramp", ",".join(str(level) for level in ramp)]
         # Connect batches can take up to 15 s each when a level breaks;
@@ -87,7 +90,7 @@ def ramp_lines(results, levels, duration, workload):
         "and run sequentially.",
         "",
     ]
-    for impl in ("zig", "erlang"):
+    for impl in results:
         result = results[impl]
         lines.append(f"## {impl}")
         lines.append("")
@@ -139,17 +142,17 @@ def ramp_lines(results, levels, duration, workload):
 
 def load_lines(results, connections, duration, workload):
     def row(label, key, suffix=""):
-        z, e = results["zig"], results["erlang"]
-        return (f"| {label} | {fmt(z.get(key), suffix)} | "
-                f"{fmt(e.get(key), suffix)} |")
+        cells = " | ".join(fmt(results[name].get(key), suffix)
+                            for name in results)
+        return f"| {label} | {cells} |"
 
     lines = [
         f"Connections: {connections}, duration: {duration}s, "
         f"workload: {workload}. Same parameters for both impls, "
         "run sequentially.",
         "",
-        "| Metric | zig | erlang |",
-        "|---|---|---|",
+        "| Metric | " + " | ".join(results) + " |",
+        "|---|" + "---|" * len(results),
         row("Connections requested", "connections_requested"),
         row("Connections held", "connections_held"),
         row("Ops total", "ops_total"),
@@ -163,7 +166,7 @@ def load_lines(results, connections, duration, workload):
         row("Duration", "duration_s", " s"),
         "",
     ]
-    for impl in ("zig", "erlang"):
+    for impl in results:
         if results[impl].get("skipped"):
             lines.append(f"- {impl}: SKIPPED — {results[impl].get('reason')}")
         elif results[impl].get("error"):
@@ -210,19 +213,24 @@ def main():
     for stale in glob.glob("/tmp/beat-bench-*"):
         shutil.rmtree(stale, ignore_errors=True)
 
+    # Zig runs twice: --workers 1 (exact single-core path) and
+    # --workers auto (multi-core reactors, the fair fight against
+    # Erlang's all-scheduler BEAM). Erlang has no worker knob.
+    entries = (("zig-single", "zig", defaults["zig_port"], "1"),
+               ("zig-multi", "zig", defaults["zig_port"], "auto"),
+               ("erlang", "erlang", defaults["erlang_port"], None))
     results = {}
-    for impl, port in (("zig", defaults["zig_port"]),
-                       ("erlang", defaults["erlang_port"])):
+    for label, impl, port, workers in entries:
         # Bench data lives on /tmp (tmpfs): fsync is ~0.0 ms there vs
         # ~12.7 ms median on this VM's workspace disk, and both servers
         # sync per mutation. On workspace disk the mixed bench collapses
         # to ~80 ops/s with ~2000 timeouts (proven 2026-12-11).
-        data_dir = os.path.join("/tmp", f"beat-bench-{impl}-{stamp}")
-        print(f"== {impl} (port {port}) ==", flush=True)
-        results[impl] = run_one(
+        data_dir = os.path.join("/tmp", f"beat-bench-{label}-{stamp}")
+        print(f"== {label} (port {port}) ==", flush=True)
+        results[label] = run_one(
             impl, args.connections, args.duration, args.workload,
-            port, data_dir, ramp=args.ramp)
-        result = results[impl]
+            port, data_dir, ramp=args.ramp, workers=workers)
+        result = results[label]
         if result.get("skipped") or result.get("error"):
             print(f"   skipped/error: "
                   f"{result.get('reason') or result.get('error')}")
@@ -275,8 +283,8 @@ def main():
     # A skipped/errored implementation is not a successful comparison.
     # This matters in CI: missing binaries must fail the job instead of
     # uploading an artifact full of n/a values.
-    if any(results[impl].get("skipped") or results[impl].get("error")
-           for impl in ("zig", "erlang")):
+    if any(result.get("skipped") or result.get("error")
+           for result in results.values()):
         return 2
     return 0
 

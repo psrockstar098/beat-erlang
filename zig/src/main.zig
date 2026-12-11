@@ -17,10 +17,23 @@
 //!   beat-zig --port <n> --data-dir <path> [--peers host:port,...]
 //!            [--node <name>] [--tls-cert <f> --tls-key <f> --tls-ca <f>]
 //!            [--quic] [--no-uring] [--epoll] [--threaded] [--snapshot-secs <n>]
+//!            [--workers <n|auto>]
+//!
+//! Workers: --workers 1 is the original single-core epoll path,
+//! behavior unchanged. --workers N (2..16) runs N SO_REUSEPORT
+//! reactors with a key-sharded store (shard i owned by reactor i,
+//! cross-core ops over SPSC rings + eventfd). --workers 0 or auto
+//! (the default) uses the CPU count, capped at 16: Erlang/OTP
+//! spreads across all BEAM schedulers, so all-cores is the fair
+//! fight, and 1 stays available for the exact single-core numbers.
+//! mTLS and --threaded keep their serving loops but execute
+//! against the sharded store; multi-core reactors take precedence
+//! over io_uring (a single ring cannot use the other cores).
 //!
 //! Serving path selection (in order):
 //!   1. mTLS (OpenSSL) when --tls-cert/--tls-key/--tls-ca are given.
-//!   2. Hand-built io_uring loop when the ring can be created.
+//!   2. Multi-core epoll reactors when workers > 1.
+//!   3. Hand-built io_uring loop when the ring can be created.
 //!      (std.Io.Evented is the intended modern path, but in Zig
 //!      0.17.1 its Uring implementation does not compile: it
 //!      references Operation.net_accept, which does not exist in
@@ -28,9 +41,9 @@
 //!      async primitives that do work — Future, Group, Select,
 //!      Batch/Operation on the Threaded implementation — are used
 //!      for snapshots and gossip fan-out.)
-//!   3. epoll event loop when io_uring is unavailable, --no-uring,
+//!   4. epoll event loop when io_uring is unavailable, --no-uring,
 //!      or --epoll.
-//!   4. Threaded std.Io server only when --threaded is explicit.
+//!   5. Threaded std.Io server only when --threaded is explicit.
 //! QUIC (ngtcp2) is started best-effort in the background when --quic
 //! is given; it never takes over from TCP (see quic.zig for why).
 
@@ -68,13 +81,18 @@ const Config = struct {
     threaded: bool = false,
     epoll: bool = false,
     snapshot_secs: u64 = 300,
+    /// 0 = auto (CPU count, capped); 1 = single-core; N = N reactors.
+    workers: usize = 0,
 };
+
+pub const max_workers = 16;
 
 fn usage() void {
     std.debug.print(
         \\usage: beat-zig [--port <n>] [--data-dir <path>] [--peers host:port,...]
         \\               [--node <name>] [--tls-cert <f> --tls-key <f> --tls-ca <f>]
         \\               [--quic] [--no-uring] [--epoll] [--threaded] [--snapshot-secs <n>]
+        \\               [--workers <n|auto>]  (1 = single-core, 0/auto = CPU count)
         \\
     , .{});
 }
@@ -111,6 +129,15 @@ fn parseArgs(allocator: std.mem.Allocator, args: *std.process.Args.Iterator) !Co
             cfg.threaded = true;
         } else if (std.mem.eql(u8, arg, "--epoll")) {
             cfg.epoll = true;
+        } else if (std.mem.eql(u8, arg, "--workers")) {
+            const v = args.next() orelse return error.MissingValue;
+            if (std.mem.eql(u8, v, "auto")) {
+                cfg.workers = 0;
+            } else {
+                cfg.workers = std.fmt.parseInt(usize, v, 10) catch
+                    return error.BadWorkers;
+                if (cfg.workers > max_workers) return error.BadWorkers;
+            }
         } else if (std.mem.eql(u8, arg, "--snapshot-secs")) {
             const v = args.next() orelse return error.MissingValue;
             cfg.snapshot_secs = std.fmt.parseInt(u64, v, 10) catch return error.BadSnapshotSecs;
@@ -201,7 +228,18 @@ pub fn main(init: std.process.Init) !void {
     }
     defer if (lsm_opened) |l| l.close();
 
-    var store = Store.init(allocator, cfg.node, &wal, lsm_opened);
+    const cpu_count = std.Thread.getCpuCount() catch 1;
+    const workers = if (cfg.workers == 0)
+        @min(cpu_count, max_workers)
+    else
+        cfg.workers;
+    std.debug.print("beat-zig: workers {d} ({s}, {d} CPUs)\n", .{
+        workers,
+        if (workers == 1) "single-core" else "multi-core",
+        cpu_count,
+    });
+
+    var store = try Store.initShards(allocator, cfg.node, &wal, lsm_opened, workers);
     defer store.deinit();
 
     // Recovery order: snapshot, then LSM warm-up, then WAL replay
@@ -342,7 +380,28 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    if (!cfg.no_uring and !cfg.threaded and !cfg.epoll) {
+    if (cfg.threaded) {
+        std.debug.print("net: threaded std.Io path active (explicit --threaded)\n", .{});
+        try net_mod.serve(io, &store, &sup, cfg.port, allocator);
+        return;
+    }
+
+    if (workers > 1) {
+        event_loop_mod.serveMulti(allocator, &store, cfg.port, workers) catch |err| {
+            // Setup failure (e.g. SO_REUSEPORT unavailable) happens
+            // before any reactor starts: fall back to the exact
+            // single-core path. The store keeps its shards; the
+            // single loop executes against them under shard mutexes.
+            std.debug.print(
+                "beat-zig: multi-core setup failed ({}); falling back to single-core epoll\n",
+                .{err},
+            );
+            try event_loop_mod.serve(allocator, &store, cfg.port);
+        };
+        return;
+    }
+
+    if (!cfg.no_uring and !cfg.epoll) {
         if (uring_mod.UringServer.init(allocator, &store, cfg.port)) |us_val| {
             var us = us_val;
             const run_res = us.run(cfg.port);
@@ -355,12 +414,6 @@ pub fn main(init: std.process.Init) !void {
         } else |err| {
             std.debug.print("beat-zig: io_uring unavailable ({}); falling back to epoll event loop\n", .{err});
         }
-    }
-
-    if (cfg.threaded) {
-        std.debug.print("net: threaded std.Io path active (explicit --threaded)\n", .{});
-        try net_mod.serve(io, &store, &sup, cfg.port, allocator);
-        return;
     }
 
     try event_loop_mod.serve(allocator, &store, cfg.port);

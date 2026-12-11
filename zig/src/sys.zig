@@ -121,6 +121,39 @@ pub fn setTcpNoDelay(fd: fd_t) void {
     );
 }
 
+/// SO_REUSEPORT: every reactor binds its own listen socket on the
+/// same port and the kernel load-balances accepts across them.
+/// Returns error if the option is unavailable, so the caller can
+/// fall back to the single-core path exactly as before.
+pub fn setReusePort(fd: fd_t) !void {
+    const one: c_int = 1;
+    _ = try checked(linux.setsockopt(
+        fd,
+        posix.SOL.SOCKET,
+        posix.SO.REUSEPORT,
+        @ptrCast(&one),
+        @sizeOf(c_int),
+    ));
+}
+
+/// Nonblocking eventfd for cross-reactor wakeups (batched: senders
+/// write only on a false->true flag transition, see event_loop).
+pub fn eventfd() !fd_t {
+    const EFD_NONBLOCK: u32 = 0o4000;
+    const EFD_CLOEXEC: u32 = 0o2000000;
+    return @intCast(try checked(linux.eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)));
+}
+
+pub fn eventfdSignal(fd: fd_t) void {
+    const one: u64 = 1;
+    _ = linux.write(fd, @ptrCast(&one), 8);
+}
+
+pub fn eventfdDrain(fd: fd_t) void {
+    var buf: u64 = 0;
+    _ = linux.read(fd, @ptrCast(&buf), 8);
+}
+
 pub const EpollEvent = linux.epoll_event;
 pub const EPOLL = linux.EPOLL;
 pub const MSG = linux.MSG;
