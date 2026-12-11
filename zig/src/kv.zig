@@ -132,9 +132,13 @@ pub const Store = struct {
         try self.putValueLocked(key, value);
         self.removeCounterLocked(key); // SET wins over a previous counter
         if (self.lsm) |l| try l.put(key, value);
-        var buf: [max_token_len * 2 + 8]u8 = undefined;
-        const payload = try std.fmt.bufPrint(&buf, "SET {s} {s}", .{ key, value });
-        self.replicateLocked(payload);
+        // Formatting the replication payload when no peer is
+        // configured is pure waste on every mutation.
+        if (self.replicate_fn != null) {
+            var buf: [max_token_len * 2 + 8]u8 = undefined;
+            const payload = try std.fmt.bufPrint(&buf, "SET {s} {s}", .{ key, value });
+            self.replicateLocked(payload);
+        }
     }
 
     /// Returns true when a key was actually deleted.
@@ -148,9 +152,11 @@ pub const Store = struct {
         self.removeCounterLocked(key);
         self.removeSetLocked(key);
         if (self.lsm) |l| try l.delete(key);
-        var buf: [max_token_len + 8]u8 = undefined;
-        const payload = try std.fmt.bufPrint(&buf, "DEL {s}", .{key});
-        self.replicateLocked(payload);
+        if (self.replicate_fn != null) {
+            var buf: [max_token_len + 8]u8 = undefined;
+            const payload = try std.fmt.bufPrint(&buf, "DEL {s}", .{key});
+            self.replicateLocked(payload);
+        }
         return true;
     }
 
@@ -170,19 +176,18 @@ pub const Store = struct {
             gop.key_ptr.* = try self.allocator.dupe(u8, key);
             gop.value_ptr.* = crdt.GCounter.init(self.allocator);
         }
-        try gop.value_ptr.increment(node, delta);
+        const node_value = try gop.value_ptr.increment(node, delta);
         const total = gop.value_ptr.total();
         // WAL + replication carry the ABSOLUTE per-node value so a
         // replayed or duplicated record merges idempotently (max).
-        const node_value = gop.value_ptr.getEntry(node);
         if (is_local) {
             if (self.wal) |w| try w.appendIncr(key, node, node_value);
         }
         // Mirror into the plain value map so GET works.
         var num_buf: [32]u8 = undefined;
-        const num = try std.fmt.bufPrint(&num_buf, "{d}", .{total});
+        const num = wal_mod.Wal.formatI64(&num_buf, total);
         try self.putValueLocked(key, num);
-        if (is_local) {
+        if (is_local and self.replicate_fn != null) {
             var buf: [max_token_len + 64]u8 = undefined;
             const payload = try std.fmt.bufPrint(&buf, "INCR {s} {s} {d}", .{ key, node, node_value });
             self.replicateLocked(payload);
@@ -209,7 +214,13 @@ pub const Store = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         const seq = self.tag_seq.fetchAdd(1, .monotonic);
-        const tag = try std.fmt.bufPrint(tag_buf, "{s}:{d}", .{ self.node_id, seq });
+        @memcpy(tag_buf[0..self.node_id.len], self.node_id);
+        tag_buf[self.node_id.len] = ':';
+        const seq_text = wal_mod.Wal.formatI64(
+            tag_buf[self.node_id.len + 1 ..],
+            @intCast(seq),
+        );
+        const tag = tag_buf[0 .. self.node_id.len + 1 + seq_text.len];
         if (self.wal) |w| try w.appendAddSet(key, member, tag);
         const gop = try self.sets.getOrPut(key);
         if (!gop.found_existing) {
@@ -217,9 +228,11 @@ pub const Store = struct {
             gop.value_ptr.* = crdt.OrSet.init(self.allocator);
         }
         try gop.value_ptr.add(member, tag);
-        var buf: [max_token_len * 2 + 64]u8 = undefined;
-        const payload = try std.fmt.bufPrint(&buf, "ADDSET {s} {s} {s}", .{ key, member, tag });
-        self.replicateLocked(payload);
+        if (self.replicate_fn != null) {
+            var buf: [max_token_len * 2 + 64]u8 = undefined;
+            const payload = try std.fmt.bufPrint(&buf, "ADDSET {s} {s} {s}", .{ key, member, tag });
+            self.replicateLocked(payload);
+        }
         return tag;
     }
 
@@ -432,13 +445,7 @@ pub const Store = struct {
                 return .replied;
             }
             const deleted = try self.del(args[0]);
-            var buf: [8]u8 = undefined;
-            const reply = try std.fmt.bufPrint(
-                &buf,
-                ":{d}\n",
-                .{@intFromBool(deleted)},
-            );
-            try out.appendSlice(allocator, reply);
+            try out.appendSlice(allocator, if (deleted) ":1\n" else ":0\n");
             return .replied;
         }
         if (std.mem.eql(u8, cmd, "INCR")) {
@@ -452,8 +459,10 @@ pub const Store = struct {
             }
             const total = try self.incr(args[0]);
             var buf: [32]u8 = undefined;
-            const reply = try std.fmt.bufPrint(&buf, ":{d}\n", .{total});
-            try out.appendSlice(allocator, reply);
+            buf[0] = ':';
+            const num = wal_mod.Wal.formatI64(buf[1..], total);
+            try out.appendSlice(allocator, buf[0 .. 1 + num.len]);
+            try out.append(allocator, '\n');
             return .replied;
         }
         if (std.mem.eql(u8, cmd, "ADDSET")) {
@@ -489,13 +498,7 @@ pub const Store = struct {
                 return .replied;
             }
             const present = self.hasSet(args[0], args[1]);
-            var buf: [8]u8 = undefined;
-            const reply = try std.fmt.bufPrint(
-                &buf,
-                ":{d}\n",
-                .{@intFromBool(present)},
-            );
-            try out.appendSlice(allocator, reply);
+            try out.appendSlice(allocator, if (present) ":1\n" else ":0\n");
             return .replied;
         }
 

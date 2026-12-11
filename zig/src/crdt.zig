@@ -29,7 +29,10 @@ pub const GCounter = struct {
         self.entries.deinit();
     }
 
-    pub fn increment(self: *GCounter, node_id: []const u8, delta: i64) !void {
+    /// Increment and return this node's new entry value, so callers
+    /// that need it for the WAL/replication do not hash the node id
+    /// a second time through getEntry.
+    pub fn increment(self: *GCounter, node_id: []const u8, delta: i64) !i64 {
         const gop = try self.entries.getOrPut(node_id);
         if (!gop.found_existing) {
             gop.key_ptr.* = try self.allocator.dupe(u8, node_id);
@@ -37,6 +40,7 @@ pub const GCounter = struct {
         }
         gop.value_ptr.* += delta;
         self.cached_total += delta;
+        return gop.value_ptr.*;
     }
 
     /// Idempotent set: the entry becomes max(current, value). This is
@@ -301,10 +305,10 @@ test "gcounter: concurrent increments merge correctly" {
     var b = GCounter.init(alloc);
     defer b.deinit();
 
-    try a.increment("node-a", 5);
-    try a.increment("node-a", 3);
-    try b.increment("node-b", 7);
-    try b.increment("node-a", 2); // b saw an older value of node-a
+    _ = try a.increment("node-a", 5);
+    _ = try a.increment("node-a", 3);
+    _ = try b.increment("node-b", 7);
+    _ = try b.increment("node-a", 2); // b saw an older value of node-a
 
     try a.merge(&b);
     try b.merge(&a);
@@ -320,8 +324,8 @@ test "gcounter: serialize round trip" {
     const alloc = testing.allocator;
     var a = GCounter.init(alloc);
     defer a.deinit();
-    try a.increment("n1", 4);
-    try a.increment("n2", 9);
+    _ = try a.increment("n1", 4);
+    _ = try a.increment("n2", 9);
     const text = try a.serialize(alloc);
     defer alloc.free(text);
     var b = try GCounter.deserialize(alloc, text);

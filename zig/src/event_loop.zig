@@ -39,8 +39,20 @@ const max_pooled_conns = 8192;
 const Conn = struct {
     fd: sys.fd_t = -1,
     in_buf: std.ArrayList(u8) = .empty,
+    /// Consumed prefix of in_buf. Lines are executed in place and
+    /// the offset advances; the buffer is compacted only when the
+    /// offset grows large, instead of memmoving the remainder after
+    /// every command.
+    in_off: usize = 0,
     out_buf: std.ArrayList(u8) = .empty,
     out_off: usize = 0,
+    /// Epoll interest mask currently registered with the kernel.
+    /// updateInterest skips the epoll_ctl syscall when the desired
+    /// mask is unchanged (the common case: a reply that sends in
+    /// full leaves interest at IN|RDHUP).
+    interest: u32 = 0,
+    /// Index into EpollServer.conns for O(1) swap-removal.
+    list_idx: usize = 0,
     close_after_send: bool = false,
     read_paused: bool = false,
     queued: bool = false,
@@ -50,8 +62,10 @@ const Conn = struct {
     fn reset(self: *Conn, fd: sys.fd_t) void {
         self.fd = fd;
         self.in_buf.clearRetainingCapacity();
+        self.in_off = 0;
         self.out_buf.clearRetainingCapacity();
         self.out_off = 0;
+        self.interest = 0;
         self.close_after_send = false;
         self.read_paused = false;
         self.queued = false;
@@ -69,13 +83,15 @@ pub const EpollServer = struct {
     store: *Store,
     epoll_fd: sys.fd_t,
     listen_fd: sys.fd_t,
-    conns: std.AutoHashMap(sys.fd_t, *Conn),
+    /// Live connections. Only iterated at deinit and swap-removed
+    /// on close, so an array beats a hash map here: no hashing on
+    /// accept/close and less memory per connection.
+    conns: std.ArrayList(*Conn) = .empty,
     pool: std.ArrayList(*Conn) = .empty,
     ready: std.ArrayList(*Conn) = .empty,
     ready_head: usize = 0,
     dirty: std.ArrayList(*Conn) = .empty,
     dead: std.ArrayList(*Conn) = .empty,
-    scratch: [16 * 1024]u8 = undefined,
     crashes: std.atomic.Value(u64) = .init(0),
 
     pub fn init(allocator: std.mem.Allocator, store: *Store, port: u16) !EpollServer {
@@ -108,19 +124,17 @@ pub const EpollServer = struct {
             .store = store,
             .epoll_fd = epoll_fd,
             .listen_fd = listen_fd,
-            .conns = std.AutoHashMap(sys.fd_t, *Conn).init(allocator),
         };
     }
 
     pub fn deinit(self: *EpollServer) void {
-        var it = self.conns.valueIterator();
-        while (it.next()) |conn| {
-            sys.close(conn.*.fd);
-            conn.*.in_buf.deinit(self.allocator);
-            conn.*.out_buf.deinit(self.allocator);
-            self.allocator.destroy(conn.*);
+        for (self.conns.items) |conn| {
+            sys.close(conn.fd);
+            conn.in_buf.deinit(self.allocator);
+            conn.out_buf.deinit(self.allocator);
+            self.allocator.destroy(conn);
         }
-        self.conns.deinit();
+        self.conns.deinit(self.allocator);
         for (self.pool.items) |conn| {
             conn.in_buf.deinit(self.allocator);
             conn.out_buf.deinit(self.allocator);
@@ -159,8 +173,10 @@ pub const EpollServer = struct {
         std.valgrind.memcheck.makeMemUndefined(conn.out_buf.allocatedSlice());
         conn.fd = -1;
         conn.in_buf.clearRetainingCapacity();
+        conn.in_off = 0;
         conn.out_buf.clearRetainingCapacity();
         conn.out_off = 0;
+        conn.interest = 0;
         conn.close_after_send = false;
         conn.read_paused = false;
         conn.queued = false;
@@ -182,7 +198,12 @@ pub const EpollServer = struct {
     fn markDead(self: *EpollServer, conn: *Conn) void {
         if (conn.dead) return;
         conn.dead = true;
-        _ = self.conns.remove(conn.fd);
+        // Swap-remove from the live list in O(1).
+        const last = self.conns.pop().?;
+        if (last != conn) {
+            self.conns.items[conn.list_idx] = last;
+            last.list_idx = conn.list_idx;
+        }
         sys.epollCtl(self.epoll_fd, sys.EPOLL.CTL_DEL, conn.fd, null) catch {};
         sys.close(conn.fd);
         self.dead.append(self.allocator, conn) catch {
@@ -220,6 +241,7 @@ pub const EpollServer = struct {
             events |= sys.EPOLL.IN;
         }
         if (conn.pendingOut() > 0) events |= sys.EPOLL.OUT;
+        if (events == conn.interest) return;
         var event = sys.EpollEvent{
             .events = events,
             .data = .{ .ptr = @intFromPtr(conn) },
@@ -231,7 +253,9 @@ pub const EpollServer = struct {
             &event,
         ) catch {
             self.markDead(conn);
+            return;
         };
+        conn.interest = events;
     }
 
     fn acceptReady(self: *EpollServer) void {
@@ -250,7 +274,8 @@ pub const EpollServer = struct {
                 sys.close(fd);
                 continue;
             };
-            self.conns.put(fd, conn) catch {
+            conn.list_idx = self.conns.items.len;
+            self.conns.append(self.allocator, conn) catch {
                 sys.close(fd);
                 self.recycleConn(conn);
                 continue;
@@ -261,7 +286,9 @@ pub const EpollServer = struct {
             };
             sys.epollCtl(self.epoll_fd, sys.EPOLL.CTL_ADD, fd, &event) catch {
                 self.markDead(conn);
+                continue;
             };
+            conn.interest = event.events;
         }
     }
 
@@ -270,13 +297,20 @@ pub const EpollServer = struct {
     /// requeues the connection at the tail of the ready queue.
     fn processConn(self: *EpollServer, conn: *Conn) usize {
         var commands: usize = 0;
+        // Level-triggered epoll re-notifies while data remains, so
+        // one recv per visit is enough unless it filled the whole
+        // spare capacity (more may already be queued). The old loop
+        // recv'd again after every command and always collected a
+        // WouldBlock, because the client waits for the reply: one
+        // wasted syscall per request.
+        var may_recv = true;
         while (commands < max_commands_per_conn_round) {
             if (conn.dead or conn.close_after_send) break;
 
-            if (simd_mod.indexOfNewline(conn.in_buf.items)) |nl| {
-                const line = conn.in_buf.items[0..nl];
-                const result = blk: {
-                    break :blk self.store.executeInto(line, &conn.out_buf) catch |err| {
+            const buffered = conn.in_buf.items[conn.in_off..];
+            if (simd_mod.indexOfNewline(buffered)) |nl| {
+                const line = buffered[0..nl];
+                const result = blk: { break :blk self.store.executeInto(line, &conn.out_buf) catch |err| {
                     if (err == error.ActorCrashed) {
                         _ = self.crashes.fetchAdd(1, .monotonic);
                         std.debug.print(
@@ -294,15 +328,20 @@ pub const EpollServer = struct {
                         return commands;
                     };
                     break :blk kv_mod.Store.ExecuteResult.replied;
-                    };
                 };
-                const rest_len = conn.in_buf.items.len - (nl + 1);
-                std.mem.copyForwards(
-                    u8,
-                    conn.in_buf.items[0..rest_len],
-                    conn.in_buf.items[nl + 1 ..],
-                );
-                conn.in_buf.shrinkRetainingCapacity(rest_len);
+                };
+                // Advance the consumption offset; compact only when
+                // the dead prefix is large or the buffer drained.
+                conn.in_off += nl + 1;
+                if (conn.in_off == conn.in_buf.items.len) {
+                    conn.in_buf.clearRetainingCapacity();
+                    conn.in_off = 0;
+                } else if (conn.in_off >= 4096) {
+                    const rest = conn.in_buf.items[conn.in_off..];
+                    std.mem.copyForwards(u8, conn.in_buf.items[0..rest.len], rest);
+                    conn.in_buf.shrinkRetainingCapacity(rest.len);
+                    conn.in_off = 0;
+                }
                 commands += 1;
                 self.markDirty(conn);
                 if (result == .quit) {
@@ -313,7 +352,7 @@ pub const EpollServer = struct {
                 continue;
             }
 
-            if (conn.in_buf.items.len > max_line_len) {
+            if (buffered.len > max_line_len) {
                 conn.out_buf.appendSlice(
                     self.allocator,
                     "-ERR line too long\n",
@@ -322,14 +361,23 @@ pub const EpollServer = struct {
                     return commands;
                 };
                 conn.in_buf.clearRetainingCapacity();
+                conn.in_off = 0;
                 conn.close_after_send = true;
                 self.markDirty(conn);
                 self.updateInterest(conn);
                 break;
             }
 
-            if (conn.read_paused) break;
-            const n = sys.recv(conn.fd, &self.scratch, 0) catch |err| {
+            if (conn.read_paused or !may_recv) break;
+            // Recv directly into the connection buffer's spare
+            // capacity: no scratch copy, and the capacity is pooled
+            // with the connection.
+            conn.in_buf.ensureUnusedCapacity(self.allocator, 256) catch {
+                self.markDead(conn);
+                return commands;
+            };
+            const spare = conn.in_buf.allocatedSlice()[conn.in_buf.items.len..];
+            const n = sys.recv(conn.fd, spare, 0) catch |err| {
                 if (err == error.WouldBlock) break;
                 self.markDead(conn);
                 return commands;
@@ -338,16 +386,9 @@ pub const EpollServer = struct {
                 self.markDead(conn);
                 return commands;
             }
-            conn.in_buf.appendSlice(
-                self.allocator,
-                self.scratch[0..n],
-            ) catch {
-                self.markDead(conn);
-                return commands;
-            };
-            // Loop to extract complete lines. If this was a partial
-            // line, the next iteration finds no newline and recv()
-            // returns WouldBlock, ending this visit.
+            conn.in_buf.items.len += n;
+            may_recv = n == spare.len;
+            // Loop to extract complete lines.
         }
 
         if (!conn.dead and conn.pendingOut() > read_pause_bytes and
@@ -360,7 +401,7 @@ pub const EpollServer = struct {
     }
 
     fn hasBufferedLine(conn: *const Conn) bool {
-        return simd_mod.indexOfNewline(conn.in_buf.items) != null;
+        return simd_mod.indexOfNewline(conn.in_buf.items[conn.in_off..]) != null;
     }
 
     fn processReady(self: *EpollServer) !void {
@@ -418,7 +459,7 @@ pub const EpollServer = struct {
                     pending.len,
                     max_send_per_conn_round - sent_total,
                 )];
-                const sent = sys.send(conn.fd, chunk, 0) catch |err| {
+                const sent = sys.send(conn.fd, chunk, sys.MSG.NOSIGNAL) catch |err| {
                     if (err == error.WouldBlock) break;
                     self.markDead(conn);
                     break;

@@ -231,3 +231,20 @@ listening on 0.0.0.0:5555
   per fiber). Docs pages at ziglang.org returned 403 to the fetcher;
   APIs were read from the installed 0.17.1 stdlib source.
 - Tests: 31/31 unit, smoke all pass. Bench: see README before/after.
+
+## 2026-12-11 optimization pass 2 (own review; AI Studio not used)
+
+- Epoll loop: consumption offset instead of memmoving the input
+  remainder after every command; recv directly into the pooled
+  connection buffer, once per visit (level-triggered re-notifies);
+  epoll interest cached so unchanged masks skip epoll_ctl;
+  connections in an array with swap-removal instead of a hash map.
+- Mutex: waiter count, so uncontended unlock pays no futex WAKE
+  syscall. WAL/kv: manual record/reply formatting instead of
+  std.fmt; replication payloads formatted only when a peer exists.
+- Verified: 28 passed / 3 skipped unit tests (LSM/QUIC/DPDK libs
+  absent after VM replacement), smoke all pass. Pipelined mixed
+  workload, single connection: ~0.17M -> ~3.6-4.8M ops/s locally
+  (the old per-command memmove dominated). The compare harness
+  does not pipeline and is client-bound locally, so its numbers
+  barely move; CI ramp is the comparison that counts.

@@ -59,9 +59,45 @@ pub const Wal = struct {
 
     fn checksumHex(payload: []const u8) [16]u8 {
         const h = simd.hashBytes(payload);
+        const hex = "0123456789abcdef";
         var out: [16]u8 = undefined;
-        _ = std.fmt.bufPrint(&out, "{x:0>16}", .{h}) catch unreachable;
+        for (0..8) |i| {
+            const byte: u8 = @truncate(h >> @intCast(56 - 8 * i));
+            out[i * 2] = hex[byte >> 4];
+            out[i * 2 + 1] = hex[byte & 0x0f];
+        }
         return out;
+    }
+
+    /// Format a signed decimal into `buf`, returning the slice used.
+    /// Manual formatting keeps std.fmt off the mutation hot path.
+    pub fn formatI64(buf: []u8, value: i64) []u8 {
+        var tmp: [20]u8 = undefined;
+        var n: u64 = if (value < 0) @as(u64, @intCast(-(value + 1))) + 1 else @intCast(value);
+        var i: usize = tmp.len;
+        while (true) {
+            i -= 1;
+            tmp[i] = @intCast('0' + n % 10);
+            n /= 10;
+            if (n == 0) break;
+        }
+        var len: usize = 0;
+        if (value < 0) {
+            buf[0] = '-';
+            len = 1;
+        }
+        const digits = tmp[i..];
+        @memcpy(buf[len..][0..digits.len], digits);
+        return buf[0 .. len + digits.len];
+    }
+
+    fn joinParts(buf: []u8, parts: []const []const u8) []u8 {
+        var len: usize = 0;
+        for (parts) |part| {
+            @memcpy(buf[len..][0..part.len], part);
+            len += part.len;
+        }
+        return buf[0..len];
     }
 
     /// Buffer one already-formatted record payload (without checksum).
@@ -93,6 +129,12 @@ pub const Wal = struct {
     /// thresholds above forced it), bounding power-loss exposure to the
     /// documented interval rather than paying a sync per mutation.
     pub fn flushForReplies(self: *Wal) !void {
+        // Fast path: nothing buffered and nothing awaiting fdatasync.
+        // The serving loop calls this after every batch, including
+        // read-only batches; the unlocked reads mirror hasUnsynced.
+        // A concurrent append (gossip thread) flushes its own record
+        // before acknowledging it, so no reply depends on this check.
+        if (self.pending.items.len == 0 and self.unsynced_records == 0) return;
         self.mutex.lock();
         defer self.mutex.unlock();
         if (self.pending.items.len > 0) {
@@ -105,6 +147,7 @@ pub const Wal = struct {
     }
 
     pub fn syncIfDue(self: *Wal) !void {
+        if (!self.hasUnsynced()) return;
         self.mutex.lock();
         defer self.mutex.unlock();
         try self.syncIfDueLocked();
@@ -156,34 +199,24 @@ pub const Wal = struct {
 
     pub fn appendSet(self: *Wal, key: []const u8, value: []const u8) !void {
         var buf: [600]u8 = undefined;
-        const text = try std.fmt.bufPrint(&buf, "SET {s} {s}", .{ key, value });
-        try self.append(text);
+        try self.append(joinParts(&buf, &.{ "SET ", key, " ", value }));
     }
 
     pub fn appendDel(self: *Wal, key: []const u8) !void {
         var buf: [320]u8 = undefined;
-        const text = try std.fmt.bufPrint(&buf, "DEL {s}", .{key});
-        try self.append(text);
+        try self.append(joinParts(&buf, &.{ "DEL ", key }));
     }
 
     pub fn appendIncr(self: *Wal, key: []const u8, node: []const u8, absolute: i64) !void {
         var buf: [640]u8 = undefined;
-        const text = try std.fmt.bufPrint(
-            &buf,
-            "INCR {s} {s} {d}",
-            .{ key, node, absolute },
-        );
-        try self.append(text);
+        var num_buf: [24]u8 = undefined;
+        const num = formatI64(&num_buf, absolute);
+        try self.append(joinParts(&buf, &.{ "INCR ", key, " ", node, " ", num }));
     }
 
     pub fn appendAddSet(self: *Wal, key: []const u8, member: []const u8, tag: []const u8) !void {
         var buf: [960]u8 = undefined;
-        const text = try std.fmt.bufPrint(
-            &buf,
-            "ADDSET {s} {s} {s}",
-            .{ key, member, tag },
-        );
-        try self.append(text);
+        try self.append(joinParts(&buf, &.{ "ADDSET ", key, " ", member, " ", tag }));
     }
 
     /// Replay the whole file. `apply` is called for every valid record

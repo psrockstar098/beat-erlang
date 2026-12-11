@@ -123,6 +123,7 @@ pub fn setTcpNoDelay(fd: fd_t) void {
 
 pub const EpollEvent = linux.epoll_event;
 pub const EPOLL = linux.EPOLL;
+pub const MSG = linux.MSG;
 
 pub fn epollCreate() !fd_t {
     return @intCast(try checked(linux.epoll_create1(EPOLL.CLOEXEC)));
@@ -208,25 +209,31 @@ pub fn dupeZ(allocator: std.mem.Allocator, text: []const u8) ![:0]u8 {
 /// CORRECTNESS NOTE (lost-wake trap): a waiter can be asleep inside
 /// futex WAIT while the state is 1 — it went to sleep when the state
 /// was 2, another thread woke, acquired (0 -> 1), and now holds the
-/// lock while this waiter still sleeps. So `unlock` CANNOT skip the
-/// wake when the previous state was 1: it wakes whenever the previous
-/// state was non-zero. That costs one futex WAKE syscall per unlock
-/// (a no-op when nobody waits), which is the price of correctness
-/// here. A wake-free fast path would need a waiter count, which this
-/// v1 deliberately avoids.
+/// lock while this waiter still sleeps. So `unlock` cannot decide
+/// from the previous state alone whether anyone is asleep. Instead
+/// slow-path lockers register in `waiters` before sleeping, and
+/// `unlock` pays the futex WAKE syscall only when that count is
+/// non-zero. The uncontended path (the single-threaded event loop
+/// taking the store/WAL locks per request) is then two atomics and
+/// no syscall. A wake that lands before the waiter actually sleeps
+/// is not lost: the waiter either sees state 0 and acquires, or its
+/// futex WAIT on value 2 returns EAGAIN because the state changed.
 pub const Mutex = struct {
     state: std.atomic.Value(u32) = .init(0),
+    waiters: std.atomic.Value(u32) = .init(0),
 
     pub fn lock(self: *Mutex) void {
         // Fast path.
         if (self.state.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) return;
-        // Slow path: mark contended, then sleep on the futex until the
-        // state changes. The futex checks the value, so a wake that
+        // Slow path: register as a waiter first so unlock knows a
+        // wake is needed, then sleep on the futex until the state
+        // changes. The futex checks the value, so a wake that
         // arrives before we sleep is not lost.
+        _ = self.waiters.fetchAdd(1, .monotonic);
         while (true) {
-            if (self.state.load(.monotonic) == 0) {
-                if (self.state.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) return;
-                continue;
+            if (self.state.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) {
+                _ = self.waiters.fetchSub(1, .monotonic);
+                return;
             }
             _ = self.state.cmpxchgStrong(1, 2, .monotonic, .monotonic);
             _ = linux.futex_4arg(@ptrCast(&self.state), .{ .cmd = .WAIT, .private = true }, 2, null);
@@ -234,10 +241,11 @@ pub const Mutex = struct {
     }
 
     pub fn unlock(self: *Mutex) void {
-        const prev = self.state.swap(0, .release);
-        // See the note above: a waiter may be asleep even when the
-        // previous state was 1, so wake on any non-zero previous state.
-        if (prev != 0) {
+        _ = self.state.swap(0, .release);
+        // Wake only when a slow-path locker is registered. See the
+        // note above: the waiter count, not the previous state, is
+        // what makes skipping the syscall safe.
+        if (self.waiters.load(.monotonic) != 0) {
             _ = linux.futex_3arg(@ptrCast(&self.state), .{ .cmd = .WAKE, .private = true }, 1);
         }
     }
