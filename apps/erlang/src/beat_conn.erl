@@ -26,7 +26,10 @@ handle_call(_Req, _From, S) -> {reply, ok, S}.
 %% do we touch socket options (avoids the controlling-process race).
 handle_cast(go, #state{socket = Socket, transport = Transport} = S) ->
     ok = setopts(Transport, Socket, [{active, once}]),
-    {noreply, S};
+    %% Hibernate while waiting for the next line: shrinks the heap
+    %% to minimum, which is what makes tens of thousands of mostly
+    %% idle connection processes affordable.
+    {noreply, S, hibernate};
 handle_cast(_Msg, S) -> {noreply, S}.
 
 handle_info({tcp, Socket, Data}, #state{socket = Socket} = S) ->
@@ -64,11 +67,11 @@ handle_line(Data, #state{socket = Socket, transport = Transport} = S) ->
         {reply, Reply} ->
             ok = Transport:send(Socket, <<Reply/binary, "\n">>),
             ok = setopts(Transport, Socket, [{active, once}]),
-            {noreply, S};
+            {noreply, S, hibernate};
         {error, Msg} ->
             ok = Transport:send(Socket, <<"-ERR ", Msg/binary, "\n">>),
             ok = setopts(Transport, Socket, [{active, once}]),
-            {noreply, S}
+            {noreply, S, hibernate}
     end.
 
 %% {packet, line} delivers the line WITH its terminator.
@@ -110,8 +113,13 @@ parse(Line) ->
 
 %% Keys/values: single tokens, printable ASCII, max 256 bytes.
 valid_token(T) when byte_size(T) >= 1, byte_size(T) =< 256 ->
-    lists:all(fun(B) -> B >= 32 andalso B =< 126 end, binary_to_list(T));
+    valid_bytes(T);
 valid_token(_) -> false.
+
+valid_bytes(<<>>) -> true;
+valid_bytes(<<B, Rest/binary>>) when B >= 32, B =< 126 ->
+    valid_bytes(Rest);
+valid_bytes(_) -> false.
 
 check_token(T) ->
     case valid_token(T) of

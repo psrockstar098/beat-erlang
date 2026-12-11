@@ -14,7 +14,9 @@
 -export([start_link/3]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
--define(ACCEPTORS, 4).
+%% Ranch-style acceptor pool: enough acceptors that connect
+%% bursts never serialise on one process (ranch defaults to 10).
+-define(ACCEPTORS, max(10, min(64, erlang:system_info(schedulers_online) * 4))).
 
 -record(state, {listen :: port() | ssl:sslsocket(),
                 transport :: gen_tcp | ssl,
@@ -66,7 +68,8 @@ listen(gen_tcp, Port, _DataDir) ->
                          {packet, line},
                          {active, false},
                          {reuseaddr, true},
-                         {backlog, 1024},
+                         {backlog, 4096},
+                         {buffer, 2048},
                          {nodelay, true}]);
 listen(ssl, Port, DataDir) ->
     SSLOpts = beat_tls:ssl_options(DataDir),
@@ -74,7 +77,8 @@ listen(ssl, Port, DataDir) ->
                       {packet, line},
                       {active, false},
                       {reuseaddr, true},
-                      {backlog, 1024},
+                      {backlog, 4096},
+                         {buffer, 2048},
                       {nodelay, true} | SSLOpts]).
 
 %% ------------------------------------------------------------------

@@ -1,6 +1,26 @@
-%% @doc KV store: a gen_server holding the data in ETS, with a
-%% disk_log WAL (append on every mutation, replay on start) and
-%% file-based snapshots (periodic every 60s + on demand).
+%% @doc KV store coordinator + API.
+%%
+%% Architecture (idiomatic OTP, fair-fight revision 2026-12-11):
+%%   * Reads (GET/HASSET) hit the public ETS table directly in the
+%%     caller's process — no mailbox hop. The table has
+%%     read_concurrency + write_concurrency.
+%%   * Mutations route by phash2(Key) to one of N writer shards
+%%     (beat_kv_shard), each a gen_server serialising its keys and
+%%     group-committing the WAL: one disk_log:sync per batch,
+%%     replies only after the sync. Same durability guarantee as
+%%     the Zig side (acknowledged writes survive SIGKILL; sync is
+%%     batched, not per-write).
+%%   * This coordinator process owns the ETS table, WAL
+%%     open/replay, shard startup, and snapshots. A snapshot pauses
+%%     every shard (flush + queue), dumps ETS, rotates the WAL,
+%%     then resumes the shards.
+%%
+%% The previous design funnelled every command — reads included —
+%% through this one gen_server and called disk_log:sync per
+%% mutation. At 50k connections that single mailbox was the whole
+%% story: queueing delay, 5s gen_server:call timeouts crashing
+%% connection processes, and gigabytes of queued messages. That
+%% was our code handicapping Erlang, not Erlang's ceiling.
 %%
 %% ETS layout (table beat_kv_store, key = first element):
 %%   {kv, Key}      -> Value              (SET values, binary)
@@ -14,16 +34,6 @@
 %%   {counter, Key, MergedMap}            (remote counter merge)
 %%   {addset, Key, Member, Tag}
 %%   {orset, Key, MergedAdds, MergedRemoves} (remote OR-Set merge)
-%%
-%% Durability note: disk_log:log/2 does NOT write through to the file
-%% immediately — it buffers, and the bytes only land ~2s later (proven
-%% 2026-12-11: wal.log stayed 8 bytes for ~2s after a SET that had
-%% already replied +OK, and a SIGKILL in that window lost the record).
-%% So every mutation calls disk_log:sync/1 right after log/2: sync
-%% flushes the buffer to the OS, which is what a SIGKILL of the beam
-%% needs to survive. It is NOT fsync-per-write, so this still does
-%% not claim to survive a full OS/power crash. disk_log:sync/1 also
-%% runs on snapshot and on graceful shutdown.
 -module(beat_kv).
 -behaviour(gen_server).
 -compile({no_auto_import, [get/1]}).
@@ -35,11 +45,13 @@
 -define(TABLE, beat_kv_store).
 -define(LOG, beat_wal).
 -define(SNAPSHOT_INTERVAL_MS, 60000).
+-define(DEFAULT_SHARDS, 32).
 
 -record(state, {data_dir :: string(),
                 log_file :: string(),
                 snap_file :: string(),
-                node_id :: binary()}).
+                node_id :: binary(),
+                shards :: [pid()]}).
 
 %% ------------------------------------------------------------------
 %% API
@@ -48,20 +60,42 @@
 start_link(DataDir) ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, DataDir, []).
 
-get(Key) -> gen_server:call(?MODULE, {get, Key}).
-set(Key, Value) -> gen_server:call(?MODULE, {set, Key, Value}).
-del(Key) -> gen_server:call(?MODULE, {del, Key}).
-incr(Key) -> gen_server:call(?MODULE, {incr, Key}).
-addset(Key, Member) -> gen_server:call(?MODULE, {addset, Key, Member}).
-hasset(Key, Member) -> gen_server:call(?MODULE, {hasset, Key, Member}).
+%% Reads: direct ETS in the caller, no process hop.
+get(Key) ->
+    case ets:lookup(?TABLE, {kv, Key}) of
+        [{_, Value}] -> {ok, Value};
+        [] -> not_found
+    end.
+
+hasset(Key, Member) ->
+    case ets:lookup(?TABLE, {orset, Key}) of
+        [{_, Set}] -> beat_crdt:orset_contains(Set, Member);
+        [] -> false
+    end.
+
+%% Mutations: routed to the key's writer shard. Infinity timeout:
+%% queueing is the backpressure (bounded by in-flight commands),
+%% and the 5s default only converts overload into crashed
+%% connection processes.
+set(Key, Value) -> shard_call(Key, {set, Key, Value}).
+del(Key) -> shard_call(Key, {del, Key}).
+incr(Key) -> shard_call(Key, {incr, Key}).
+addset(Key, Member) -> shard_call(Key, {addset, Key, Member}).
 
 %% Apply an op received from a peer: WAL-log it, but do NOT
 %% re-broadcast (gossip is a full mesh from the origin).
-apply_remote(Op) -> gen_server:call(?MODULE, {apply_remote, Op}).
+apply_remote(Op) -> shard_call(element(2, Op), {apply_remote, Op}).
 
-snapshot() -> gen_server:call(?MODULE, snapshot).
-dump() -> gen_server:call(?MODULE, dump).
-get_node_id() -> gen_server:call(?MODULE, get_node_id).
+snapshot() -> gen_server:call(?MODULE, snapshot, infinity).
+
+dump() -> build_dump().
+
+get_node_id() -> persistent_term:get(beat_kv_node_id).
+
+shard_call(Key, Req) ->
+    N = persistent_term:get(beat_kv_shards),
+    Shard = beat_kv_shard:name(erlang:phash2(Key, N) + 1),
+    gen_server:call(Shard, Req, infinity).
 
 %% Stable per-data-dir node id, persisted in <DataDir>/node.id.
 %% Used as the G-Counter / OR-Set replica id; it must survive
@@ -80,72 +114,33 @@ node_id(DataDir) ->
     end.
 
 %% ------------------------------------------------------------------
-%% gen_server callbacks
+%% Coordinator callbacks
 %% ------------------------------------------------------------------
 
 init(DataDir) ->
     ok = filelib:ensure_dir(filename:join(DataDir, "x")),
     NodeId = node_id(DataDir),
-    _ = ets:new(?TABLE, [named_table, public, set, {read_concurrency, true}]),
+    persistent_term:put(beat_kv_node_id, NodeId),
+    _ = ets:new(?TABLE, [named_table, public, set,
+                         {read_concurrency, true},
+                         {write_concurrency, true}]),
     LogFile = filename:join(DataDir, "wal.log"),
     SnapFile = filename:join(DataDir, "snapshot.term"),
     ok = load_snapshot(SnapFile),
     ok = open_log(LogFile),
     ok = replay_log(),
+    N = application:get_env(beat_erlang, kv_shards, ?DEFAULT_SHARDS),
+    persistent_term:put(beat_kv_shards, N),
+    Shards = [begin {ok, Pid} = beat_kv_shard:start_link(I, NodeId), Pid end
+              || I <- lists:seq(1, N)],
     erlang:send_after(?SNAPSHOT_INTERVAL_MS, self(), snapshot),
     {ok, #state{data_dir = DataDir, log_file = LogFile,
-                snap_file = SnapFile, node_id = NodeId}}.
+                snap_file = SnapFile, node_id = NodeId, shards = Shards}}.
 
-handle_call({get, Key}, _From, S) ->
-    case ets:lookup(?TABLE, {kv, Key}) of
-        [{_, Value}] -> {reply, {ok, Value}, S};
-        [] -> {reply, not_found, S}
-    end;
-handle_call({set, Key, Value}, _From, S) ->
-    ets:insert(?TABLE, {{kv, Key}, Value}),
-    ok = wal({set, Key, Value}),
-    beat_gossip:broadcast({set, Key, Value}),
-    {reply, ok, S};
-handle_call({del, Key}, _From, S) ->
-    Found = delete_key(Key),
-    case Found of
-        true ->
-            ok = wal({del, Key}),
-            beat_gossip:broadcast({del, Key}),
-            {reply, 1, S};
-        false ->
-            {reply, 0, S}
-    end;
-handle_call({incr, Key}, _From, S) ->
-    Counter = lookup_counter(Key),
-    {NewCounter, Total} = beat_crdt:gcounter_incr(Counter, S#state.node_id),
-    ets:insert(?TABLE, {{counter, Key}, NewCounter}),
-    ok = wal({incr, Key, S#state.node_id, 1}),
-    %% Replicate the FULL merged map, not a delta: gossip can
-    %% deliver the same op twice (or out of order), and the
-    %% pointwise-max merge makes a full-map op idempotent while a
-    %% delta would double-count.
-    beat_gossip:broadcast({counter, Key, NewCounter}),
-    {reply, Total, S};
-handle_call({addset, Key, Member}, _From, S) ->
-    Tag = {S#state.node_id, erlang:unique_integer([monotonic, positive])},
-    OrSet = lookup_orset(Key),
-    NewSet = beat_crdt:orset_add(OrSet, Member, Tag),
-    ets:insert(?TABLE, {{orset, Key}, NewSet}),
-    ok = wal({addset, Key, Member, Tag}),
-    beat_gossip:broadcast({addset, Key, Member, Tag}),
-    {reply, ok, S};
-handle_call({hasset, Key, Member}, _From, S) ->
-    {reply, beat_crdt:orset_contains(lookup_orset(Key), Member), S};
-handle_call({apply_remote, Op}, _From, S) ->
-    ok = apply_op(Op, true),
-    {reply, ok, S};
 handle_call(snapshot, _From, S) ->
     {reply, do_snapshot(S), S};
-handle_call(dump, _From, S) ->
-    {reply, build_dump(), S};
-handle_call(get_node_id, _From, S) ->
-    {reply, S#state.node_id, S}.
+handle_call(_Req, _From, S) ->
+    {reply, ok, S}.
 
 handle_cast(_Msg, S) -> {noreply, S}.
 
@@ -155,47 +150,50 @@ handle_info(snapshot, S) ->
     {noreply, S};
 handle_info(_Info, S) -> {noreply, S}.
 
-terminate(_Reason, _S) ->
+terminate(_Reason, #state{shards = Shards}) ->
+    %% Stop writers first (each flushes its batch on terminate),
+    %% then close the WAL they were appending to.
+    lists:foreach(fun(Pid) -> catch gen_server:stop(Pid) end, Shards),
     catch disk_log:sync(?LOG),
     catch disk_log:close(?LOG),
     ok.
 
 %% ------------------------------------------------------------------
-%% Internals
+%% Snapshot: pause writers, dump, rotate WAL, resume
 %% ------------------------------------------------------------------
 
-lookup_counter(Key) ->
-    case ets:lookup(?TABLE, {counter, Key}) of
-        [{_, Map}] -> Map;
-        [] -> beat_crdt:gcounter_new()
+do_snapshot(S) ->
+    ShardNames = [beat_kv_shard:name(I)
+                  || I <- lists:seq(1, persistent_term:get(beat_kv_shards))],
+    lists:foreach(fun(Name) -> ok = gen_server:call(Name, pause, infinity) end,
+                  ShardNames),
+    try
+        Kv = [{K, V} || {{kv, K}, V} <- ets:tab2list(?TABLE)],
+        Counters = [{K, M} || {{counter, K}, M} <- ets:tab2list(?TABLE)],
+        OrSets = [{K, St} || {{orset, K}, St} <- ets:tab2list(?TABLE)],
+        Term = #{kv => Kv, counters => Counters, orsets => OrSets},
+        Tmp = S#state.snap_file ++ ".tmp",
+        ok = file:write_file(Tmp, term_to_binary(Term)),
+        ok = file:rename(Tmp, S#state.snap_file),
+        %% Snapshot now holds everything: rotate the WAL away.
+        ok = disk_log:sync(?LOG),
+        ok = disk_log:close(?LOG),
+        _ = file:delete(S#state.log_file),
+        ok = open_log(S#state.log_file),
+        ok
+    after
+        lists:foreach(fun(Name) -> gen_server:cast(Name, resume) end, ShardNames)
     end.
 
-lookup_orset(Key) ->
-    case ets:lookup(?TABLE, {orset, Key}) of
-        [{_, Set}] -> Set;
-        [] -> beat_crdt:orset_new()
-    end.
+build_dump() ->
+    Kv = [{set, K, V} || {{kv, K}, V} <- ets:tab2list(?TABLE)],
+    Counters = [{counter, K, M} || {{counter, K}, M} <- ets:tab2list(?TABLE)],
+    OrSets = [{orset, K, A, R} || {{orset, K}, {A, R}} <- ets:tab2list(?TABLE)],
+    Kv ++ Counters ++ OrSets.
 
-%% Deletes all three types for a key. Returns true if anything existed.
-delete_key(Key) ->
-    lists:any(fun(Type) ->
-                      case ets:take(?TABLE, {Type, Key}) of
-                          [] -> false;
-                          [_] -> true
-                      end
-              end, [kv, counter, orset]).
-
-wal(Term) ->
-    case disk_log:log(?LOG, Term) of
-        ok ->
-            %% log/2 buffers (~2s flush delay, proven 2026-12-11);
-            %% sync/1 is what makes the record survive a SIGKILL.
-            case disk_log:sync(?LOG) of
-                ok -> ok;
-                {error, Reason} -> error({wal_sync_failed, Reason})
-            end;
-        {error, Reason} -> error({wal_write_failed, Reason})
-    end.
+%% ------------------------------------------------------------------
+%% WAL open / replay / snapshot load (startup only, single-threaded)
+%% ------------------------------------------------------------------
 
 open_log(LogFile) ->
     %% After an unclean shutdown (SIGKILL) the log needs repair:
@@ -211,36 +209,6 @@ open_log(LogFile) ->
         {error, Reason} -> error({wal_open_failed, Reason})
     end.
 
-%% Apply one WAL / gossip op. LogIt=true writes it to the WAL
-%% (used for gossip ops and for replay=false paths); replay passes
-%% false because the entry is already in the log.
-apply_op({set, Key, Value}, LogIt) ->
-    ets:insert(?TABLE, {{kv, Key}, Value}),
-    maybe_log(LogIt, {set, Key, Value});
-apply_op({del, Key}, LogIt) ->
-    delete_key(Key),
-    maybe_log(LogIt, {del, Key});
-apply_op({incr, Key, NodeId, Delta}, LogIt) ->
-    Counter = lookup_counter(Key),
-    New = maps:update_with(NodeId, fun(V) -> V + Delta end, Delta, Counter),
-    ets:insert(?TABLE, {{counter, Key}, New}),
-    maybe_log(LogIt, {incr, Key, NodeId, Delta});
-apply_op({counter, Key, Map}, LogIt) ->
-    Merged = beat_crdt:gcounter_merge(lookup_counter(Key), Map),
-    ets:insert(?TABLE, {{counter, Key}, Merged}),
-    maybe_log(LogIt, {counter, Key, Merged});
-apply_op({addset, Key, Member, Tag}, LogIt) ->
-    NewSet = beat_crdt:orset_add(lookup_orset(Key), Member, Tag),
-    ets:insert(?TABLE, {{orset, Key}, NewSet}),
-    maybe_log(LogIt, {addset, Key, Member, Tag});
-apply_op({orset, Key, Adds, Removes}, LogIt) ->
-    Merged = beat_crdt:orset_merge(lookup_orset(Key), {Adds, Removes}),
-    ets:insert(?TABLE, {{orset, Key}, Merged}),
-    maybe_log(LogIt, {orset, Key, element(1, Merged), element(2, Merged)}).
-
-maybe_log(true, Term) -> wal(Term);
-maybe_log(false, _Term) -> ok.
-
 replay_log() ->
     replay_chunk(start).
 
@@ -249,11 +217,42 @@ replay_chunk(Cont) ->
         eof -> ok;
         {error, Reason} -> error({wal_replay_failed, Reason});
         {NewCont, Terms} ->
-            lists:foreach(fun(T) -> apply_op(T, false) end, Terms),
+            lists:foreach(fun apply_replay/1, Terms),
             replay_chunk(NewCont);
         {NewCont, Terms, _BadBytes} ->
-            lists:foreach(fun(T) -> apply_op(T, false) end, Terms),
+            lists:foreach(fun apply_replay/1, Terms),
             replay_chunk(NewCont)
+    end.
+
+apply_replay({set, Key, Value}) ->
+    ets:insert(?TABLE, {{kv, Key}, Value});
+apply_replay({del, Key}) ->
+    lists:foreach(fun(Type) -> ets:delete(?TABLE, {Type, Key}) end,
+                  [kv, counter, orset]);
+apply_replay({incr, Key, NodeId, Delta}) ->
+    Counter = lookup_counter(Key),
+    New = maps:update_with(NodeId, fun(V) -> V + Delta end, Delta, Counter),
+    ets:insert(?TABLE, {{counter, Key}, New});
+apply_replay({counter, Key, Map}) ->
+    Merged = beat_crdt:gcounter_merge(lookup_counter(Key), Map),
+    ets:insert(?TABLE, {{counter, Key}, Merged});
+apply_replay({addset, Key, Member, Tag}) ->
+    NewSet = beat_crdt:orset_add(lookup_orset(Key), Member, Tag),
+    ets:insert(?TABLE, {{orset, Key}, NewSet});
+apply_replay({orset, Key, Adds, Removes}) ->
+    Merged = beat_crdt:orset_merge(lookup_orset(Key), {Adds, Removes}),
+    ets:insert(?TABLE, {{orset, Key}, Merged}).
+
+lookup_counter(Key) ->
+    case ets:lookup(?TABLE, {counter, Key}) of
+        [{_, Map}] -> Map;
+        [] -> beat_crdt:gcounter_new()
+    end.
+
+lookup_orset(Key) ->
+    case ets:lookup(?TABLE, {orset, Key}) of
+        [{_, Set}] -> Set;
+        [] -> beat_crdt:orset_new()
     end.
 
 load_snapshot(SnapFile) ->
@@ -267,31 +266,6 @@ load_snapshot(SnapFile) ->
         {error, enoent} -> ok;
         {error, Reason} -> error({snapshot_load_failed, Reason})
     end.
-
-build_dump() ->
-    Kv = [{set, K, V} || {{kv, K}, V} <- ets:tab2list(?TABLE)],
-    Counters = [{counter, K, M} || {{counter, K}, M} <- ets:tab2list(?TABLE)],
-    OrSets = [{orset, K, A, R} || {{orset, K}, {A, R}} <- ets:tab2list(?TABLE)],
-    Kv ++ Counters ++ OrSets.
-
-do_snapshot(S) ->
-    Kv = [{K, V} || {{kv, K}, V} <- ets:tab2list(?TABLE)],
-    Counters = [{K, M} || {{counter, K}, M} <- ets:tab2list(?TABLE)],
-    OrSets = [{K, St} || {{orset, K}, St} <- ets:tab2list(?TABLE)],
-    Term = #{kv => Kv, counters => Counters, orsets => OrSets},
-    Tmp = S#state.snap_file ++ ".tmp",
-    ok = file:write_file(Tmp, term_to_binary(Term)),
-    ok = file:rename(Tmp, S#state.snap_file),
-    %% Snapshot now holds everything: rotate the WAL away.
-    ok = disk_log:sync(?LOG),
-    ok = disk_log:close(?LOG),
-    _ = file:delete(S#state.log_file),
-    ok = open_log(S#state.log_file),
-    ok.
-
-%% ------------------------------------------------------------------
-%% Tests
-%% ------------------------------------------------------------------
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").
 

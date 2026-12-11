@@ -51,6 +51,9 @@ if [ ! -d ebin ] || [ -n "$(find src -name '*.erl' -newer ebin -print -quit 2>/d
   make >/dev/null
 fi
 
-exec erl -noshell -pa ebin \
+# VM flags a production Erlang service would run with: process and
+# port headroom for 200k+ connections (defaults 262144/65536 cap
+# the ramp before the server does), async thread pool for file IO.
+exec erl -noshell -pa ebin +P 524288 +Q 1048576 +A 64 \
   -eval 'beat_main:main(init:get_plain_arguments()).' \
   -extra "${ARGS[@]}"

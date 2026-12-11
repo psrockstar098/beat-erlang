@@ -74,10 +74,23 @@ start_link(TcpPort, DataDir, Peers) ->
 %% Fire-and-forget broadcast of a mutation op. No-op when gossip
 %% is not running (single node, no peers).
 broadcast(Op) ->
-    case whereis(?MODULE) of
-        undefined -> ok;
-        _Pid -> gen_server:cast(?MODULE, {broadcast, Op})
+    %% Peers are never removed once known, so a set-once flag is
+    %% exact: with no peers ever seen, skip the cast entirely
+    %% instead of queueing every mutation in the gossip mailbox
+    %% just to fold over an empty map.
+    case persistent_term:get(beat_gossip_has_peers, false) of
+        false -> ok;
+        true ->
+            case whereis(?MODULE) of
+                undefined -> ok;
+                _Pid -> gen_server:cast(?MODULE, {broadcast, Op})
+            end
     end.
+
+note_peers(PeerMap) when map_size(PeerMap) > 0 ->
+    persistent_term:put(beat_gossip_has_peers, true);
+note_peers(_PeerMap) ->
+    ok.
 
 members() -> gen_server:call(?MODULE, members).
 
@@ -138,6 +151,7 @@ init({TcpPort, DataDir, Peers}) ->
                                       {error, _} -> Acc
                                   end
                           end, #{}, Peers),
+    note_peers(PeerMap),
     S = #state{sock = Sock, udp_ok = UdpOk, tcp_listen = TcpListen,
                tcp_acceptor = TcpAcceptor, node_id = NodeId, tcp_port = TcpPort,
                gossip_port = GossipPort, peers = PeerMap, conns = #{},
@@ -252,6 +266,7 @@ handle_datagram({members, _FromId, Members}, _Ip, _Port, S) ->
                                                   tcp_port = TcpPort, gossip_port = GossipPort,
                                                   status = alive, missed = 0,
                                                   last_seen = erlang:monotonic_time(second)},
+                                        note_peers(#{peer => true}),
                                         Acc#state{peers = maps:put(Key, P, Acc#state.peers)}
                                 end
                         end
@@ -336,6 +351,7 @@ ack_received(S, Seq) ->
 %% Replacing the good address with the advertised one silently
 %% broke replication and hung connects on an approval card.
 note_peer(S, FromId, Ip, GossipPort) ->
+    note_peers(#{peer => true}),
     Key = {Ip, GossipPort},
     Now = erlang:monotonic_time(second),
     case maps:find(Key, S#state.peers) of

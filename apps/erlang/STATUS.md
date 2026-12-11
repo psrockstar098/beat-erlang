@@ -277,3 +277,67 @@ apps/erlang/
         beat_dist.erl  beat_main.erl
   test/ beat_protocol_test.erl  beat_gossip_test.erl
 ```
+
+## Fair-fight audit (2026-12-11, branch erlang/fair-fight)
+
+Dominic challenged whether the Erlang side was handicapped (CI:
+7.3k ops/s at 50k conns, 49k errors, failed 100k/200k). It was.
+Ranked findings, worst first:
+
+1. **Single gen_server for every command, reads included.** All
+   50k connections funnelled through one mailbox; the public ETS
+   table with read_concurrency was never read directly. Server CPU
+   sat at ~82% of ONE core locally while other schedulers idled.
+   Queueing delay then hit the 5s default `gen_server:call`
+   timeout, crashing connection processes — the 49k measure errors.
+2. **`disk_log:sync/1` per mutation** (3/8 of the mixed workload),
+   serialised through the disk_log process. The Zig side
+   group-commits; Erlang was paying a sync per write for the same
+   stated guarantee.
+3. **Gossip cast per mutation even with zero peers** — every
+   mutation queued in the gossip mailbox to fold over an empty map.
+4. **4 acceptors, backlog 1024**, default socket buffer.
+5. **No VM flags**: default process limit 262144 and port limit
+   65536 (harness already raised +Q) cap a 200k ramp; no async
+   thread pool for file IO.
+6. Minor: `valid_token` built a list per token; connection
+   processes never hibernated (~6.7KB/idle conn locally).
+
+Fixes (same spec/protocol/durability semantics):
+- GET/HASSET read ETS directly in the connection process
+  (read+write concurrency). Mutations route by `phash2(Key)` to
+  32 writer shards (`beat_kv_shard`), each serialising its keys.
+- Group commit per shard: overlay computes the batch, WAL terms
+  `alog` + ONE `disk_log:sync`, ETS applied, then replies.
+  Reply still means the record survives SIGKILL — identical
+  guarantee to Zig's write-to-kernel-before-reply. Overlay means
+  readers never see an undurable write.
+- Snapshot pauses shards (flush + queue), dumps, rotates WAL,
+  resumes. Shard crash links to the coordinator; supervisor
+  restart replays the WAL.
+- Broadcast skipped entirely until a peer has ever been seen
+  (peers are never removed, so the set-once flag is exact).
+- Acceptor pool `max(10, min(64, schedulers*4))`, backlog 4096,
+  socket buffer 2048. Connection processes hibernate between
+  lines. `run.sh`: `+P 524288 +Q 1048576 +A 64`.
+- Mutation calls use infinity timeout (queueing = backpressure,
+  bounded by in-flight commands).
+
+Verification: eunit 11/11; harness kill-test recovery 485ms data
+survived; failover key visible 1.9ms; 8x2000 concurrent INCR =
+exact 16001; SIGKILL durability of SET+INCR verified manually.
+
+Local bench (shared 4-CPU VM, fd cap 4096, client+server contend;
+identical params, mixed, pipeline 1, 5s/level):
+before 1000 conns 4,766 ops/s p50 141ms, 3000 conns 3,138 ops/s
+p50 806ms. After: 1000 conns ~10.8-13.5k ops/s, 3000 conns
+~10.8-12.8k ops/s p50 107-171ms, 0 errors. ~3x locally; the VM
+quota caps both sides, so CI 50k/100k/200k is the real test —
+branch CI does not trigger (main-only workflow), numbers land
+after merge.
+
+Genuinely Erlang's cost, not our code: ~5KB/idle connection
+(process heap/stack + port + driver buffer, after hibernate)
+vs Zig's 40B slot; per-op message copying and GC; disk_log
+process serialises syncs across shards. Expect Erlang to close
+much of the gap, not all of it.
