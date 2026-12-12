@@ -12,13 +12,20 @@
 //! * zwasm's Linker path (host imports) runs the INTERPRETER; the
 //!   JIT is only reachable for import-free modules. Actors need
 //!   host imports, so VM Zig is interpreter-backed today.
-//! * zwasm is single-threaded per PROCESS, not merely per Engine
-//!   (its include/zwasm.h "Threads" section: stores share
-//!   process-global state, e.g. the exception-unwinder table and
-//!   the interpreter dispatch table, which is lazily initialized
-//!   behind a plain bool). Per-worker Vm instances on separate
-//!   threads are therefore NOT safe with this zwasm version; VM
-//!   mode is a single host thread regardless of --workers.
+//! * Multi-worker: serveVm runs one reactor thread per worker,
+//!   each with its OWN Vm (Engine/Linker/actor pool) on
+//!   SO_REUSEPORT — Erlang-scheduler shape. Upstream zwasm
+//!   documents single-threaded-per-process (include/zwasm.h
+//!   "Threads"); the audit in docs/vm.md shows every
+//!   process-global on the interpreter+Linker path is either
+//!   read-only after a main-thread pre-warm (dispatch table),
+//!   comptime-off in ReleaseFast (dbg/trace/call-profile), or
+//!   test-only counters, and the JIT-only globals (trap/EH
+//!   registries, signal handlers) are never touched by the
+//!   Linker path. That is evidence, not an upstream guarantee:
+//!   BEAT_VM_WORKERS=1 restores the single-thread shape, and a
+//!   zwasm upgrade must re-run the audit + the multi-thread
+//!   hammer test below.
 //! * One instance per connection does not scale to 50k+ held
 //!   connections (each instance carries at least a 64 KiB linear
 //!   memory), so connections are pinned round-robin onto a bounded
@@ -76,6 +83,7 @@ pub const guest_v2 = @embedFile("vm_guest_v2");
 pub const default_actors = 16;
 pub const default_fuel: u64 = 1_000_000;
 pub const max_actors = 4096;
+pub const max_workers = 32;
 const mailbox_cap = 1024;
 /// Guest scratch buffers, sized so msg (8 KiB) + out (4 KiB) +
 /// 16 KiB stack + globals fit one 64 KiB linear-memory page.
@@ -85,6 +93,13 @@ const out_cap = 4 * 1024;
 pub const Options = struct {
     actors: usize = default_actors,
     fuel: u64 = default_fuel,
+    /// Reactor workers for serveVm: 0 = one per CPU (cap
+    /// max_workers), 1 = single host thread. Each worker owns a
+    /// full Vm (Engine + actor pool); BEAT_VM_WORKERS overrides
+    /// at serve time. Actor ids are per-worker (SELF/SPAWN/SEND
+    /// are worker-local, like node-local pids); the store, WAL
+    /// and hot-swap generation are shared.
+    workers: usize = 0,
     /// Admin commands: client HOTSWAP, client SPAWN, and the
     /// guest spawn import. Default OFF (--vm-admin enables):
     /// without it any client reaching the port could hot-swap
@@ -130,6 +145,19 @@ const Actor = struct {
     out_ptr: u32 = 0,
 };
 
+/// Hot-swap coordination across worker Vms. The worker that
+/// receives HOTSWAP swaps itself, then publishes the new
+/// generation here; every other worker swaps itself lazily at
+/// its next execute(), before handling the line — so VERSION
+/// never reports a stale module once a worker has served a
+/// post-swap command, and no worker thread ever touches
+/// another worker's Engine/actors.
+pub const SharedState = struct {
+    mutex: sys_mod.Mutex = .{},
+    generation: std.atomic.Value(u64) = .init(1),
+    embedded_v2: std.atomic.Value(bool) = .init(false),
+};
+
 pub const Vm = struct {
     allocator: std.mem.Allocator,
     store: *Store,
@@ -140,9 +168,20 @@ pub const Vm = struct {
     pool_len: usize,
     fuel: u64,
     admin: bool = false,
+    workers_opt: usize = 0,
     generation: u64 = 1,
     embedded_v2: bool = false,
     module_path: ?[]const u8,
+    /// Borrowed external module bytes (Options.module_bytes),
+    /// retained so serveVm can clone worker Vms onto the same
+    /// module. The caller keeps the bytes alive while serving.
+    module_bytes: ?[]const u8 = null,
+    /// Non-null only in multi-worker serving (serveVm wires it).
+    shared: ?*SharedState = null,
+    /// Last shared generation this worker failed to swap to;
+    /// not retried until a newer generation is published, so a
+    /// bad module file cannot spin a compile per message.
+    swap_failed_gen: u64 = 0,
     current: ?*Actor = null,
     restarts_total: u64 = 0,
     fuel_traps: u64 = 0,
@@ -169,7 +208,9 @@ pub const Vm = struct {
             .pool_len = @max(1, @min(opts.actors, max_actors)),
             .fuel = opts.fuel,
             .admin = opts.admin,
+            .workers_opt = opts.workers,
             .module_path = opts.module_path,
+            .module_bytes = opts.module_bytes,
         };
         errdefer self.engine.deinit();
         self.module = try self.engine.compile(opts.module_bytes orelse guest_v1);
@@ -336,29 +377,67 @@ pub const Vm = struct {
         self.hotswaps += 1;
     }
 
-    fn hotSwapCommand(self: *Vm, out: *std.ArrayList(u8)) !void {
+    /// Swap this worker onto `target_v2` (embedded) or a fresh
+    /// read of module_path. Caller owns generation bookkeeping;
+    /// on failure nothing changes (hotSwap compiles first).
+    fn swapTo(self: *Vm, target_v2: bool) !void {
         if (self.module_path) |path| {
-            const bytes = sys_mod.readFile(self.allocator, path, 64 * 1024 * 1024) catch |err| {
-                try out.print(self.allocator, "-ERR hotswap read failed: {}\n", .{err});
-                return;
-            };
+            const bytes = try sys_mod.readFile(self.allocator, path, 64 * 1024 * 1024);
             defer self.allocator.free(bytes);
-            self.hotSwap(bytes) catch |err| {
-                try out.print(self.allocator, "-ERR hotswap compile failed: {}\n", .{err});
-                return;
-            };
+            try self.hotSwap(bytes);
         } else {
-            // Flip the flag only after the swap succeeds, or a
-            // failed compile desyncs it from the running module
-            // and the next HOTSWAP reloads the same version.
-            const target = !self.embedded_v2;
-            self.hotSwap(if (target) guest_v2 else guest_v1) catch |err| {
-                try out.print(self.allocator, "-ERR hotswap compile failed: {}\n", .{err});
+            try self.hotSwap(if (target_v2) guest_v2 else guest_v1);
+            self.embedded_v2 = target_v2;
+        }
+    }
+
+    fn hotSwapCommand(self: *Vm, out: *std.ArrayList(u8)) !void {
+        if (self.shared) |shared| {
+            // Serialize concurrent HOTSWAPs on different workers:
+            // each toggles exactly once. Swap self first, publish
+            // only on success — a failed compile bumps nothing,
+            // so other workers never chase a broken generation.
+            shared.mutex.lock();
+            defer shared.mutex.unlock();
+            const target = !shared.embedded_v2.load(.acquire);
+            self.swapTo(target) catch |err| {
+                try out.print(self.allocator, "-ERR hotswap failed: {}\n", .{err});
                 return;
             };
-            self.embedded_v2 = target;
+            const gen = shared.generation.load(.acquire) + 1;
+            shared.embedded_v2.store(target, .release);
+            shared.generation.store(gen, .release);
+            self.generation = gen;
+            self.swap_failed_gen = 0;
+            try out.print(self.allocator, "+OK hot-swapped generation {d}\n", .{gen});
+            return;
         }
+        // Flip the flag only after the swap succeeds, or a
+        // failed compile desyncs it from the running module
+        // and the next HOTSWAP reloads the same version.
+        self.swapTo(!self.embedded_v2) catch |err| {
+            try out.print(self.allocator, "-ERR hotswap failed: {}\n", .{err});
+            return;
+        };
         try out.print(self.allocator, "+OK hot-swapped generation {d}\n", .{self.generation});
+    }
+
+    /// Multi-worker lazy hot-swap: if another worker published a
+    /// newer generation, swap this worker onto it before serving
+    /// the next line. Direct to the current target even when
+    /// several generations behind (embedded parity / file
+    /// contents are the target state, not a delta chain).
+    fn syncShared(self: *Vm) void {
+        const shared = self.shared orelse return;
+        const gen = shared.generation.load(.acquire);
+        if (gen == self.generation or gen == self.swap_failed_gen) return;
+        self.swapTo(shared.embedded_v2.load(.acquire)) catch |err| {
+            std.debug.print("vm: worker hot-swap to generation {d} failed: {}\n", .{ gen, err });
+            self.swap_failed_gen = gen;
+            return;
+        };
+        self.generation = gen;
+        self.swap_failed_gen = 0;
     }
 
     const DeliverResult = enum { replied, quit, crashed, out_of_fuel };
@@ -471,6 +550,9 @@ pub const Vm = struct {
     /// HOTSWAP is host-intercepted (VM mode only); everything else
     /// runs inside the pinned WASM actor.
     pub fn execute(self: *Vm, conn_id: u32, line: []const u8, out: *std.ArrayList(u8)) !Outcome {
+        // One atomic load in multi-worker mode; null-shared
+        // (single worker / unit tests) skips entirely.
+        self.syncShared();
         // HOTSWAP short-circuit: only a line whose first
         // non-blank byte is 'H' can trim to "HOTSWAP", so the
         // trim+eql runs for HASSET/HOTSWAP-shaped lines only,
@@ -556,19 +638,182 @@ fn validateGuestAbi(inst: *zwasm.Instance) !void {
     if (init_sig.params.len != 0 or init_sig.results.len != 0) return error.BadGuestAbi;
 }
 
-/// VM serving entry: single epoll loop (zwasm is single-threaded
-/// per process), every line executed inside a WASM actor.
+fn resolveWorkers(vm: *Vm) usize {
+    // BEAT_VM_WORKERS overrides Options.workers: the operational
+    // escape hatch back to single-thread (and the A/B knob).
+    if (std.c.getenv("BEAT_VM_WORKERS")) |raw| {
+        const text = std.mem.span(raw);
+        if (std.fmt.parseInt(usize, text, 10)) |n| {
+            return @max(1, @min(n, max_workers));
+        } else |_| {}
+    }
+    if (vm.workers_opt != 0) return @max(1, @min(vm.workers_opt, max_workers));
+    const cpus = std.Thread.getCpuCount() catch 1;
+    return @max(1, @min(cpus, max_workers));
+}
+
+/// VM serving entry. One reactor thread per worker on
+/// SO_REUSEPORT, each worker owning a full Vm (own zwasm
+/// Engine/Linker/actor pool) — the Erlang scheduler shape.
+/// The passed `vm` is worker 0; clones are built here from its
+/// options so main.zig wiring is unchanged. Store/WAL are the
+/// shared, mutex-guarded host state raw multi already uses;
+/// actor ids and mailboxes are worker-local; hot-swap
+/// generation is shared (see SharedState). workers == 1 is
+/// exactly the old single-loop path.
 pub fn serveVm(
     allocator: std.mem.Allocator,
     store: *Store,
     port: u16,
     vm: *Vm,
 ) !void {
+    const workers = resolveWorkers(vm);
     std.debug.print(
-        "net: epoll vm path active (zwasm {s}, {d} actors, fuel {d}/msg)\n",
-        .{ vm.engineKind(), vm.pool_len, vm.fuel },
+        "net: epoll vm path active (zwasm {s}, {d} worker(s), {d} actors/worker, fuel {d}/msg)\n",
+        .{ vm.engineKind(), workers, vm.pool_len, vm.fuel },
     );
-    try event_loop_mod.serveWithExecutor(allocator, store, port, vm.executor());
+    if (workers == 1) {
+        try event_loop_mod.serveWithExecutor(allocator, store, port, vm.executor());
+        return;
+    }
+
+    // Pre-warm: worker 0 was fully initialized on this thread
+    // (compile + instantiate + init() invoke), so zwasm's lazily
+    // initialized process-global dispatch table is populated and
+    // read-only before any worker thread starts. That is the
+    // one global the interpreter path reads per instruction;
+    // the rest of the audit is in docs/vm.md.
+    const shared = try allocator.create(SharedState);
+    shared.* = .{
+        .generation = .init(vm.generation),
+        .embedded_v2 = .init(vm.embedded_v2),
+    };
+    vm.shared = shared;
+
+    // Clone module bytes: external module if given, else the
+    // embedded version worker 0 currently runs. Kept alive for
+    // the whole serve (worker threads read it at init).
+    var file_bytes: ?[]u8 = null;
+    defer if (file_bytes) |b| allocator.free(b);
+    const clone_bytes: ?[]const u8 = if (vm.module_bytes) |b|
+        b
+    else if (vm.module_path) |path| blk: {
+        file_bytes = try sys_mod.readFile(allocator, path, 64 * 1024 * 1024);
+        break :blk file_bytes.?;
+    } else if (vm.embedded_v2)
+        guest_v2
+    else
+        guest_v1;
+
+    // Each extra worker builds its Vm ON ITS OWN THREAD.
+    // Load-bearing: zwasm caches the native-stack limit per
+    // Runtime from the first calling thread
+    // (runtime.zig native_stack_limit, #695) — instances
+    // instantiated on the main thread trap CallStackExhausted
+    // when first called from a worker thread whose stack sits
+    // below the main thread's limit. Measured: exactly that
+    // trap storm before this shape. Same rule for restarts,
+    // spawns and hot-swaps: they already run on the owning
+    // worker thread, so their fresh instances cache correctly.
+    const cfgs = try allocator.alloc(WorkerCfg, workers - 1);
+    for (cfgs, 1..) |*cfg, i| {
+        cfg.* = .{
+            .allocator = allocator,
+            .store = store,
+            .port = port,
+            .worker_id = @intCast(i),
+            .shared = shared,
+            .actors = vm.pool_len,
+            .fuel = vm.fuel,
+            .admin = vm.admin,
+            .module_bytes = clone_bytes,
+            .module_path = vm.module_path,
+            .generation = vm.generation,
+            .embedded_v2 = vm.embedded_v2,
+        };
+    }
+    const threads = try allocator.alloc(std.Thread, workers - 1);
+    var spawned: usize = 0;
+    for (threads, cfgs) |*thread, *cfg| {
+        thread.* = std.Thread.spawn(.{}, vmWorkerMain, .{cfg}) catch |err| {
+            std.debug.print("vm: cannot spawn worker {d}: {}; exiting\n", .{ cfg.worker_id, err });
+            std.process.exit(1);
+        };
+        spawned += 1;
+    }
+
+    var server0 = try event_loop_mod.EpollServer.initOptions(allocator, store, port, .{
+        .reuse_port = true,
+        .executor = vm.executor(),
+        .worker_id = 0,
+        // Same round budgets as serveWithExecutor: an
+        // interpreter command costs ~10-25 us, so rounds
+        // stay short enough to keep accepts flowing.
+        .round_visit_budget = 1024,
+        .round_command_budget = 1024,
+        .round_time_budget_ms = 2,
+        .accept_budget = 512,
+    });
+    std.debug.print("listening on 0.0.0.0:{d}\n", .{port});
+    vmReactorMain(&server0, port);
+    for (threads[0..spawned]) |thread| thread.join();
+}
+
+const WorkerCfg = struct {
+    allocator: std.mem.Allocator,
+    store: *Store,
+    port: u16,
+    worker_id: u16,
+    shared: *SharedState,
+    actors: usize,
+    fuel: u64,
+    admin: bool,
+    module_bytes: ?[]const u8,
+    module_path: ?[]const u8,
+    generation: u64,
+    embedded_v2: bool,
+};
+
+fn vmWorkerMain(cfg: *WorkerCfg) void {
+    const vm = Vm.init(cfg.allocator, cfg.store, .{
+        .actors = cfg.actors,
+        .fuel = cfg.fuel,
+        .admin = cfg.admin,
+        .module_bytes = cfg.module_bytes,
+        .module_path = cfg.module_path,
+    }) catch |err| {
+        std.debug.print("vm: worker {d} init failed: {}; exiting\n", .{ cfg.worker_id, err });
+        std.process.exit(1);
+    };
+    vm.generation = cfg.generation;
+    vm.embedded_v2 = cfg.embedded_v2;
+    vm.shared = cfg.shared;
+    // If a HOTSWAP landed while this worker was initializing,
+    // converge before serving (execute() also checks).
+    vm.syncShared();
+    var server = event_loop_mod.EpollServer.initOptions(cfg.allocator, cfg.store, cfg.port, .{
+        .reuse_port = true,
+        .executor = vm.executor(),
+        .worker_id = cfg.worker_id,
+        .round_visit_budget = 1024,
+        .round_command_budget = 1024,
+        .round_time_budget_ms = 2,
+        .accept_budget = 512,
+    }) catch |err| {
+        std.debug.print("vm: worker {d} server init failed: {}; exiting\n", .{ cfg.worker_id, err });
+        std.process.exit(1);
+    };
+    vmReactorMain(&server, cfg.port);
+}
+
+fn vmReactorMain(server: *event_loop_mod.EpollServer, port: u16) void {
+    server.run(port) catch |err| {
+        std.debug.print(
+            "vm: worker {d} failed: {}; exiting\n",
+            .{ server.worker_id, err },
+        );
+        std.process.exit(1);
+    };
 }
 
 // -- host imports ----------------------------------------------------------
@@ -896,3 +1141,106 @@ test "vm: HOTSWAP and SPAWN are admin-disabled by default" {
     defer testing.allocator.free(ping);
     try testing.expectEqualStrings("+PONG\n", ping);
 }
+
+test "vm: multi-worker Vms hammer one store concurrently" {
+    // The per-worker-engine bet, exercised: 4 independent Vms
+    // (own Engine/Linker/actors) on 4 threads against one
+    // 1-shard store, including traps, fuel exhaustion and a
+    // shared-generation hot-swap mid-flight. Every reply is
+    // checked; a zwasm global-state race would corrupt replies
+    // or crash here. Re-run this on any zwasm upgrade.
+    var store = Store.init(testing.allocator, "node-a", null, null);
+    defer store.deinit();
+    var shared = SharedState{};
+    const n_workers = 4;
+    // Pre-warm on this thread (dispatch table) exactly as
+    // serveVm does with worker 0, then drop it: worker Vms are
+    // built inside their threads (native-stack-limit caching,
+    // see serveVm).
+    {
+        const warm = try Vm.init(testing.allocator, &store, .{ .actors = 1 });
+        warm.deinit();
+    }
+    var vms: [n_workers]?*Vm = @splat(null);
+    defer for (vms) |maybe| if (maybe) |vm| vm.deinit();
+
+    const Ctx = struct {
+        store: *Store,
+        shared: *SharedState,
+        slot: *?*Vm,
+        vm: *Vm = undefined,
+        id: usize,
+        failures: std.atomic.Value(u64) = .init(0),
+
+        fn check(self: *@This(), line: []const u8, want: []const u8) void {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(testing.allocator);
+            _ = self.vm.execute(@intCast(self.id), line, &out) catch {
+                _ = self.failures.fetchAdd(1, .monotonic);
+                return;
+            };
+            if (!std.mem.eql(u8, out.items, want))
+                _ = self.failures.fetchAdd(1, .monotonic);
+        }
+
+        fn run(self: *@This()) void {
+            self.vm = Vm.init(testing.allocator, self.store, .{
+                .actors = 4,
+                .fuel = 200_000,
+                .admin = true,
+            }) catch {
+                _ = self.failures.fetchAdd(1, .monotonic);
+                return;
+            };
+            self.vm.shared = self.shared;
+            self.slot.* = self.vm;
+            var buf: [128]u8 = undefined;
+            for (0..300) |i| {
+                self.check("PING", "+PONG\n");
+                const set = std.fmt.bufPrint(&buf, "SET wk{d} v{d}", .{ self.id, i }) catch unreachable;
+                self.check(set, "+OK\n");
+                const get = std.fmt.bufPrint(&buf, "GET wk{d}", .{self.id}) catch unreachable;
+                var want_buf: [32]u8 = undefined;
+                const want = std.fmt.bufPrint(&want_buf, "$v{d}\n", .{i}) catch unreachable;
+                self.check(get, want);
+                if (i % 100 == 50) self.check("SPIN", "-ERR actor out of fuel (restarted)\n");
+                if (i % 100 == 75) {
+                    var out: std.ArrayList(u8) = .empty;
+                    defer out.deinit(testing.allocator);
+                    const outcome = self.vm.execute(@intCast(self.id), "CRASH", &out) catch .replied;
+                    if (outcome != .crashed) _ = self.failures.fetchAdd(1, .monotonic);
+                }
+            }
+            // Worker 0 hot-swaps mid-flight; every worker must
+            // report v2 on its next command (lazy sync).
+            if (self.id == 0) {
+                var out: std.ArrayList(u8) = .empty;
+                defer out.deinit(testing.allocator);
+                _ = self.vm.execute(0, "HOTSWAP", &out) catch {};
+                if (!std.mem.eql(u8, out.items, "+OK hot-swapped generation 2\n"))
+                    _ = self.failures.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+    var ctxs: [n_workers]Ctx = undefined;
+    var threads: [n_workers]std.Thread = undefined;
+    for (&ctxs, &threads, 0..) |*ctx, *thread, i| {
+        ctx.* = .{ .store = &store, .shared = &shared, .slot = &vms[i], .id = i };
+        thread.* = try std.Thread.spawn(.{}, Ctx.run, .{ctx});
+    }
+    for (threads) |thread| thread.join();
+    for (&ctxs) |*ctx| try testing.expectEqual(@as(u64, 0), ctx.failures.load(.monotonic));
+    // All workers converge on generation 2 / guest v2. NOTE:
+    // execLine from this thread on a worker-built Vm is only
+    // safe here because VERSION is a shallow call; the
+    // native-stack limit cached on the worker thread can trap
+    // deeper calls from another thread (see serveVm).
+    for (vms) |maybe| {
+        const vm = maybe.?;
+        const version = try execLine(vm, 0, "VERSION");
+        defer testing.allocator.free(version);
+        try testing.expectEqualStrings("+VM2\n", version);
+        try testing.expectEqual(@as(u64, 2), vm.generation);
+    }
+}
+

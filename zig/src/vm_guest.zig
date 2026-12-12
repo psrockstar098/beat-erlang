@@ -80,26 +80,48 @@ fn validToken(tok: []const u8) bool {
     return @call(.never_inline, validTokenInner, .{tok});
 }
 
-fn validTokenInner(tok: []const u8) bool {
-    if (tok.len == 0 or tok.len > max_token_len) return false;
-    // SWAR range check, 8 bytes per step: this loop runs
-    // interpreted, so per-byte validation of every key/value
-    // was a visible slice of handle(). hasless/hasmore (classic
-    // bit tricks) flag any byte < 0x21 or > 0x7e in the word;
-    // verified exact against the byte loop over all byte values
-    // in every position with boundary neighbors + 2M randomized
-    // words. Only whole words inside the token are loaded, so
-    // no read crosses the token (or the memory page) end.
+fn swarPrintable(w: u64) bool {
+    // hasless/hasmore (classic bit tricks) flag any byte
+    // < 0x21 or > 0x7e in the word; verified exact against the
+    // byte loop over all byte values in every position with
+    // boundary neighbors + 2M randomized words.
     const ones: u64 = 0x0101_0101_0101_0101;
     const highs: u64 = 0x8080_8080_8080_8080;
-    var i: usize = 0;
-    while (i + 8 <= tok.len) : (i += 8) {
-        const w = std.mem.readInt(u64, tok[i..][0..8], .little);
-        const too_low = (w -% ones * 0x21) & ~w & highs;
-        const too_high = (w +% ones * (127 - 0x7e)) | w;
-        if ((too_low | (too_high & highs)) != 0) return false;
+    const too_low = (w -% ones * 0x21) & ~w & highs;
+    const too_high = (w +% ones * (127 - 0x7e)) | w;
+    return (too_low | (too_high & highs)) == 0;
+}
+
+fn validTokenInner(tok: []const u8) bool {
+    if (tok.len == 0 or tok.len > max_token_len) return false;
+    // SWAR range check: this runs interpreted, so per-byte
+    // validation of every key/value was a visible slice of
+    // handle() (SET was 1039 fuel/cmd before this shape).
+    if (tok.len >= 8) {
+        var i: usize = 0;
+        while (i + 8 < tok.len) : (i += 8) {
+            if (!swarPrintable(std.mem.readInt(u64, tok[i..][0..8], .little))) return false;
+        }
+        // Overlap tail: re-checking the last 8 bytes is the
+        // same predicate, no byte loop for the remainder.
+        return swarPrintable(std.mem.readInt(u64, tok[tok.len - 8 ..][0..8], .little));
     }
-    for (tok[i..]) |ch| {
+    // Short token (the bench shape: keys/values under 8 bytes):
+    // one masked word instead of a byte loop. The 8-byte load
+    // may read past the token into the following bytes, so it
+    // is only done when the token sits in msg_storage with 8
+    // bytes of room — the load then cannot cross the linear
+    // memory end. Excess bytes are masked to 'A' (printable),
+    // so only token bytes decide.
+    const base = @intFromPtr(&msg_storage);
+    const ptr = @intFromPtr(tok.ptr);
+    if (ptr >= base and ptr + 8 <= base + msg_storage.len) {
+        const raw = std.mem.readInt(u64, @as([*]const u8, @ptrFromInt(ptr))[0..8], .little);
+        const keep: u64 = (@as(u64, 1) << @intCast(tok.len * 8)) - 1;
+        const w = (raw & keep) | (~keep & 0x4141_4141_4141_4141);
+        return swarPrintable(w);
+    }
+    for (tok) |ch| {
         if (ch < 0x21 or ch > 0x7e) return false;
     }
     return true;
@@ -180,12 +202,13 @@ fn unknown(reply: *Reply, cmd: []const u8) void {
     }
 }
 
-/// Dispatch by command length first: at most 5 eql checks in the
-/// worst bucket instead of a 15-long chain. Returns quit.
+/// Dispatch by command length, then first byte(s): most
+/// commands reach their eql confirm in one guard instead of
+/// walking the bucket. Returns quit.
 fn run(cmd: []const u8, args: []const []const u8, reply: *Reply) bool {
     switch (cmd.len) {
         3 => {
-            if (eql(cmd, "GET")) {
+            if (cmd[0] == 'G' and eql(cmd, "GET")) {
                 if (args.len != 1) {
                     reply.add("-ERR GET needs <key>\n");
                 } else if (!validToken(args[0])) {
@@ -204,7 +227,7 @@ fn run(cmd: []const u8, args: []const []const u8, reply: *Reply) bool {
                         reply.add("\n");
                     }
                 }
-            } else if (eql(cmd, "SET")) {
+            } else if (cmd[0] == 'S' and eql(cmd, "SET")) {
                 if (args.len != 2) {
                     reply.add("-ERR SET needs <key> <value>\n");
                 } else if (!validToken(args[0]) or !validToken(args[1])) {
@@ -214,7 +237,7 @@ fn run(cmd: []const u8, args: []const []const u8, reply: *Reply) bool {
                 } else {
                     reply.add("+OK\n");
                 }
-            } else if (eql(cmd, "DEL")) {
+            } else if (cmd[0] == 'D' and eql(cmd, "DEL")) {
                 if (args.len != 1) {
                     reply.add("-ERR DEL needs <key>\n");
                 } else if (!validToken(args[0])) {
@@ -232,16 +255,16 @@ fn run(cmd: []const u8, args: []const []const u8, reply: *Reply) bool {
             } else unknown(reply, cmd);
         },
         4 => {
-            if (eql(cmd, "PING")) {
+            if (cmd[0] == 'P' and eql(cmd, "PING")) {
                 if (args.len != 0) reply.add("-ERR PING takes no arguments\n") else reply.add("+PONG\n");
-            } else if (eql(cmd, "QUIT")) {
+            } else if (cmd[0] == 'Q' and eql(cmd, "QUIT")) {
                 reply.add("+BYE\n");
                 return true;
-            } else if (eql(cmd, "SELF")) {
+            } else if (cmd[0] == 'S' and cmd[1] == 'E' and eql(cmd, "SELF")) {
                 reply.add(":");
                 reply.addInt(self_id());
                 reply.add("\n");
-            } else if (eql(cmd, "SEND")) {
+            } else if (cmd[0] == 'S' and cmd[1] == 'E' and eql(cmd, "SEND")) {
                 if (args.len != 2) {
                     reply.add("-ERR SEND needs <actor-id> <word>\n");
                 } else {
@@ -250,7 +273,7 @@ fn run(cmd: []const u8, args: []const []const u8, reply: *Reply) bool {
                     reply.addInt(if (to < 0) -1 else send(to, args[1].ptr, @intCast(args[1].len)));
                     reply.add("\n");
                 }
-            } else if (eql(cmd, "SPIN")) {
+            } else if (cmd[0] == 'S' and cmd[1] == 'P' and eql(cmd, "SPIN")) {
                 // Fuel demo: never returns on its own. The host
                 // fuel budget traps this with OutOfFuel and
                 // restarts the actor; every other actor keeps
@@ -260,7 +283,7 @@ fn run(cmd: []const u8, args: []const []const u8, reply: *Reply) bool {
                     x +%= 1;
                     std.mem.doNotOptimizeAway(x);
                 }
-            } else if (eql(cmd, "INCR")) {
+            } else if (cmd[0] == 'I' and eql(cmd, "INCR")) {
                 if (args.len != 1) {
                     reply.add("-ERR INCR needs <key>\n");
                 } else if (!validToken(args[0])) {
@@ -278,23 +301,23 @@ fn run(cmd: []const u8, args: []const []const u8, reply: *Reply) bool {
             } else unknown(reply, cmd);
         },
         5 => {
-            if (eql(cmd, "CRASH")) {
+            if (cmd[0] == 'C' and eql(cmd, "CRASH")) {
                 // @trap, not unreachable: unreachable is UB in
                 // ReleaseFast and the compiler may optimize the
                 // comparison away.
                 @trap();
-            } else if (eql(cmd, "STATE")) {
+            } else if (cmd[0] == 'S' and cmd[1] == 'T' and eql(cmd, "STATE")) {
                 reply.add(":");
                 reply.addU64(handled);
                 reply.add("\n");
-            } else if (eql(cmd, "SPAWN")) {
+            } else if (cmd[0] == 'S' and cmd[1] == 'P' and eql(cmd, "SPAWN")) {
                 reply.add(":");
                 reply.addInt(spawn(0));
                 reply.add("\n");
             } else unknown(reply, cmd);
         },
         6 => {
-            if (eql(cmd, "ADDSET")) {
+            if (cmd[0] == 'A' and eql(cmd, "ADDSET")) {
                 if (args.len != 2) {
                     reply.add("-ERR ADDSET needs <key> <member>\n");
                 } else if (!validToken(args[0]) or !validToken(args[1])) {
@@ -304,7 +327,7 @@ fn run(cmd: []const u8, args: []const []const u8, reply: *Reply) bool {
                 } else {
                     reply.add("+OK\n");
                 }
-            } else if (eql(cmd, "HASSET")) {
+            } else if (cmd[0] == 'H' and eql(cmd, "HASSET")) {
                 if (args.len != 2) {
                     reply.add("-ERR HASSET needs <key> <member>\n");
                 } else if (!validToken(args[0]) or !validToken(args[1])) {
@@ -317,7 +340,7 @@ fn run(cmd: []const u8, args: []const []const u8, reply: *Reply) bool {
             } else unknown(reply, cmd);
         },
         7 => {
-            if (eql(cmd, "VERSION")) {
+            if (cmd[0] == 'V' and eql(cmd, "VERSION")) {
                 reply.add("+VM");
                 reply.addInt(options.guest_version);
                 reply.add("\n");
