@@ -38,8 +38,27 @@ run mid-multi; zig-vm and Erlang never ran. Partial artifact
 claim for multi/vm/Erlang from this run. Fix: sliding-window
 connect for targets >200k (5000 in flight, slots refill on
 completion, 60 s per-connect deadline, same error semantics),
-compare cap 1500->1750 s, script budget 2100->2150 s. Results
-pending the next run.
+compare cap 1500->1750 s, script budget 2100->2150 s.
+
+Second run (48972877041, commit `b7b112e`, again partial):
+sliding window alone did not fix connect — zig-single held
+331,942 at the 350k target (34 connect timeouts, connect
+585.4 s), zig-multi 345,274 (14 timeouts, 814.4 s), zig-vm
+292,551 (513 timeouts, 85.0 s); all held every level up to
+200k with 0 errors, measure errors 0 everywhere, limiting
+factor ambiguous at 350k. The 1750 s cap killed the run during
+Erlang; Erlang has no result yet. Diagnosis: cumulative ramp
+starts the 350k connects with ~89k measure requests still
+queued server-side from the 200k level (p99 queueing 3.4 s)
+and replies unread in client buffers, starving accept — a
+fresh connect-only attempt reached 400k held in ~15 s. Fixes:
+settle phase between levels (read-and-discard until quiet,
+20 s cap, recorded as settle_s/settle_drained_replies; no
+commands sent, measure untouched), connect timeouts recorded
+but replaced with fresh attempts (bounded: +10% attempts cap,
+120 s no-progress stop, 600 s level cap; client errors and
+server death still stop immediately), fd headroom
+target+8192 -> target+65536. Results pending the next run.
 
 ## 2026-12-12 — VM multi-worker + WAL stripes/shards (run 48964552112, commit `fa08479`)
 

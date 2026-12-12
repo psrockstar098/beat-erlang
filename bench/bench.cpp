@@ -1442,6 +1442,81 @@ struct RampClient {
     conns.clear();
   }
 
+  // Settle between ramp levels: read-and-discard replies still
+  // in flight from the measure phase until the sockets go quiet
+  // (500 ms with no data) or the cap hits. At 200k held the
+  // measure ends with ~89k requests still queued server-side
+  // (p99 queueing 3.4 s); starting the next level's connects
+  // while the server is still chewing that backlog — and its
+  // replies sit unread in client buffers — starves the accept
+  // path (350k connect measured 585-814 s, runs 48969891844 /
+  // 48972877041, vs ~15 s to 400k held on a fresh connect-only
+  // attempt). Settle is not measured load: no commands are sent,
+  // ops/latency are untouched, and settle_s/drained/remaining
+  // are recorded per level. Same for every impl.
+  struct SettleResult {
+    double settle_s = 0;
+    long drained_replies = 0;
+    long errors = 0;
+  };
+  SettleResult settle(Server& server, double cap_s = 20.0) {
+    SettleResult res;
+    double started = now_s();
+    if (conns.empty() || !server.alive()) return res;
+    int ep = ::epoll_create1(0);
+    std::map<int, Conn*> by_fd;
+    for (auto& c : conns) {
+      if (c->fd < 0) continue;
+      epoll_event ev{};
+      ev.events = EPOLLIN;
+      ev.data.fd = c->fd;
+      if (::epoll_ctl(ep, EPOLL_CTL_ADD, c->fd, &ev) == 0)
+        by_fd[c->fd] = c.get();
+    }
+    std::vector<epoll_event> events(4096);
+    char buf[65536];
+    double last_data = started;
+    while (now_s() - started < cap_s) {
+      int n = ::epoll_wait(ep, events.data(), (int)events.size(),
+                           100);
+      if (n > 0) {
+        for (int i = 0; i < n; ++i) {
+          int fd = events[i].data.fd;
+          auto it = by_fd.find(fd);
+          if (it == by_fd.end()) continue;
+          ssize_t r = ::recv(fd, buf, sizeof(buf), 0);
+          if (r > 0) {
+            last_data = now_s();
+            for (ssize_t k = 0; k < r; ++k)
+              if (buf[k] == '\n') ++res.drained_replies;
+          } else if (r == 0 ||
+                     (errno != EAGAIN && errno != EWOULDBLOCK)) {
+            ++res.errors;
+            ::epoll_ctl(ep, EPOLL_CTL_DEL, fd, nullptr);
+            ::close(fd);
+            it->second->fd = -1;
+            it->second->dead = true;
+            by_fd.erase(it);
+          }
+        }
+      }
+      if (!server.alive()) break;
+      if (now_s() - last_data > 0.5 &&
+          now_s() - started > 0.5)
+        break;
+    }
+    ::close(ep);
+    if (res.errors) {
+      conns.erase(std::remove_if(conns.begin(), conns.end(),
+                                 [](const std::unique_ptr<Conn>& c) {
+                                   return c->dead;
+                                 }),
+                  conns.end());
+    }
+    res.settle_s = round_to(now_s() - started, 3);
+    return res;
+  }
+
   void accept_connected(int fd) {
     set_nodelay(fd);
     auto conn = std::make_unique<Conn>();
@@ -1464,22 +1539,31 @@ struct RampClient {
 
     if (target > 200000) {
       // Sliding-window connect, no batch barrier. Measured
-      // 2026-12-12 (run 48969891844): cumulative ramp connects in
-      // ~1.6 s up to 200k held, then the 350k level took 786.8 s
-      // with 0 errors — every 5000-batch waited ~60 s because a
-      // few dropped SYNs retransmit on 1/2/4/8/16/32 s backoff
-      // and the barrier serialised the whole batch behind them.
-      // Here up to 5000 connects stay in flight and each slot
-      // refills as soon as its connect completes, so retransmits
-      // overlap thousands of good connects. Same semantics as
-      // the batch path: 60 s per-connect deadline, any error
-      // stops issuing new connects (pending drain first), held/
-      // errors/not_attempted recorded identically. Same for
+      // 2026-12-12: cumulative ramp connects in ~1.6 s up to
+      // 200k held, then the 350k level took 786.8 s with 0
+      // errors under batch barriers (run 48969891844) and
+      // 585-814 s sliding with stop-on-first-timeout (run
+      // 48972877041: held 331942/345274/292551, aborted by
+      // 14-513 connect timeouts while tens of thousands short).
+      // Dropped SYNs at this socket count are kernel noise, not
+      // a server ceiling: timeouts/refusals are recorded as
+      // connect errors AND replaced with fresh attempts, bounded
+      // by an attempts cap (+10%), a 120 s no-progress stop, and
+      // a 600 s level cap — so a genuinely refusing server still
+      // terminates with held/errors/limiting factor recorded.
+      // Client-side errors (fd limit) and server death stop
+      // issuing immediately, as in the batch path. Held is held:
+      // a level that reaches target after retries is fully held
+      // with its connect errors shown in the level row. Same for
       // every impl; levels <= 200k keep the historical batches.
       const long kWindow = 5000;
       const double kConnectDeadlineS = 60.0;
+      const long kAttemptsCap =
+          (target - held_before) +
+          std::max(1000L, (target - held_before) / 10);
       std::map<int, double> pending;  // fd -> deadline
       bool stop_issuing = false;
+      double last_progress_at = started;
       while (held() < target) {
         if (!server.alive()) {
           long remaining = target - held();
@@ -1498,7 +1582,7 @@ struct RampClient {
             auto [side, cat] =
                 classify_error(err, "connect", server.alive());
             errors.add(side, cat);
-            stop_issuing = true;
+            if (side == "client") stop_issuing = true;
             break;
           }
           sockaddr_in addr = server_addr(opts.port);
@@ -1506,6 +1590,7 @@ struct RampClient {
           if (r == 0) {
             accept_connected(fd);
             ++added;
+            last_progress_at = now_s();
           } else if (errno == EINPROGRESS || errno == EALREADY ||
                      errno == EWOULDBLOCK) {
             pending[fd] = now_s() + kConnectDeadlineS;
@@ -1518,9 +1603,10 @@ struct RampClient {
                 classify_error(errno, "connect", server.alive());
             errors.add(side, cat);
             ::close(fd);
-            stop_issuing = true;
+            if (side == "client") stop_issuing = true;
           }
         }
+        if (attempted >= kAttemptsCap) stop_issuing = true;
         if (pending.empty()) break;
         double now = now_s();
         if (now - last_rss_poll >= 0.25) {
@@ -1541,12 +1627,13 @@ struct RampClient {
           if (err == 0) {
             accept_connected(fd);
             ++added;
+            last_progress_at = now_s();
           } else {
             auto [side, cat] =
                 classify_error(err, "connect", server.alive());
             errors.add(side, cat);
             ::close(fd);
-            stop_issuing = true;
+            if (side == "client") stop_issuing = true;
           }
         }
         // Expire connects past their individual deadline.
@@ -1563,7 +1650,8 @@ struct RampClient {
           ::epoll_ctl(ep, EPOLL_CTL_DEL, it->first, nullptr);
           ::close(it->first);
           it = pending.erase(it);
-          stop_issuing = true;
+          // Timeout recorded above; a replacement attempt is
+          // issued by the refill loop (bounded by attempts cap).
         }
         if (held() / 25000 > last_progress_mark) {
           last_progress_mark = held() / 25000;
@@ -1572,6 +1660,9 @@ struct RampClient {
                        held(), target, now_s() - started);
           std::fflush(stderr);
         }
+        if (now_s() - last_progress_at > 120.0 ||
+            now_s() - started > 600.0)
+          stop_issuing = true;
         if (stop_issuing && pending.empty()) break;
       }
       if (held() < target && errors.total)
@@ -2059,7 +2150,9 @@ Json run_ramp(Server& server, const std::vector<long>& levels,
   long max_held = 0;
   Json ceiling;
 
-  for (long target : levels) {
+  for (size_t level_idx = 0; level_idx < levels.size();
+       ++level_idx) {
+    long target = levels[level_idx];
     // Shorter measure below 50k (see header): low levels connect
     // fast and saturate quickly; the full window is spent where
     // the ceiling actually is. Same schedule for every impl.
@@ -2188,6 +2281,13 @@ Json run_ramp(Server& server, const std::vector<long>& levels,
     have_server_cpu = have_server_cpu && server.cpu_s(server_cpu1);
     server.poll_rss();
 
+    // Settle queued replies before the next level's connects
+    // (see RampClient::settle). Not after the last level.
+    RampClient::SettleResult settle_res;
+    if (level_idx + 1 < levels.size() && client.held() > 0 &&
+        server.alive())
+      settle_res = client.settle(server);
+
     bool full = held_after_connect >= target && server.alive();
     if (full) highest_full_level = target;
     // Rebuild connect error counts for limiting factor.
@@ -2205,6 +2305,10 @@ Json run_ramp(Server& server, const std::vector<long>& levels,
     Json level = Json::object();
     level.set("target_connections", Json(target));
     level.set("measure_duration_s", Json(level_duration));
+    level.set("settle_s", Json(settle_res.settle_s));
+    level.set("settle_drained_replies",
+              Json(settle_res.drained_replies));
+    level.set("settle_errors", Json(settle_res.errors));
     for (const auto& kv : connect.obj) level.set(kv.first, kv.second);
     double elapsed = measure.get("_elapsed")->as_double();
     double ops_sec = measure.get("_ops_sec_raw")->as_double();
@@ -3417,7 +3521,7 @@ void maybe_reexec_for_fd_limit(int argc, char** argv, long max_target) {
   if (max_target <= 0 || std::getenv("BENCH_FD_RAISED")) return;
   struct rlimit rl;
   if (::getrlimit(RLIMIT_NOFILE, &rl) != 0) return;
-  long need = std::min<long>(max_target + 8192, 1048576);
+  long need = std::min<long>(max_target + 65536, 1048576);
   if (rl.rlim_max == RLIM_INFINITY ||
       (long)rl.rlim_max >= max_target + 1024)
     return;
