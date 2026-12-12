@@ -13,7 +13,7 @@
 //     ceiling report;
 //   * fixed mode: N connections, reconnect on failure, peak held;
 //   * kill-test and failover checks with the same JSON fields;
-//   * compare mode: zig-single, zig-multi, zig-vm, Erlang
+//   * compare mode: zig-single, zig-multi, zig-uring, zig-vm, Erlang
 //     sequentially with
 //     identical parameters, results/<stamp>.json + .md, exit 2 if any
 //     impl is skipped/errored (no hollow green);
@@ -40,7 +40,7 @@
 //                 [--workload mixed|ping] [--pipeline N]
 //   bench run --impl zig|erlang|dryrun [--ramp A,B,C]
 //             [--connections N] [--duration S] [--port P]
-//             --data-dir D [--workload W] [--workers W] [--vm]
+//             --data-dir D [--workload W] [--workers W] [--vm] [--uring]
 //             [--kill-test] [--failover] [--out FILE]
 //   bench dryrun-server --port P --data-dir D   (reference server)
 //
@@ -861,6 +861,22 @@ class Server {
   ~Server() { stop(); }
 
   int port() const { return port_; }
+  // Server stdout/stderr lines matching a needle (serving-path
+  // evidence: io_uring active vs epoll fallback must never be
+  // mislabeled in results).
+  std::string log_evidence() {
+    std::lock_guard<std::mutex> lock(lines_mu_);
+    std::string out;
+    for (const std::string& line : lines_) {
+      if (line.find("io_uring") != std::string::npos ||
+          line.find("falling back") != std::string::npos ||
+          line.find("listening on") != std::string::npos) {
+        if (!out.empty()) out += " | ";
+        out += line;
+      }
+    }
+    return out;
+  }
   pid_t pid() const { return pid_; }
 
   bool alive() {
@@ -2906,6 +2922,7 @@ struct RunOptions {
   std::string workers;
   bool has_workers = false;
   bool vm = false;  // zig only: same binary with --vm (zwasm actors)
+  bool uring = false;  // zig only: --uring multi-reactor io_uring
   ClientOptions client;
 };
 
@@ -2955,8 +2972,10 @@ std::pair<Json, int> run_impl(const BenchConfig& cfg, const RunOptions& o,
   for (long level : o.ramp) max_connections = std::max(max_connections, level);
   client.ensure_source_ips(max_connections);
 
-  const std::string extra_args = o.vm ? "--vm" : "";
+  const std::string extra_args =
+      o.vm ? "--vm" : (o.uring ? "--uring" : "");
   Json result;
+  std::string serving_evidence;
   if (o.kill_test) {
     result = run_kill_test(cfg, o.impl, port, o.data_dir, ready_timeout,
                            extra_args);
@@ -2993,11 +3012,15 @@ std::pair<Json, int> run_impl(const BenchConfig& cfg, const RunOptions& o,
       server.stop();
       throw;
     }
+    serving_evidence = server.log_evidence();
     server.stop();
   }
   result.set("port", Json(port));
+  if (!serving_evidence.empty())
+    result.set("serving_path_evidence", Json(serving_evidence));
   if (o.impl == "zig") {
     result.set("vm", Json(o.vm));
+    result.set("uring", Json(o.uring));
     if (!o.vm)
       result.set("workers",
                  Json(o.has_workers ? o.workers : "auto (server default)"));
@@ -3066,6 +3089,10 @@ std::vector<std::string> ramp_md_lines(
                            : error->as_string()));
       lines.push_back("");
       continue;
+    }
+    if (const Json* ev = result.get("serving_path_evidence")) {
+      lines.push_back("Serving path evidence: " + ev->as_string());
+      lines.push_back("");
     }
     lines.push_back(
         "| Target | Held | Ops/sec | p50 | p99 | Connect errors | "
@@ -3223,6 +3250,7 @@ int compare_main(const BenchConfig& cfg, const RunOptions& base) {
     std::string workers;
     bool has_workers;
     bool vm;
+    bool uring;
     int source_ip_base;
   };
   // Zig runs three ways: --workers 1 (exact single-core path),
@@ -3234,10 +3262,11 @@ int compare_main(const BenchConfig& cfg, const RunOptions& base) {
   // sockets from the previous impl cannot exhaust the next impl's
   // ephemeral-port space at 50k+ connections.
   std::vector<Entry> entries = {
-      {"zig-single", "zig", zig_port, "1", true, false, 0},
-      {"zig-multi", "zig", zig_port, "auto", true, false, 1},
-      {"zig-vm", "zig", zig_port, "", false, true, 3},
-      {"erlang", "erlang", erlang_port, "", false, false, 2},
+      {"zig-single", "zig", zig_port, "1", true, false, false, 0},
+      {"zig-multi", "zig", zig_port, "auto", true, false, false, 1},
+      {"zig-uring", "zig", zig_port, "auto", true, false, true, 4},
+      {"zig-vm", "zig", zig_port, "", false, true, false, 3},
+      {"erlang", "erlang", erlang_port, "", false, false, false, 2},
   };
   std::vector<std::pair<std::string, Json>> results;
 
@@ -3323,6 +3352,7 @@ int compare_main(const BenchConfig& cfg, const RunOptions& base) {
     o.workers = e.workers;
     o.has_workers = e.has_workers;
     o.vm = e.vm;
+    o.uring = e.uring;
     if (o.client.source_ips.empty())
       o.client.source_ip_base = e.source_ip_base;
     Json result;
@@ -3419,8 +3449,8 @@ struct Args {
 
 bool parse_args(int argc, char** argv, int start, Args& args,
                 std::string& err) {
-  static const std::set<std::string> bool_flags = {"kill-test", "failover",
-                                                   "vm", "help"};
+  static const std::set<std::string> bool_flags = {"kill-test", "failover", "vm", "uring",
+                                                   "help"};
   for (int i = start; i < argc; ++i) {
     std::string a = argv[i];
     if (a.rfind("--", 0) != 0) {
@@ -3507,7 +3537,7 @@ const char* kUsage =
     "                (default ramp: 50000,100000,200000, 5 s/level)\n"
     "  bench run --impl zig|erlang|dryrun [--ramp A,B,C]\n"
     "            [--connections N] [--duration S] [--port P]\n"
-    "            --data-dir D [--workload W] [--workers W] [--vm]\n"
+    "            --data-dir D [--workload W] [--workers W] [--vm] [--uring]\n"
     "            [--kill-test] [--failover] [--out FILE]\n"
     "            [--pipeline N] [--client-threads N] [--source-ips ...]\n"
     "            [--source-ip-base N]  (127.<base>.x.y auto aliases)\n"
@@ -3735,6 +3765,13 @@ int main(int argc, char** argv) {
   o.vm = args.has("vm");
   if (o.vm && o.impl != "zig") {
     std::fprintf(stderr, "error: --vm only applies to --impl zig\n%s",
+                 kUsage);
+    return 2;
+  }
+  o.uring = args.has("uring");
+  if (o.uring && (o.impl != "zig" || o.vm)) {
+    std::fprintf(stderr,
+                 "error: --uring only applies to --impl zig without --vm\n%s",
                  kUsage);
     return 2;
   }

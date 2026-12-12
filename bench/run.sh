@@ -21,6 +21,9 @@
 #
 # Order + time budget (job timeout 45 min, builds/installs ~5 min
 # before this script, artifact upload after it):
+#   Compare now includes zig-uring (5 impls); 500k attempts
+#   run zig-uring first, then multi/vm/single/erlang as budget
+#   allows.
 #   1. Main compare FIRST, on a fresh kernel. The old order ran a
 #      500k attempt first; it always burned its full 750 s cap and
 #      left ~450k TIME_WAIT/conntrack entries that made even the
@@ -77,7 +80,7 @@ echo "CI compare ramp extended: ${ARGS[*]}" >&2
 
 START=$SECONDS
 SCRIPT_BUDGET=2150   # hard stop for this script (see header)
-COMPARE_CAP=1750     # main compare timeout
+COMPARE_CAP=1850     # main compare timeout
 
 cleanup_orphans() {
   # A timeout/OOM kill can orphan the server child; it holds the
@@ -135,6 +138,7 @@ if [[ "$MAIN_RC" == "124" || "$MAIN_RC" == "137" ]]; then
   exit 0
 fi
 
+attempt_500k zig-uring  --impl zig --workers auto --uring --port 5555 --source-ip-base 4
 attempt_500k zig-multi  --impl zig --workers auto --port 5555 --source-ip-base 1
 attempt_500k zig-vm     --impl zig --vm           --port 5555 --source-ip-base 3
 attempt_500k zig-single --impl zig --workers 1    --port 5555 --source-ip-base 0
