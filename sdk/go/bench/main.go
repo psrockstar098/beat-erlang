@@ -171,6 +171,7 @@ type sdkWrap struct {
 	cmds    []beat.Cmd
 	results []beat.Result
 	buf     []byte
+	keyBuf  []byte
 }
 
 func (w *sdkWrap) ping() error { return w.c.Ping() }
@@ -182,12 +183,14 @@ func (w *sdkWrap) getHit() error {
 func (w *sdkWrap) getMiss() error { _, _, err := w.c.Get("benchmiss"); return err }
 func (w *sdkWrap) set() error     { return w.c.Set("benchkey", "benchvalue") }
 func (w *sdkWrap) del(i int) error {
-	_, err := w.c.Del("delkey" + strconv.Itoa(i))
+	w.keyBuf = strconv.AppendInt(append(w.keyBuf[:0], "delkey"...), int64(i), 10)
+	_, err := w.c.DelBytes(w.keyBuf)
 	return err
 }
 func (w *sdkWrap) incrSame() error { _, err := w.c.Incr("benchcounter"); return err }
 func (w *sdkWrap) incrDistinct(i int) error {
-	_, err := w.c.Incr("inckey" + strconv.Itoa(i))
+	w.keyBuf = strconv.AppendInt(append(w.keyBuf[:0], "inckey"...), int64(i), 10)
+	_, err := w.c.IncrBytes(w.keyBuf)
 	return err
 }
 func (w *sdkWrap) addSet() error { return w.c.AddSet("benchset", "member1") }
@@ -365,7 +368,14 @@ func runConcurrent(addr string, sdk bool, conns, opsPerConn int) (result, error)
 
 func connect(addr string, sdk bool) (clientIface, error) {
 	if sdk {
-		c, err := beat.Connect(addr, 10*time.Second)
+		opts := beat.Options{Timeout: 10 * time.Second}
+		if v := os.Getenv("BEAT_BUSYPOLL"); v != "" {
+			opts.BusyPollMicros, _ = strconv.Atoi(v)
+		}
+		if os.Getenv("BEAT_NOFASTPATH") != "" {
+			opts.NoFastPath = true
+		}
+		c, err := beat.ConnectOptions(addr, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -604,14 +614,95 @@ func runFull(addr string, reps, serverPid int) {
 	}
 }
 
+// runPaired interleaves raw and SDK bursts of the same workload so
+// machine-load drift hits both sides equally (the dev VM is shared;
+// sequential reps swing more than the client difference). Reports
+// total-time ops/s per side and SDK overhead %.
+func runPaired(addr string, rounds, burst int) {
+	type wl struct {
+		name string
+		fn   func(c clientIface, i int) error
+	}
+	workloads := []wl{
+		{"PING", func(c clientIface, i int) error { return c.ping() }},
+		{"GET hit", func(c clientIface, i int) error { return c.getHit() }},
+		{"GET miss", func(c clientIface, i int) error { return c.getMiss() }},
+		{"SET", func(c clientIface, i int) error { return c.set() }},
+		{"INCR same key", func(c clientIface, i int) error { return c.incrSame() }},
+		{"ADDSET", func(c clientIface, i int) error { return c.addSet() }},
+		{"HASSET", func(c clientIface, i int) error { return c.hasSet() }},
+		{"mixed", func(c clientIface, i int) error { return c.mixed(i) }},
+		{"pipeline mixed depth 10", func(c clientIface, i int) error { return c.pipelineMixed(10) }},
+		{"pipeline mixed depth 100", func(c clientIface, i int) error { return c.pipelineMixed(100) }},
+	}
+	fmt.Printf("Paired interleaved: %d rounds x %d ops/burst/side, alternating order.\n\n", rounds, burst)
+	fmt.Printf("| Workload | Raw ops/s | SDK ops/s | SDK overhead |\n|---|---:|---:|---:|\n")
+	for _, w := range workloads {
+		raw, err := connect(addr, false)
+		if err != nil {
+			panic(err)
+		}
+		sdk, err := connect(addr, true)
+		if err != nil {
+			panic(err)
+		}
+		mult := 1
+		if strings.HasPrefix(w.name, "pipeline") {
+			fmt.Sscanf(w.name[strings.LastIndex(w.name, " ")+1:], "%d", &mult)
+		}
+		for _, c := range []clientIface{raw, sdk} {
+			for i := 0; i < 200; i++ {
+				if err := w.fn(c, i); err != nil {
+					panic(err)
+				}
+			}
+		}
+		var rawDur, sdkDur time.Duration
+		for r := 0; r < rounds; r++ {
+			order := []struct {
+				c   clientIface
+				dur *time.Duration
+			}{{raw, &rawDur}, {sdk, &sdkDur}}
+			if r%2 == 1 {
+				order[0], order[1] = order[1], order[0]
+			}
+			for _, side := range order {
+				start := time.Now()
+				for i := 0; i < burst; i++ {
+					if err := w.fn(side.c, i); err != nil {
+						panic(err)
+					}
+				}
+				*side.dur += time.Since(start)
+			}
+		}
+		ops := float64(rounds * burst * mult)
+		rawOps := ops / rawDur.Seconds()
+		sdkOps := ops / sdkDur.Seconds()
+		fmt.Printf("| %s | %.0f | %.0f | %+.1f%% |\n", w.name, rawOps, sdkOps,
+			100*(rawOps-sdkOps)/rawOps)
+		raw.close()
+		sdk.close()
+	}
+}
+
 func main() {
 	addr := flag.String("addr", "127.0.0.1:5555", "server address")
 	reps := flag.Int("reps", 5, "repetitions per workload (alternating order)")
 	ops := flag.Int("ops", 20000, "operations per single-connection run")
 	only := flag.String("only", "", "comma-separated workload names to run (default all)")
+	paired := flag.Bool("paired", false, "paired interleaved raw/SDK bursts (load-drift resistant)")
 	full := flag.Bool("full", false, "full six-test connection ramp instead of per-command workloads")
 	serverPid := flag.Int("server-pid", 0, "server PID for server CPU% in -full mode")
 	flag.Parse()
+	if *paired {
+		if err := seed(*addr, 0); err != nil {
+			fmt.Fprintln(os.Stderr, "seed:", err)
+			os.Exit(1)
+		}
+		runPaired(*addr, *reps, *ops)
+		return
+	}
 	if *full {
 		if err := seed(*addr, 0); err != nil {
 			fmt.Fprintln(os.Stderr, "seed:", err)

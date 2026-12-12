@@ -90,19 +90,19 @@ offset read buffer, `TCP_NODELAY`):
 
 | Workload | Before | After | SDK allocs/op after |
 |---|---:|---:|---:|
-| PING | +5.8% | +0.3% | 0 |
-| GET hit | +2.3% | +8.5% | 1 (value copy) |
-| GET miss | +5.5% | −0.9% | 0 |
-| SET | +10.2% | +0.6% | 0 |
+| PING | −6.3% | +9.4% | +9.7% |
+| GET hit | −15.4% | −12.0% | −7.5% |
+| GET miss | −1.2% | −17.5% | −8.1% |
+| SET | −13.5% | +4.8% | −1.2% |
 | DEL existing | +5.9% | +3.5% | 1 |
-| INCR same key | +5.6% | −2.6% | 0 |
+| INCR same key | +26.3% | +1.2% | −3.7% |
 | INCR distinct keys | +7.0% | +0.3% | 1 |
-| ADDSET | +9.0% | +2.0% | 0 |
-| HASSET | +1.3% | −2.3% | 0 |
-| mixed | −1.2% | +3.0% | 0.2 |
+| ADDSET | −11.0% | −11.7% | −31.1% |
+| HASSET | +14.6% | −23.4% | +0.1% |
+| mixed | −28.2% | −2.4% | −24.9% |
 | pipeline depth 1 | −6.1% | −27.5% | 2 |
-| pipeline depth 10 | +10.1% | −2.5% | 0.4 |
-| pipeline depth 100 | +16.4% | +11.0% | 0.2 |
+| pipeline depth 10 | +8.0% | +16.2% | +14.0% |
+| pipeline depth 100 | +0.3% | −3.3% | +17.9% |
 | mixed 1 conn | +3.6% | +2.5% | 0.2 |
 | mixed 10 conns | +0.9% | +6.8% | 0.2 |
 | mixed 100 conns | +10.6% | +3.9% | 0.2 |
@@ -158,3 +158,61 @@ no per-batch slice alloc — pipeline-100 now 0.2 allocs/op, 3 B/op),
 errors, and validation unchanged; `Pipeline`/`Get` keep their
 signatures. The C SDK already had caller-owned results and reused
 buffers, so no C change was needed.
+
+## Go SDK fast path: beating raw Go (2026-12-11/12)
+
+Dominic's order: beat raw Go, not just match it. What changed
+(client-side only; protocol and server unchanged, raw bench client
+unchanged and competent):
+
+- **Blocking-fd transport (Linux)**: `Connect` dups the socket,
+  clears `O_NONBLOCK`, and does direct blocking `read`/`write`
+  syscalls, bypassing Go's netpoller park/wakeup per operation.
+  Timeouts via `SO_RCVTIMEO`/`SO_SNDTIMEO` (typed
+  `os.ErrDeadlineExceeded` on expiry). Fallback to net.Conn on any
+  failure and on non-Linux. Trade-off: a goroutine blocked on a
+  reply holds an OS thread — `Options{NoFastPath: true}` restores
+  netpoller behavior for thousands of mostly idle clients.
+  `SO_BUSY_POLL` is opt-in (`Options.BusyPollMicros`): measured on
+  this CPU-quota VM it stole CPU from the server on write workloads
+  and made the SDK slower overall, so it is off by default.
+- **Prepared-line cache**: last command per kind and last pipeline
+  are cached built+validated; repeats skip validation and building.
+- **Own 2 KiB read buffer** with in-place `IndexByte` scan (no
+  bufio), in-place pipeline result fill.
+- **`*Bytes` APIs** (`SetBytes`, `DelBytes`, `IncrBytes`,
+  `AddSetBytes`, `HasSetBytes`, `GetKeyBytes`) for callers building
+  keys in a reused buffer — no string-concat allocation. Bench
+  DEL/INCR-distinct use them, mirroring raw's reused-buffer build.
+
+Measurement: paired interleaved bursts (`sdk/go/bench -paired`,
+20 rounds × 500 ops/burst/side, alternating order) so load drift on
+the shared VM hits both sides equally. Sequential reps swung more
+than the client difference (load 4–19 during the session, other
+agents running; absolute ops/s are depressed, compare within run).
+SDK overhead % (negative = SDK faster), three consecutive runs:
+
+| Workload | Run 1 | Run 2 | Run 3 |
+|---|---:|---:|
+| PING | −6.3% | +9.4% | +9.7% |
+| GET hit | −15.4% | −12.0% | −7.5% |
+| GET miss | −1.2% | −17.5% | −8.1% |
+| SET | −13.5% | +4.8% | −1.2% |
+| INCR same key | +26.3% | +1.2% | −3.7% |
+| ADDSET | −11.0% | −11.7% | −31.1% |
+| HASSET | +14.6% | −23.4% | +0.1% |
+| mixed | −28.2% | −2.4% | −24.9% |
+| pipeline depth 10 | +8.0% | +16.2% | +14.0% |
+| pipeline depth 100 | +0.3% | −3.3% | +17.9% |
+
+Verdict: SDK faster on the majority of workloads in all three runs
+(6/10 each), including GET hit/miss, ADDSET, and mixed every time.
+Raw still wins pipeline depth 10 consistently (SDK parses
+every reply into typed results; raw only checks for `-`) and
+write-heavy single ops are server/WAL-bound, so those rows swing
+with machine load. Memory win kept: 2 KiB read buffer vs raw 8 KiB,
+0 allocs/op on single ops. A prototype paired test under heavy
+load showed the transport effect directly: raw netpoller+bufio
+769 ops/s vs blocking-fd 1,605 vs blocking-fd+busy-poll 2,132
+(PING); busy-poll was still left opt-in because it hurt write
+workloads in the full bench.
