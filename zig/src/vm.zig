@@ -85,6 +85,12 @@ const out_cap = 4 * 1024;
 pub const Options = struct {
     actors: usize = default_actors,
     fuel: u64 = default_fuel,
+    /// Admin commands: client HOTSWAP, client SPAWN, and the
+    /// guest spawn import. Default OFF (--vm-admin enables):
+    /// without it any client reaching the port could hot-swap
+    /// the guest module for every connection or spawn actors up
+    /// to max_actors. Pool actors are host-spawned either way.
+    admin: bool = false,
     /// External guest module bytes; null = embedded v1.
     module_bytes: ?[]const u8 = null,
     /// Path HOTSWAP reloads from; null = toggle embedded v1/v2.
@@ -133,6 +139,7 @@ pub const Vm = struct {
     actors: std.ArrayList(*Actor) = .empty,
     pool_len: usize,
     fuel: u64,
+    admin: bool = false,
     generation: u64 = 1,
     embedded_v2: bool = false,
     module_path: ?[]const u8,
@@ -161,6 +168,7 @@ pub const Vm = struct {
             .module = undefined,
             .pool_len = @max(1, @min(opts.actors, max_actors)),
             .fuel = opts.fuel,
+            .admin = opts.admin,
             .module_path = opts.module_path,
         };
         errdefer self.engine.deinit();
@@ -475,8 +483,27 @@ pub const Vm = struct {
         if (start < line.len and line[start] == 'H' and
             std.mem.eql(u8, std.mem.trim(u8, line, " \t\r"), "HOTSWAP"))
         {
+            if (!self.admin) {
+                try out.appendSlice(self.allocator, "-ERR admin disabled\n");
+                return .replied;
+            }
             try self.hotSwapCommand(out);
             return .replied;
+        }
+        // Client SPAWN is an admin command too (the guest would
+        // call the spawn import, also gated in hostSpawn for
+        // guests that spawn on other commands). Intercept by
+        // first token so "SPAWN <anything>" cannot slip past —
+        // the guest ignores SPAWN's arguments.
+        if (!self.admin and start < line.len and line[start] == 'S') {
+            var end = start;
+            while (end < line.len and
+                line[end] != ' ' and line[end] != '\t' and line[end] != '\r') : (end += 1)
+            {}
+            if (std.mem.eql(u8, line[start..end], "SPAWN")) {
+                try out.appendSlice(self.allocator, "-ERR admin disabled\n");
+                return .replied;
+            }
         }
         const actor = self.actors.items[conn_id % self.pool_len];
         const result = try self.deliver(actor, line, out);
@@ -565,12 +592,28 @@ fn guestMem(caller: *Caller) ?[]u8 {
     return mem.slice();
 }
 
-fn sliceFrom(slice: []const u8, ptr: i32, len: i32) []const u8 {
-    if (ptr < 0 or len < 0) return &.{};
+/// Guest slice or null when ptr/len are negative or out of
+/// bounds. Null is an ERROR for every caller: the old empty-
+/// slice fallback turned an out-of-bounds kv_set into a real
+/// write of the empty key/value, and an OOB kv_del into a
+/// delete of the empty key.
+fn sliceFrom(slice: []const u8, ptr: i32, len: i32) ?[]const u8 {
+    if (ptr < 0 or len < 0) return null;
     const p: usize = @intCast(ptr);
     const n: usize = @intCast(len);
-    if (p > slice.len or n > slice.len - p) return &.{};
+    if (p > slice.len or n > slice.len - p) return null;
     return slice[p..][0..n];
+}
+
+/// A guest key/value/member slice: in-bounds AND a valid wire
+/// token (printable ASCII, 1..256 bytes). The reference guest
+/// validates before calling; a custom/hostile guest must not be
+/// able to store control bytes, newlines (WAL/replication
+/// injection), or oversized tokens through the imports.
+fn tokenFrom(slice: []const u8, ptr: i32, len: i32) ?[]const u8 {
+    const tok = sliceFrom(slice, ptr, len) orelse return null;
+    if (!Store.validToken(tok)) return null;
+    return tok;
 }
 
 fn outFrom(slice: []u8, ptr: i32, len: i32) ?[]u8 {
@@ -579,11 +622,6 @@ fn outFrom(slice: []u8, ptr: i32, len: i32) ?[]u8 {
     const n: usize = @intCast(len);
     if (p > slice.len or n > slice.len - p) return null;
     return slice[p..][0..n];
-}
-
-fn guestSlice(caller: *Caller, ptr: i32, len: i32) []const u8 {
-    const slice = guestMem(caller) orelse return &.{};
-    return sliceFrom(slice, ptr, len);
 }
 
 fn guestOutSlice(caller: *Caller, ptr: i32, len: i32) ?[]u8 {
@@ -598,9 +636,19 @@ fn hostSelfId(caller: *Caller) i32 {
 
 fn hostLog(caller: *Caller, ptr: i32, len: i32) void {
     const vm = caller.data(Vm);
-    const msg = guestSlice(caller, ptr, len);
+    const mem = guestMem(caller) orelse return;
+    const msg = sliceFrom(mem, ptr, len) orelse return;
     const id: i64 = if (vm.current) |a| a.id else -1;
-    std.debug.print("vm: actor {d} log: {s}\n", .{ id, msg });
+    // Cap and sanitize: guest bytes must not forge log lines
+    // (embedded newlines) or flood the log with one call.
+    const capped = msg[0..@min(msg.len, 256)];
+    for (capped) |ch| {
+        if (ch < 0x20 or ch > 0x7e) {
+            std.debug.print("vm: actor {d} log: (binary, {d} bytes)\n", .{ id, msg.len });
+            return;
+        }
+    }
+    std.debug.print("vm: actor {d} log: {s}\n", .{ id, capped });
 }
 
 fn hostSend(caller: *Caller, to: i32, ptr: i32, len: i32) i32 {
@@ -608,7 +656,15 @@ fn hostSend(caller: *Caller, to: i32, ptr: i32, len: i32) i32 {
     if (to < 0 or @as(usize, @intCast(to)) >= vm.actors.items.len) return -1;
     const target = vm.actors.items[@intCast(to)];
     if (target.mailbox.items.len >= mailbox_cap) return -1;
-    const msg = vm.allocator.dupe(u8, guestSlice(caller, ptr, len)) catch return -1;
+    const mem = guestMem(caller) orelse return -1;
+    const raw = sliceFrom(mem, ptr, len) orelse return -1;
+    // Mailbox messages are delivered as protocol lines: bound
+    // the size to the message buffer and reject control bytes.
+    if (raw.len > msg_cap) return -1;
+    for (raw) |ch| {
+        if ((ch < 0x20 and ch != '\t') or ch > 0x7e) return -1;
+    }
+    const msg = vm.allocator.dupe(u8, raw) catch return -1;
     target.mailbox.append(vm.allocator, msg) catch {
         vm.allocator.free(msg);
         return -1;
@@ -620,6 +676,10 @@ fn hostSend(caller: *Caller, to: i32, ptr: i32, len: i32) i32 {
 
 fn hostSpawn(caller: *Caller, module_id: i32) i32 {
     const vm = caller.data(Vm);
+    // Admin-gated like client SPAWN/HOTSWAP: a guest module must
+    // not spawn actors (up to max_actors, each a full instance)
+    // unless the operator opted in with --vm-admin.
+    if (!vm.admin) return -1;
     if (module_id != 0) return -1;
     // Spawning instantiates a new instance mid-invoke on the same
     // engine (single-threaded); instantiate() restores `current`
@@ -631,7 +691,7 @@ fn hostSpawn(caller: *Caller, module_id: i32) i32 {
 fn hostKvGet(caller: *Caller, kp: i32, kl: i32, op: i32, oc: i32) i32 {
     const vm = caller.data(Vm);
     const mem = guestMem(caller) orelse return -1;
-    const key = sliceFrom(mem, kp, kl);
+    const key = tokenFrom(mem, kp, kl) orelse return -1;
     const out = outFrom(mem, op, oc) orelse return -1;
     // Returns the full value length; > out.len means truncated.
     const n = vm.store.getIntoSlice(key, out) orelse return -1;
@@ -641,20 +701,26 @@ fn hostKvGet(caller: *Caller, kp: i32, kl: i32, op: i32, oc: i32) i32 {
 fn hostKvSet(caller: *Caller, kp: i32, kl: i32, vp: i32, vl: i32) i32 {
     const vm = caller.data(Vm);
     const mem = guestMem(caller) orelse return -1;
-    vm.store.set(sliceFrom(mem, kp, kl), sliceFrom(mem, vp, vl)) catch return -1;
+    const key = tokenFrom(mem, kp, kl) orelse return -1;
+    const value = tokenFrom(mem, vp, vl) orelse return -1;
+    vm.store.set(key, value) catch return -1;
     return 0;
 }
 
 fn hostKvDel(caller: *Caller, kp: i32, kl: i32) i32 {
     const vm = caller.data(Vm);
-    const deleted = vm.store.del(guestSlice(caller, kp, kl)) catch return -1;
+    const mem = guestMem(caller) orelse return -1;
+    const key = tokenFrom(mem, kp, kl) orelse return -1;
+    const deleted = vm.store.del(key) catch return -1;
     return if (deleted) 1 else 0;
 }
 
 fn hostKvIncr(caller: *Caller, kp: i32, kl: i32, out_ptr: i32) i32 {
     const vm = caller.data(Vm);
     const out = guestOutSlice(caller, out_ptr, 8) orelse return -1;
-    const value = vm.store.incr(guestSlice(caller, kp, kl)) catch return -1;
+    const mem = guestMem(caller) orelse return -1;
+    const key = tokenFrom(mem, kp, kl) orelse return -1;
+    const value = vm.store.incr(key) catch return -1;
     std.mem.writeInt(i64, out[0..8], value, .little);
     return 0;
 }
@@ -662,20 +728,18 @@ fn hostKvIncr(caller: *Caller, kp: i32, kl: i32, out_ptr: i32) i32 {
 fn hostKvAddSet(caller: *Caller, kp: i32, kl: i32, mp: i32, ml: i32) i32 {
     const vm = caller.data(Vm);
     const mem = guestMem(caller) orelse return -1;
+    const key = tokenFrom(mem, kp, kl) orelse return -1;
+    const member = tokenFrom(mem, mp, ml) orelse return -1;
     var tag_buf: [128]u8 = undefined;
-    _ = vm.store.addSetFast(
-        sliceFrom(mem, kp, kl),
-        sliceFrom(mem, mp, ml),
-        &tag_buf,
-    ) catch return -1;
+    _ = vm.store.addSetFast(key, member, &tag_buf) catch return -1;
     return 0;
 }
 
 fn hostKvHasSet(caller: *Caller, kp: i32, kl: i32, mp: i32, ml: i32) i32 {
     const vm = caller.data(Vm);
     const mem = guestMem(caller) orelse return 0;
-    const key = sliceFrom(mem, kp, kl);
-    const member = sliceFrom(mem, mp, ml);
+    const key = tokenFrom(mem, kp, kl) orelse return 0;
+    const member = tokenFrom(mem, mp, ml) orelse return 0;
     return if (vm.store.hasSet(key, member)) 1 else 0;
 }
 
@@ -762,7 +826,7 @@ test "vm: fuel budget preempts a spinning actor" {
 test "vm: hot-swap restarts actors onto the new module" {
     var store = Store.init(testing.allocator, "node-a", null, null);
     defer store.deinit();
-    var vm = try Vm.init(testing.allocator, &store, .{ .actors = 2 });
+    var vm = try Vm.init(testing.allocator, &store, .{ .actors = 2, .admin = true });
     defer vm.deinit();
 
     const before = try execLine(vm, 0, "VERSION");
@@ -787,7 +851,7 @@ test "vm: hot-swap restarts actors onto the new module" {
 test "vm: spawn and send between actors" {
     var store = Store.init(testing.allocator, "node-a", null, null);
     defer store.deinit();
-    var vm = try Vm.init(testing.allocator, &store, .{ .actors = 2 });
+    var vm = try Vm.init(testing.allocator, &store, .{ .actors = 2, .admin = true });
     defer vm.deinit();
 
     const spawned = try execLine(vm, 0, "SPAWN");
@@ -802,4 +866,33 @@ test "vm: spawn and send between actors" {
     const self_reply = try execLine(vm, 1, "SELF");
     defer testing.allocator.free(self_reply);
     try testing.expectEqualStrings(":1\n", self_reply);
+}
+
+test "vm: HOTSWAP and SPAWN are admin-disabled by default" {
+    var store = Store.init(testing.allocator, "node-a", null, null);
+    defer store.deinit();
+    var vm = try Vm.init(testing.allocator, &store, .{ .actors = 2 });
+    defer vm.deinit();
+    try testing.expect(!vm.admin);
+
+    const swap = try execLine(vm, 0, "HOTSWAP");
+    defer testing.allocator.free(swap);
+    try testing.expectEqualStrings("-ERR admin disabled\n", swap);
+    const spawn = try execLine(vm, 0, "SPAWN");
+    defer testing.allocator.free(spawn);
+    try testing.expectEqualStrings("-ERR admin disabled\n", spawn);
+    // Args do not slip SPAWN past the gate.
+    const spawn_args = try execLine(vm, 0, "SPAWN please");
+    defer testing.allocator.free(spawn_args);
+    try testing.expectEqualStrings("-ERR admin disabled\n", spawn_args);
+
+    // Nothing swapped, nothing spawned, normal commands unaffected.
+    try testing.expectEqual(@as(usize, 2), vm.actors.items.len);
+    try testing.expectEqual(@as(u64, 0), vm.hotswaps);
+    const version = try execLine(vm, 0, "VERSION");
+    defer testing.allocator.free(version);
+    try testing.expectEqualStrings("+VM1\n", version);
+    const ping = try execLine(vm, 0, "PING");
+    defer testing.allocator.free(ping);
+    try testing.expectEqualStrings("+PONG\n", ping);
 }

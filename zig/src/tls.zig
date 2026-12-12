@@ -24,6 +24,25 @@ const c = if (available)
 else
     struct {};
 
+/// Same per-line cap as the plaintext paths (event_loop/net/
+/// uring): a line longer than this closes the connection. The
+/// TLS path previously buffered lines without bound, so one
+/// authenticated client could grow server memory indefinitely
+/// by never sending a newline.
+pub const max_line_len = 8192;
+/// Thread-per-connection path, so socket timeouts are the cheap
+/// bound on pinned threads: handshake must finish within
+/// handshake_timeout_s, and a read idle longer than
+/// recv_timeout_s closes the connection.
+pub const handshake_timeout_s: i64 = 10;
+pub const recv_timeout_s: i64 = 60;
+
+fn setSocketTimeouts(fd: sys.fd_t, secs: i64) void {
+    const tv = posix.timeval{ .sec = secs, .usec = 0 };
+    _ = posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+    _ = posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
+}
+
 pub const TlsConfig = struct {
     cert_file: []const u8,
     key_file: []const u8,
@@ -149,6 +168,9 @@ pub const TlsServer = struct {
         defer self.allocator.destroy(c2);
         defer sys.close(fd);
 
+        // Bound the handshake: a client that connects and stalls
+        // must not pin this thread forever.
+        setSocketTimeouts(fd, handshake_timeout_s);
         const ssl = c.SSL_new(self.ctx) orelse return;
         defer c.SSL_free(ssl);
         if (c.SSL_set_fd(ssl, fd) != 1) return;
@@ -158,6 +180,7 @@ pub const TlsServer = struct {
             sslErr("SSL_accept (client certificate rejected or handshake failed)");
             return;
         }
+        setSocketTimeouts(fd, recv_timeout_s);
         var line_buf: std.ArrayList(u8) = .empty;
         defer line_buf.deinit(self.allocator);
         var chunk: [4096]u8 = undefined;
@@ -165,7 +188,15 @@ pub const TlsServer = struct {
             const n = c.SSL_read(ssl, &chunk, @intCast(chunk.len));
             if (n <= 0) return;
             line_buf.appendSlice(self.allocator, chunk[0..@intCast(n)]) catch return;
+            // Overlong line (complete or still growing): close.
+            // Checked against the first line only, so pipelined
+            // batches of short lines are unaffected; the buffer
+            // can overshoot the cap by at most one chunk.
+            if (std.mem.indexOfScalar(u8, line_buf.items, '\n')) |nl| {
+                if (nl > max_line_len) return;
+            } else if (line_buf.items.len > max_line_len) return;
             while (std.mem.indexOfScalar(u8, line_buf.items, '\n')) |nl| {
+                if (nl > max_line_len) return;
                 const line = line_buf.items[0..nl];
                 const owned = self.allocator.dupe(u8, line) catch return;
                 const rest = line_buf.items[nl + 1 ..];

@@ -719,9 +719,13 @@ pub const Store = struct {
             errdefer if (created_counter) self.removeCounterLocked(shard, key, hash);
             // Pre-create the node's entry at its current value so
             // the increment after the WAL append allocates nothing.
-            const node_value = counter.getEntry(node) + delta;
-            try counter.setEntry(self.allocator, node, counter.getEntry(node));
-            total = counter.total() + delta;
+            // Saturating (crdt.addClamped): an entry at maxInt
+            // must not overflow-panic/wrap, and the predicted
+            // total must match increment()'s actual result.
+            const current_entry = counter.getEntry(node);
+            const node_value = crdt.addClamped(current_entry, delta);
+            try counter.setEntry(self.allocator, node, current_entry);
+            total = crdt.addClamped(counter.total(), @as(i128, node_value) - current_entry);
             // Mirror into the plain value map so GET works; prepare
             // it now, commit it after the WAL append.
             var num_buf: [32]u8 = undefined;
@@ -930,7 +934,8 @@ pub const Store = struct {
         var i: usize = 0;
         while (src.entryAt(i)) |entry| : (i += 1) {
             const current = counter.getEntry(entry.node);
-            if (entry.value > current) new_total += entry.value - current;
+            if (entry.value > current)
+                new_total = crdt.addClamped(new_total, @as(i128, entry.value) - current);
         }
         var num_buf: [32]u8 = undefined;
         const num = wal_mod.Wal.formatI64(&num_buf, new_total);
@@ -1026,7 +1031,10 @@ pub const Store = struct {
             // of its value-map mirror.
             const current = counter.getEntry(node);
             try counter.setEntry(self.allocator, node, current);
-            const new_total = counter.total() + @max(@as(i64, 0), value - current);
+            const new_total = crdt.addClamped(
+                counter.total(),
+                @max(@as(i128, 0), @as(i128, value) - current),
+            );
             var num_buf: [32]u8 = undefined;
             const num = wal_mod.Wal.formatI64(&num_buf, new_total);
             var mirror = try self.prepareValuePutLocked(shard, key, keyHash(key), num);
@@ -1042,9 +1050,49 @@ pub const Store = struct {
         }
     }
 
-    /// Apply an op received from a peer: WAL-log it first (so a
-    /// replicated write is durable here too), then apply it. Never
-    /// re-replicates.
+    /// Validate a replicated payload BEFORE it is WAL-logged or
+    /// applied. Exactly the four forms a peer can legitimately
+    /// send, single-space separated (as every producer formats
+    /// them), every token a validToken (printable ASCII, no
+    /// control/newline, <= 256 bytes), arity exact per verb:
+    ///   SET <key> <value>            DEL <key>
+    ///   INCR <key> <node> <absolute> ADDSET <key> <member> <tag>
+    /// INCR's node is a node id (<= 64 bytes, as --node enforces)
+    /// and its absolute value must be a non-negative i64.
+    /// Anything else is rejected and never reaches the WAL: the
+    /// old path logged malformed payloads verbatim, so one bad
+    /// datagram permanently poisoned replay and could smuggle
+    /// control bytes / oversized tokens into durable state.
+    pub fn validateReplicatedPayload(payload: []const u8) bool {
+        // Longest legitimate form is ADDSET with three max tokens.
+        if (payload.len == 0 or payload.len > 1024) return false;
+        var tokens: [4][]const u8 = undefined;
+        var count: usize = 0;
+        var it = std.mem.splitScalar(u8, payload, ' ');
+        while (it.next()) |tok| {
+            // Empty token = leading/trailing/double space.
+            if (tok.len == 0 or count == tokens.len) return false;
+            if (!validToken(tok)) return false;
+            tokens[count] = tok;
+            count += 1;
+        }
+        const verb = tokens[0];
+        if (std.mem.eql(u8, verb, "SET")) return count == 3;
+        if (std.mem.eql(u8, verb, "DEL")) return count == 2;
+        if (std.mem.eql(u8, verb, "ADDSET")) return count == 4;
+        if (std.mem.eql(u8, verb, "INCR")) {
+            if (count != 4 or tokens[2].len > 64) return false;
+            const value = std.fmt.parseInt(i64, tokens[3], 10) catch return false;
+            return value >= 0;
+        }
+        return false;
+    }
+
+    /// Apply an op received from a peer: validate, WAL-log it
+    /// first (so a replicated write is durable here too), then
+    /// apply it. Never re-replicates. Malformed payloads return
+    /// error.InvalidReplicatedPayload without touching the WAL
+    /// or the store.
     ///
     /// The shard mutex is held across BOTH the WAL append and the
     /// in-memory apply, exactly as local mutations hold it across
@@ -1056,15 +1104,9 @@ pub const Store = struct {
     /// live state). The flush runs after unlocking; the record's
     /// position in the WAL stream is already fixed by then.
     pub fn applyReplicated(self: *Store, payload: []const u8) !void {
-        const key_peek = payloadKey(payload) orelse {
-            // Malformed payload: preserve the old behavior of
-            // logging it (replay will skip it the same way).
-            if (self.wal) |w| {
-                try w.append(payload);
-                try w.flushForReplies();
-            }
-            return;
-        };
+        if (!validateReplicatedPayload(payload))
+            return error.InvalidReplicatedPayload;
+        const key_peek = payloadKey(payload).?;
         const shard = self.shardFor(key_peek);
         {
             shard.mutex.lock();
@@ -1077,7 +1119,10 @@ pub const Store = struct {
 
     // -- wire protocol ------------------------------------------------------
 
-    fn validToken(tok: []const u8) bool {
+    /// Printable ASCII token, 1..256 bytes, no spaces/control.
+    /// Public: the VM host imports enforce the same rule on guest
+    /// slices that the wire protocol enforces on client tokens.
+    pub fn validToken(tok: []const u8) bool {
         if (tok.len == 0 or tok.len > max_token_len) return false;
         // Branchless accumulate: printable ASCII excluding space
         // (0x21..0x7e). One predictable loop, no early-exit branch
@@ -1268,9 +1313,18 @@ pub const Store = struct {
             .unknown, .empty, .too_many => {},
         }
 
-        try out.appendSlice(allocator, "-ERR unknown command '");
-        try out.appendSlice(allocator, parsed.tokens[0]);
-        try out.appendSlice(allocator, "'\n");
+        // Never reflect raw client bytes: echo the command only
+        // when it is a short printable token, else a generic
+        // error (binary/control input must not come back on the
+        // wire or into logs that capture replies).
+        const cmd = parsed.tokens[0];
+        if (cmd.len <= 64 and validToken(cmd)) {
+            try out.appendSlice(allocator, "-ERR unknown command '");
+            try out.appendSlice(allocator, cmd);
+            try out.appendSlice(allocator, "'\n");
+        } else {
+            try out.appendSlice(allocator, "-ERR unknown command\n");
+        }
         return .replied;
     }
 
@@ -1402,6 +1456,104 @@ test "kv: wal replay restores state" {
 }
 
 const testing = std.testing;
+
+test "kv: replicated payload validation rejects malformed before WAL" {
+    const alloc = testing.allocator;
+    // Valid forms.
+    for ([_][]const u8{
+        "SET k v",
+        "DEL k",
+        "INCR k node-a 0",
+        "INCR k node-a 9223372036854775807",
+        "ADDSET k m node-a:1",
+    }) |payload| try testing.expect(Store.validateReplicatedPayload(payload));
+    // Malformed: wrong arity, unknown verb, control/newline bytes,
+    // double/leading/trailing space, negative/overflowing counter,
+    // oversized node id.
+    for ([_][]const u8{
+        "",
+        "SET k",
+        "SET k v extra",
+        "DEL",
+        "DEL k extra",
+        "INCR k node-a",
+        "INCR k node-a -1",
+        "INCR k node-a 9223372036854775808",
+        "INCR k node-a 1x",
+        "ADDSET k m",
+        "BOGUS k v",
+        "SET k v\nDEL k",
+        "SET k bad\x01value",
+        "SET  k v",
+        " SET k v",
+        "SET k v ",
+        "INCR k nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn 1",
+    }) |payload| try testing.expect(!Store.validateReplicatedPayload(payload));
+
+    // Rejected payloads are neither applied nor WAL-logged.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const wal_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/wal.log", .{tmp.sub_path});
+    defer alloc.free(wal_path);
+    {
+        var w = try wal_mod.Wal.open(alloc, wal_path);
+        defer w.close();
+        var store = Store.init(alloc, "node-a", &w, null);
+        defer store.deinit();
+        try testing.expectError(
+            error.InvalidReplicatedPayload,
+            store.applyReplicated("SET evil v\nDEL k"),
+        );
+        try testing.expectError(
+            error.InvalidReplicatedPayload,
+            store.applyReplicated("INCR ctr node-b -5"),
+        );
+        try store.applyReplicated("SET good yes");
+        // Counter saturation through replication: no panic/wrap.
+        try store.applyReplicated("INCR ctr node-b 9223372036854775807");
+        try store.applyReplicated("INCR ctr node-c 9223372036854775807");
+        const ctr = try store.get("ctr", alloc);
+        defer if (ctr) |c| alloc.free(c);
+        try testing.expectEqualStrings("9223372036854775807", ctr.?);
+        // Local INCR on a saturated counter stays at the ceiling.
+        try testing.expectEqual(
+            std.math.maxInt(i64),
+            try store.incr("ctr"),
+        );
+    }
+    const Ctx = struct {
+        count: usize = 0,
+        fn apply(ctx: *anyopaque, payload: []const u8) !void {
+            _ = payload;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.count += 1;
+        }
+    };
+    var ctx = Ctx{};
+    const res = try wal_mod.Wal.replay(alloc, wal_path, Ctx.apply, &ctx);
+    // Only the valid ops were logged: three replicated + the
+    // local INCR. The two rejected payloads never reached the WAL.
+    try testing.expectEqual(@as(usize, 4), res.applied);
+    try testing.expect(!res.truncated_tail);
+}
+
+test "kv: unknown command echo never reflects raw binary" {
+    const alloc = testing.allocator;
+    var store = Store.init(alloc, "node-a", null, null);
+    defer store.deinit();
+    const check = struct {
+        fn call(s: *Store, line: []const u8, expected: []const u8) !void {
+            const r = try s.execute(line, testing.allocator);
+            defer testing.allocator.free(r);
+            try testing.expectEqualStrings(expected, r);
+        }
+    }.call;
+    try check(&store, "BOGUS x", "-ERR unknown command 'BOGUS'");
+    try check(&store, "BAD\x01CMD x", "-ERR unknown command");
+    try check(&store, "BAD\x7fCMD x", "-ERR unknown command");
+    // Overlong printable command: generic, not echoed.
+    try check(&store, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA x", "-ERR unknown command");
+}
 
 test "kv: sharded store routes keys to owners" {
     const alloc = testing.allocator;

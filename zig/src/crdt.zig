@@ -83,6 +83,19 @@ pub const InlineStr = extern struct {
     }
 };
 
+/// total + diff clamped to i64 range, computed in i128 so the
+/// intermediate cannot overflow. Counter arithmetic saturates at
+/// maxInt(i64) instead of panicking (safe builds) or wrapping
+/// negative (ReleaseFast) when a replicated entry is at/near the
+/// ceiling. Shared with kv.zig, whose predicted totals must match
+/// the counter's actual post-merge total exactly.
+pub fn addClamped(total: i64, diff: i128) i64 {
+    const sum = @as(i128, total) + diff;
+    if (sum > std.math.maxInt(i64)) return std.math.maxInt(i64);
+    if (sum < std.math.minInt(i64)) return std.math.minInt(i64);
+    return @intCast(sum);
+}
+
 /// Grow-only counter with one entry per replica.
 ///
 /// Compact layout (TigerBeetle lesson: fixed, bounded records, no
@@ -159,8 +172,14 @@ pub const GCounter = struct {
     /// up a second time.
     pub fn increment(self: *GCounter, allocator: std.mem.Allocator, node_id: []const u8, delta: i64) !i64 {
         const entry = try self.getOrCreate(allocator, node_id);
-        entry.* += delta;
-        self.cached_total += delta;
+        // Saturating: a replicated entry at maxInt(i64) (or a local
+        // counter driven there) must never overflow-panic in safe
+        // builds or wrap negative in ReleaseFast. cached_total
+        // moves by the entry's actual (post-saturation) change, so
+        // it stays consistent with the entries at the ceiling.
+        const old = entry.*;
+        entry.* = addClamped(old, delta);
+        self.cached_total = addClamped(self.cached_total, @as(i128, entry.*) - old);
         return entry.*;
     }
 
@@ -170,7 +189,12 @@ pub const GCounter = struct {
     pub fn setEntry(self: *GCounter, allocator: std.mem.Allocator, node_id: []const u8, value: i64) !void {
         const entry = try self.getOrCreate(allocator, node_id);
         if (value > entry.*) {
-            self.cached_total += value - entry.*;
+            // Saturating (see increment): value - entry.* can
+            // overflow when entry.* is very negative, and the sum
+            // of two near-max entries exceeds i64. The total pins
+            // at maxInt(i64) instead of panicking/wrapping; exact
+            // totals past that point are unrepresentable anyway.
+            self.cached_total = addClamped(self.cached_total, @as(i128, value) - entry.*);
             entry.* = value;
         }
     }
@@ -420,6 +444,34 @@ test "gcounter: concurrent increments merge correctly" {
     // Merge is idempotent and commutative.
     try a.merge(alloc, &b);
     try testing.expectEqual(@as(i64, 15), a.total());
+}
+
+test "gcounter: arithmetic saturates, never overflows" {
+    const alloc = testing.allocator;
+    const max = std.math.maxInt(i64);
+    var a = GCounter.init();
+    defer a.deinit(alloc);
+    // Replicated absolute value at the ceiling, then more.
+    try a.setEntry(alloc, "node-a", max);
+    try testing.expectEqual(max, a.total());
+    _ = try a.increment(alloc, "node-a", 1);
+    try testing.expectEqual(max, a.getEntry("node-a"));
+    try testing.expectEqual(max, a.total());
+    // A second near-max entry: total pins at max, no wrap.
+    try a.setEntry(alloc, "node-b", max);
+    try testing.expectEqual(max, a.total());
+    // Merge of maxed counters is likewise safe and idempotent.
+    var b = GCounter.init();
+    defer b.deinit(alloc);
+    try b.setEntry(alloc, "node-c", max);
+    try a.merge(alloc, &b);
+    try testing.expectEqual(max, a.total());
+    // Very negative entry raised to max: the diff saturates.
+    var c = GCounter.init();
+    defer c.deinit(alloc);
+    _ = try c.increment(alloc, "node-a", std.math.minInt(i64));
+    try c.setEntry(alloc, "node-a", max);
+    try testing.expectEqual(max, c.total());
 }
 
 test "gcounter: serialize round trip" {

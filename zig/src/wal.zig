@@ -429,20 +429,47 @@ pub const Wal = struct {
         try self.appendParts(&.{ "ADDSET ", key, " ", member, " ", tag });
     }
 
+    /// Truncate the WAL to `len` bytes (the valid prefix reported
+    /// by replay). Must run after a torn-tail replay and before
+    /// any new append is accepted: appending after the corrupt
+    /// tail would strand every later record behind it, because
+    /// the next replay stops at the same corrupt line and those
+    /// acknowledged writes would silently vanish. Callers treat
+    /// failure as fatal (fail closed) rather than serve on a WAL
+    /// whose future appends cannot be replayed.
+    pub fn truncate(self: *Wal, len: u64) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.file.truncate(len);
+    }
+
+    /// Terminate a final record that replay applied but that has
+    /// no trailing newline (torn exactly at the newline byte):
+    /// without this, the next append would concatenate onto that
+    /// line and corrupt both records for the following replay.
+    pub fn terminateLastLine(self: *Wal) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.file.writeAll("\n");
+        try self.file.dataSync();
+    }
+
     /// Replay the whole file, streaming it in 1 MiB chunks so WAL
     /// size is not capped by a whole-file read. `apply` is called
     /// for every valid record (payload without checksum). Stops at
     /// the first corrupt line and reports how many records were
-    /// applied and whether the tail was cut. A full chunk with no
+    /// applied, whether the tail was cut, and `valid_len`: the
+    /// file offset of the first corrupt byte (end of the valid
+    /// prefix), for truncate() above. A full chunk with no
     /// newline in it is a corrupt tail, not a reason to loop.
     pub fn replay(
         allocator: std.mem.Allocator,
         path: []const u8,
         apply: *const fn (ctx: *anyopaque, payload: []const u8) anyerror!void,
         ctx: *anyopaque,
-    ) !struct { applied: usize, truncated_tail: bool } {
+    ) !struct { applied: usize, truncated_tail: bool, valid_len: u64, ends_with_newline: bool } {
         const file = sys.File.openRead(path) catch |err| switch (err) {
-            error.FileNotFound => return .{ .applied = 0, .truncated_tail = false },
+            error.FileNotFound => return .{ .applied = 0, .truncated_tail = false, .valid_len = 0, .ends_with_newline = true },
             else => return err,
         };
         defer file.close();
@@ -451,53 +478,68 @@ pub const Wal = struct {
         const buf = try allocator.alloc(u8, chunk_len);
         defer allocator.free(buf);
         var filled: usize = 0; // valid bytes in buf (partial tail at front)
+        var base_offset: u64 = 0; // file offset of buf[0]
+        var valid_len: u64 = 0; // offset just past the last valid record
         var applied: usize = 0;
         var truncated_tail = false;
         var eof = false;
+        var ends_with_newline = true; // empty file needs no repair
 
         while (!truncated_tail) {
             // Process every complete line currently buffered.
             var start: usize = 0;
             while (std.mem.indexOfScalarPos(u8, buf[0..filled], start, '\n')) |nl| {
                 const line = buf[start..nl];
+                const line_start = start;
                 start = nl + 1;
-                if (line.len == 0) continue;
+                if (line.len == 0) {
+                    valid_len = base_offset + start;
+                    continue;
+                }
                 if (!try applyLine(line, apply, ctx)) {
                     truncated_tail = true;
+                    valid_len = base_offset + line_start;
                     break;
                 }
                 applied += 1;
+                valid_len = base_offset + start;
             }
             if (truncated_tail) break;
             // Shift the partial tail to the front.
             const tail = buf[start..filled];
             std.mem.copyForwards(u8, buf[0..tail.len], tail);
             filled = tail.len;
+            base_offset += start;
             if (eof) {
                 // Final line without a trailing newline: same
                 // treatment as the old whole-file split.
                 if (filled > 0) {
                     if (try applyLine(buf[0..filled], apply, ctx)) {
                         applied += 1;
+                        valid_len = base_offset + filled;
                     } else {
                         truncated_tail = true;
+                        valid_len = base_offset;
                     }
                 }
                 break;
             }
             if (filled == buf.len) {
                 // 1 MiB with no newline: corrupt tail, do not loop.
+                // The corrupt line starts at the buffer front.
                 truncated_tail = true;
+                valid_len = base_offset;
                 break;
             }
             const n = try std.posix.read(file.fd, buf[filled..]);
             if (n == 0) {
                 eof = true;
             } else {
+                ends_with_newline = buf[filled + n - 1] == '\n';
                 filled += n;
             }
         }
-        return .{ .applied = applied, .truncated_tail = truncated_tail };
+        return .{ .applied = applied, .truncated_tail = truncated_tail, .valid_len = valid_len, .ends_with_newline = ends_with_newline };
     }
 
     /// Verify and apply one line. Returns false on a corrupt line.
@@ -588,6 +630,93 @@ test "wal: torn tail is ignored, not replayed" {
     try testing.expectEqual(@as(usize, 1), res.applied);
     try testing.expect(res.truncated_tail);
     try testing.expectEqual(@as(usize, 1), ctx.count);
+}
+
+test "wal: write after torn-tail recovery survives second restart" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/wal.log", .{tmp.sub_path});
+    defer alloc.free(path);
+
+    {
+        var wal = try Wal.open(alloc, path);
+        defer wal.close();
+        try wal.appendSet("good", "yes");
+        try wal.flushForReplies();
+    }
+    // Torn tail, plus a valid-looking record stranded behind it.
+    {
+        const f = try sys.File.openAppend(path);
+        defer f.close();
+        try f.writeAll("SET torn half-a-checksu\nSET stranded nope\n");
+    }
+    const Ctx = struct {
+        seen: std.ArrayList([]u8) = .empty,
+        fn apply(ctx: *anyopaque, payload: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try self.seen.append(testing.allocator, try testing.allocator.dupe(u8, payload));
+        }
+        fn deinit(self: *@This()) void {
+            for (self.seen.items) |x| testing.allocator.free(x);
+            self.seen.deinit(testing.allocator);
+        }
+    };
+    var ctx = Ctx{};
+    defer ctx.deinit();
+    const res = try Wal.replay(alloc, path, Ctx.apply, &ctx);
+    try testing.expectEqual(@as(usize, 1), res.applied);
+    try testing.expect(res.truncated_tail);
+    // "SET good yes" + ' ' + 16 hex + '\n' = 30 bytes of valid prefix.
+    try testing.expectEqual(@as(u64, 30), res.valid_len);
+
+    // Recovery exactly as main does it: truncate to the valid
+    // prefix before accepting writes, then append a new record.
+    {
+        var wal = try Wal.open(alloc, path);
+        defer wal.close();
+        try wal.truncate(res.valid_len);
+        try wal.appendSet("after", "recovery");
+        try wal.flushForReplies();
+    }
+    // Second restart: both the pre-crash and post-recovery
+    // records replay; the stranded record is gone for good.
+    var ctx2 = Ctx{};
+    defer ctx2.deinit();
+    const res2 = try Wal.replay(alloc, path, Ctx.apply, &ctx2);
+    try testing.expectEqual(@as(usize, 2), res2.applied);
+    try testing.expect(!res2.truncated_tail);
+    try testing.expectEqualStrings("SET good yes", ctx2.seen.items[0]);
+    try testing.expectEqualStrings("SET after recovery", ctx2.seen.items[1]);
+
+    // Final record torn exactly at its newline: replay applies
+    // it, terminateLastLine separates it from the next append.
+    {
+        const f = try sys.File.openAppend(path);
+        defer f.close();
+        // Remove the trailing newline of the last record: file is
+        // 30 + ("SET after recovery" + 18) = 66 bytes.
+        try f.truncate(65);
+    }
+    var ctx3 = Ctx{};
+    defer ctx3.deinit();
+    const res3 = try Wal.replay(alloc, path, Ctx.apply, &ctx3);
+    try testing.expectEqual(@as(usize, 2), res3.applied);
+    try testing.expect(!res3.truncated_tail);
+    try testing.expect(!res3.ends_with_newline);
+    {
+        var wal = try Wal.open(alloc, path);
+        defer wal.close();
+        try wal.terminateLastLine();
+        try wal.appendSet("third", "record");
+        try wal.flushForReplies();
+    }
+    var ctx4 = Ctx{};
+    defer ctx4.deinit();
+    const res4 = try Wal.replay(alloc, path, Ctx.apply, &ctx4);
+    try testing.expectEqual(@as(usize, 3), res4.applied);
+    try testing.expect(!res4.truncated_tail);
+    try testing.expectEqualStrings("SET third record", ctx4.seen.items[2]);
 }
 
 test "wal: streaming replay crosses chunk boundary, no size cap" {

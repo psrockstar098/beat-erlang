@@ -25,6 +25,19 @@
 //! Gossip port is TCP port + 1000 (documented, so `--peers` only needs
 //! TCP addresses). IPv4 only in v1.
 //!
+//! Sender check: OP / SYNC_REQ / PING are acted on ONLY when the
+//! sender matches a configured peer — source IP + advertised
+//! gossip port, or (old format, UDP only) the exact source
+//! address. Anything else is dropped silently: an unauthenticated
+//! OP would otherwise be a remote write into the store + WAL, and
+//! an unauthenticated SYNC_REQ a full-state dump to an arbitrary
+//! address. This is an allowlist, not authentication — UDP source
+//! addresses can be spoofed and the advertised port is a claim —
+//! so gossip still belongs on a private network/VPN (see
+//! docs/security.md). With no peers configured gossip is never
+//! started (main.zig), and handleMessage drops everything anyway
+//! because no sender can match an empty peer table.
+//!
 //! TCP FALLBACK (this VM blocks UDP): the sandbox this code was built on
 //! returns EPERM for *every* UDP sendto — even to 127.0.0.1, even to the
 //! socket's own port (verified 2026-12-11).
@@ -578,7 +591,9 @@ pub const Gossip = struct {
 
         // Mark the sender alive (any message counts as liveness).
         // First match only: identity is one peer, not every peer
-        // sharing an IP.
+        // sharing an IP. `matched` is also the sender check for
+        // the actions below.
+        var matched = false;
         self.mutex.lock();
         for (0..self.peers.len) |i| {
             const peer_addr = self.peers.items(.addr)[i];
@@ -588,6 +603,7 @@ pub const Gossip = struct {
             else
                 !tcp and peer_addr.addr == from.addr and peer_addr.port == from.port;
             if (addr_match) {
+                matched = true;
                 self.peers.items(.last_seen_ms)[i] = now;
                 self.peers.items(.last_ack_ms)[i] = now;
                 if (self.peers.items(.status)[i] != .alive) {
@@ -599,6 +615,14 @@ pub const Gossip = struct {
         }
         self.mutex.unlock();
 
+        // Sender check (see module doc): state-changing or
+        // state-disclosing messages from a non-peer are dropped.
+        // ACK needs no gate — it only records liveness, which the
+        // match above already restricts to configured peers.
+        if (!matched and (std.mem.eql(u8, kind, "OP") or
+            std.mem.eql(u8, kind, "SYNC_REQ") or
+            std.mem.eql(u8, kind, "PING"))) return;
+
         // Reply destination: sender IP + advertised gossip port.
         var dest = from.*;
         if (advertised_port) |port| {
@@ -606,6 +630,9 @@ pub const Gossip = struct {
         }
 
         if (std.mem.eql(u8, kind, "PING")) {
+            // seq is echoed in the ACK; only echo a plain number.
+            if (seq.len == 0 or seq.len > 20) return;
+            for (seq) |ch| if (!std.ascii.isDigit(ch)) return;
             var reply: [256]u8 = undefined;
             const msg = std.fmt.bufPrint(&reply, "ACK {s} {s} {d}", .{ self.node_id, seq, self.gossip_port }) catch return;
             // Via sendToAddr, not back over the inbound TCP
@@ -616,7 +643,13 @@ pub const Gossip = struct {
             // Liveness already recorded above.
         } else if (std.mem.eql(u8, kind, "OP")) {
             self.store.applyReplicated(payload.?) catch |err| {
-                std.debug.print("gossip: apply replicated op failed: {}\n", .{err});
+                // Malformed payloads are dropped silently (a peer
+                // sending garbage must not become a log flood);
+                // real failures (WAL/alloc) still surface.
+                if (err != error.InvalidReplicatedPayload) {
+                    std.debug.print("gossip: apply replicated op failed: {}\n", .{err});
+                }
+                return;
             };
             _ = self.ops_received.fetchAdd(1, .monotonic);
         } else if (std.mem.eql(u8, kind, "SYNC_REQ")) {
@@ -835,7 +868,20 @@ test "gossip: old-format OP with irregular spacing applies" {
         .peers = .empty,
     };
     defer gossip.tcp_fds.deinit(alloc);
-    defer gossip.peers.deinit(alloc);
+    defer {
+        for (gossip.peers.items(.host)) |host| alloc.free(host);
+        for (gossip.peers.items(.ack_history)) |*h| h.deinit();
+        gossip.peers.deinit(alloc);
+    }
+    // The sender (127.0.0.1, gossip port 16558) is a configured
+    // peer: old-format OPs require the exact UDP source match,
+    // new-format OPs the IP + advertised-port match.
+    try gossip.peers.append(alloc, .{
+        .host = try alloc.dupe(u8, "127.0.0.1"),
+        .tcp_port = 15558,
+        .addr = sys.ipv4Loopback(16558),
+        .ack_history = std.BitStack.init(alloc),
+    });
     const from = sys.ipv4Loopback(16558);
     gossip.handleMessage("OP  SET k-double v1", &from, false);
     gossip.handleMessage("  OP SET k-leading v2", &from, false);
@@ -850,6 +896,72 @@ test "gossip: old-format OP with irregular spacing applies" {
         try std.testing.expectEqualStrings(kv[1], v.?);
     }
     try std.testing.expectEqual(@as(u64, 3), gossip.ops_received.load(.monotonic));
+}
+
+test "gossip: OP/SYNC_REQ/PING from a non-peer are dropped" {
+    // Regression: handleMessage applied OPs (and answered
+    // SYNC_REQ with full state) from ANY sender — an
+    // unauthenticated remote write + state dump on the gossip
+    // port. Only configured peers may drive those actions.
+    const alloc = std.testing.allocator;
+    var store = kv_mod.Store.init(alloc, "node-a", null, null);
+    defer store.deinit();
+    var gossip = Gossip{
+        .allocator = alloc,
+        .node_id = "node-a",
+        .store = &store,
+        .gossip_port = 16567,
+        .sock = -1,
+        .peers = .empty,
+    };
+    defer gossip.tcp_fds.deinit(alloc);
+    defer {
+        for (gossip.peers.items(.host)) |host| alloc.free(host);
+        for (gossip.peers.items(.ack_history)) |*h| h.deinit();
+        gossip.peers.deinit(alloc);
+    }
+    // One configured peer: 127.0.0.1 gossip port 16568.
+    try gossip.peers.append(alloc, .{
+        .host = try alloc.dupe(u8, "127.0.0.1"),
+        .tcp_port = 15568,
+        .addr = sys.ipv4Loopback(16568),
+        .ack_history = std.BitStack.init(alloc),
+    });
+
+    // Non-peer: neither its source address nor its advertised
+    // gossip port matches the configured peer.
+    const stranger = sys.ipv4Loopback(19999);
+    gossip.handleMessage("OP node-x 19999 SET evil v", &stranger, false);
+    gossip.handleMessage("OP SET evil-old v", &stranger, false);
+    // Old format over TCP (ephemeral source) never matches.
+    const peer_addr = sys.ipv4Loopback(16568);
+    gossip.handleMessage("OP SET evil-tcp v", &peer_addr, true);
+    // SYNC_REQ / PING from a non-peer: dropped before any reply
+    // is attempted (sock is -1; a reply attempt would be the bug
+    // this guards, and ops/state assertions below pin the OPs).
+    gossip.handleMessage("SYNC_REQ node-x 19999", &stranger, false);
+    gossip.handleMessage("PING node-x 1 19999", &stranger, false);
+
+    for ([_][]const u8{ "evil", "evil-old", "evil-tcp" }) |key| {
+        const v = try store.get(key, alloc);
+        try std.testing.expect(v == null);
+    }
+    try std.testing.expectEqual(@as(u64, 0), gossip.ops_received.load(.monotonic));
+
+    // The configured peer's OP applies (new format: source IP +
+    // advertised port; here the UDP source is the peer itself).
+    gossip.handleMessage("OP node-b 16568 SET good yes", &peer_addr, false);
+    // Same peer via the TCP fallback shape: ephemeral source
+    // port, identity from IP + advertised gossip port.
+    const ephemeral = sys.ipv4Loopback(41000);
+    gossip.handleMessage("OP node-b 16568 SET good-tcp yes2", &ephemeral, true);
+    const v1 = try store.get("good", alloc);
+    defer if (v1) |v| alloc.free(v);
+    try std.testing.expectEqualStrings("yes", v1.?);
+    const v2 = try store.get("good-tcp", alloc);
+    defer if (v2) |v| alloc.free(v);
+    try std.testing.expectEqualStrings("yes2", v2.?);
+    try std.testing.expectEqual(@as(u64, 2), gossip.ops_received.load(.monotonic));
 }
 
 test "gossip: sendTcp delivers a large payload whole" {
