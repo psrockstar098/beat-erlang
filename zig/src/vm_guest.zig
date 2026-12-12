@@ -160,6 +160,14 @@ const Reply = struct {
     }
 
     fn addInt(self: *Reply, v: i64) void {
+        // Hot replies are small non-negative ints (DEL/HASSET
+        // 0|1, SELF/SPAWN/SEND ids): one digit, no division
+        // loop, no tmp buffer round-trip.
+        if (v >= 0 and v <= 9) {
+            self.buf[self.len] = @intCast('0' + v);
+            self.len += 1;
+            return;
+        }
         if (v < 0) {
             self.add("-");
             // Wrapping negate: -%minInt(i64) bit-casts to 2^63,
@@ -190,6 +198,31 @@ fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
+/// Actor id for SEND: decimal i32, optional sign, anything
+/// else -1. Hand-rolled so std.fmt stays out of the guest
+/// (decoded code is per-actor memory); same acceptance as
+/// std.fmt.parseInt(i32, s, 10) for token-shaped input.
+fn parseActorId(s: []const u8) i32 {
+    if (s.len == 0) return -1;
+    var i: usize = 0;
+    var neg = false;
+    if (s[0] == '+' or s[0] == '-') {
+        neg = s[0] == '-';
+        i = 1;
+        if (s.len == 1) return -1;
+    }
+    var v: i64 = 0;
+    while (i < s.len) : (i += 1) {
+        const ch = s[i];
+        if (ch < '0' or ch > '9') return -1;
+        v = v * 10 + (ch - '0');
+        if (v > 2147483648) return -1;
+    }
+    const signed = if (neg) -v else v;
+    if (signed > 2147483647 or signed < -2147483648) return -1;
+    return @intCast(signed);
+}
+
 fn unknown(reply: *Reply, cmd: []const u8) void {
     // Never reflect raw client bytes: echo only a short printable
     // token, else a generic error (same rule as the raw path).
@@ -211,13 +244,13 @@ fn run(cmd: []const u8, args: []const []const u8, reply: *Reply) bool {
             if (cmd[0] == 'G' and eql(cmd, "GET")) {
                 if (args.len != 1) {
                     reply.add("-ERR GET needs <key>\n");
-                } else if (!validToken(args[0])) {
-                    reply.add("-ERR bad key\n");
                 } else {
                     // Value lands after the '$' prefix in the reply buffer.
                     const cap: i32 = @intCast(reply.buf.len - 2);
                     const n = kv_get(args[0].ptr, @intCast(args[0].len), reply.buf.ptr + 1, cap);
-                    if (n < 0) {
+                    if (n == -2) {
+                        reply.add("-ERR bad key\n");
+                    } else if (n < 0) {
                         reply.add("$-1\n");
                     } else if (n > cap) {
                         reply.add("-ERR value too large\n");
@@ -230,21 +263,24 @@ fn run(cmd: []const u8, args: []const []const u8, reply: *Reply) bool {
             } else if (cmd[0] == 'S' and eql(cmd, "SET")) {
                 if (args.len != 2) {
                     reply.add("-ERR SET needs <key> <value>\n");
-                } else if (!validToken(args[0]) or !validToken(args[1])) {
-                    reply.add("-ERR key/value must be printable ASCII, max 256 bytes, no spaces\n");
-                } else if (kv_set(args[0].ptr, @intCast(args[0].len), args[1].ptr, @intCast(args[1].len)) != 0) {
-                    reply.add("-ERR store error\n");
                 } else {
-                    reply.add("+OK\n");
+                    const rc = kv_set(args[0].ptr, @intCast(args[0].len), args[1].ptr, @intCast(args[1].len));
+                    if (rc == -2) {
+                        reply.add("-ERR key/value must be printable ASCII, max 256 bytes, no spaces\n");
+                    } else if (rc != 0) {
+                        reply.add("-ERR store error\n");
+                    } else {
+                        reply.add("+OK\n");
+                    }
                 }
             } else if (cmd[0] == 'D' and eql(cmd, "DEL")) {
                 if (args.len != 1) {
                     reply.add("-ERR DEL needs <key>\n");
-                } else if (!validToken(args[0])) {
-                    reply.add("-ERR bad key\n");
                 } else {
                     const rc = kv_del(args[0].ptr, @intCast(args[0].len));
-                    if (rc < 0) {
+                    if (rc == -2) {
+                        reply.add("-ERR bad key\n");
+                    } else if (rc < 0) {
                         reply.add("-ERR store error\n");
                     } else {
                         reply.add(":");
@@ -268,7 +304,7 @@ fn run(cmd: []const u8, args: []const []const u8, reply: *Reply) bool {
                 if (args.len != 2) {
                     reply.add("-ERR SEND needs <actor-id> <word>\n");
                 } else {
-                    const to = std.fmt.parseInt(i32, args[0], 10) catch -1;
+                    const to = parseActorId(args[0]);
                     reply.add(":");
                     reply.addInt(if (to < 0) -1 else send(to, args[1].ptr, @intCast(args[1].len)));
                     reply.add("\n");
@@ -286,11 +322,12 @@ fn run(cmd: []const u8, args: []const []const u8, reply: *Reply) bool {
             } else if (cmd[0] == 'I' and eql(cmd, "INCR")) {
                 if (args.len != 1) {
                     reply.add("-ERR INCR needs <key>\n");
-                } else if (!validToken(args[0])) {
-                    reply.add("-ERR bad key\n");
                 } else {
                     var value: i64 = 0;
-                    if (kv_incr(args[0].ptr, @intCast(args[0].len), &value) != 0) {
+                    const rc = kv_incr(args[0].ptr, @intCast(args[0].len), &value);
+                    if (rc == -2) {
+                        reply.add("-ERR bad key\n");
+                    } else if (rc != 0) {
                         reply.add("-ERR store error\n");
                     } else {
                         reply.add(":");
@@ -320,22 +357,28 @@ fn run(cmd: []const u8, args: []const []const u8, reply: *Reply) bool {
             if (cmd[0] == 'A' and eql(cmd, "ADDSET")) {
                 if (args.len != 2) {
                     reply.add("-ERR ADDSET needs <key> <member>\n");
-                } else if (!validToken(args[0]) or !validToken(args[1])) {
-                    reply.add("-ERR key/member must be printable ASCII, max 256 bytes, no spaces\n");
-                } else if (kv_addset(args[0].ptr, @intCast(args[0].len), args[1].ptr, @intCast(args[1].len)) != 0) {
-                    reply.add("-ERR store error\n");
                 } else {
-                    reply.add("+OK\n");
+                    const rc = kv_addset(args[0].ptr, @intCast(args[0].len), args[1].ptr, @intCast(args[1].len));
+                    if (rc == -2) {
+                        reply.add("-ERR key/member must be printable ASCII, max 256 bytes, no spaces\n");
+                    } else if (rc != 0) {
+                        reply.add("-ERR store error\n");
+                    } else {
+                        reply.add("+OK\n");
+                    }
                 }
             } else if (cmd[0] == 'H' and eql(cmd, "HASSET")) {
                 if (args.len != 2) {
                     reply.add("-ERR HASSET needs <key> <member>\n");
-                } else if (!validToken(args[0]) or !validToken(args[1])) {
-                    reply.add("-ERR bad key/member\n");
                 } else {
-                    reply.add(":");
-                    reply.addInt(kv_hasset(args[0].ptr, @intCast(args[0].len), args[1].ptr, @intCast(args[1].len)));
-                    reply.add("\n");
+                    const rc = kv_hasset(args[0].ptr, @intCast(args[0].len), args[1].ptr, @intCast(args[1].len));
+                    if (rc == -2) {
+                        reply.add("-ERR bad key/member\n");
+                    } else {
+                        reply.add(":");
+                        reply.addInt(rc);
+                        reply.add("\n");
+                    }
                 }
             } else unknown(reply, cmd);
         },

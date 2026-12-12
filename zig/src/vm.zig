@@ -29,7 +29,7 @@
 //! * One instance per connection does not scale to 50k+ held
 //!   connections (each instance carries at least a 64 KiB linear
 //!   memory), so connections are pinned round-robin onto a bounded
-//!   actor pool (--vm-actors, default 16). Per-connection FIFO
+//!   actor pool (--vm-actors, default 4). Per-connection FIFO
 //!   holds because dispatch is synchronous in the epoll loop.
 //!   Spawned actors beyond the pool are real extra instances.
 //!
@@ -40,15 +40,25 @@
 //!           env.log(ptr, len) void
 //!           env.send(to, ptr, len) i32        (0 ok, -1 no actor/full)
 //!           env.spawn(module_id) i32         (new actor id, -1 failed)
-//!           env.kv_get(kp,kl,op,oc) i32      (full value len, -1 missing;
-//!                                              copies min(len, oc) bytes)
-//!           env.kv_set(kp,kl,vp,vl) i32      (0 ok, -1 error)
-//!           env.kv_del(kp,kl) i32            (1 deleted, 0 absent, -1 error)
-//!           env.kv_incr(kp,kl,out) i32       (0 ok + i64 LE at out, -1 error;
-//!                                              out-param so a legit -1 value
-//!                                              cannot collide with the error)
-//!           env.kv_addset(kp,kl,mp,ml) i32   (0 ok, -1 error)
-//!           env.kv_hasset(kp,kl,mp,ml) i32   (1 present, 0 absent)
+//!           env.kv_get(kp,kl,op,oc) i32      (full value len, -1 missing,
+//!                                              -2 bad key; copies
+//!                                              min(len, oc) bytes)
+//!           env.kv_set(kp,kl,vp,vl) i32      (0 ok, -1 error, -2 bad token)
+//!           env.kv_del(kp,kl) i32            (1 deleted, 0 absent, -1 error,
+//!                                              -2 bad key)
+//!           env.kv_incr(kp,kl,out) i32       (0 ok + i64 LE at out, -1 error,
+//!                                              -2 bad key; out-param so a
+//!                                              legit -1 value cannot collide
+//!                                              with the error)
+//!           env.kv_addset(kp,kl,mp,ml) i32   (0 ok, -1 error, -2 bad token)
+//!           env.kv_hasset(kp,kl,mp,ml) i32   (1 present, 0 absent,
+//!                                              -2 bad token)
+//!   Bad token (-2) is distinct from missing/error so the guest
+//!   does not re-validate tokens in interpreted code: the host
+//!   validates once, natively, before touching the store, and
+//!   the guest maps -2 to the same wire error it used to
+//!   produce from its own check. Out-of-bounds guest pointers
+//!   stay -1 (0 for kv_hasset), as before.
 //!   exports memory, init() void,
 //!           handle(ptr, len, out, out_cap) i64
 //!             bits 0..31: reply length (<= out_cap)
@@ -70,17 +80,20 @@ const Caller = zwasm.Caller;
 pub const guest_v1 = @embedFile("vm_guest_v1");
 pub const guest_v2 = @embedFile("vm_guest_v2");
 
-/// Pool of 16: dispatch is synchronous on one host thread, so the
-/// pool bounds distinct actor state, not throughput. Measured
-/// per-instance RSS is ~0.30 MiB (64 KiB guest memory plus zwasm
-/// instance/decoded-code state; idle RSS 10.9/15.7/25.2 MiB at
-/// 16/32/64 actors), while local throughput was flat across
-/// 16/32/64 in interleaved sweeps — so the smaller pool is pure
-/// memory saving (~14 MiB vs 64, at any connection count) and a
-/// hotter interpreter working set. 16 is still far more state
-/// isolation than one thread can execute concurrently.
-/// --vm-actors overrides.
-pub const default_actors = 16;
+/// Pool of 4 per worker: dispatch is synchronous on one host
+/// thread, so the pool bounds distinct actor state, not
+/// throughput. Measured per-instance RSS is ~0.31 MiB (64 KiB
+/// guest memory plus zwasm instance/decoded-code state), and
+/// memory scales workers x actors: idle RSS at 4 workers was
+/// 27.5/17.3/12.4/9.9 MiB for 16/8/4/2 actors per worker
+/// (2026-12-12). Local A/B, interleaved: 4 beat 16 on ops/s
+/// at 2000 conns pipeline-1 (28.3-29.6k vs 26.3-27.8k, same
+/// server CPU, RSS 19.6 vs 35.3 MiB) and matched it at
+/// pipeline-64 — the smaller pool is a hotter interpreter
+/// working set, not a throughput cap. 4 is still more state
+/// isolation than one thread can execute concurrently;
+/// --vm-actors overrides for state-heavy guests.
+pub const default_actors = 4;
 pub const default_fuel: u64 = 1_000_000;
 pub const max_actors = 4096;
 pub const max_workers = 32;
@@ -851,14 +864,21 @@ fn sliceFrom(slice: []const u8, ptr: i32, len: i32) ?[]const u8 {
 }
 
 /// A guest key/value/member slice: in-bounds AND a valid wire
-/// token (printable ASCII, 1..256 bytes). The reference guest
-/// validates before calling; a custom/hostile guest must not be
-/// able to store control bytes, newlines (WAL/replication
+/// token (printable ASCII, 1..256 bytes). The host is the only
+/// validator (the guest used to duplicate this in interpreted
+/// code, ~90 fuel per token); a custom/hostile guest still
+/// cannot store control bytes, newlines (WAL/replication
 /// injection), or oversized tokens through the imports.
-fn tokenFrom(slice: []const u8, ptr: i32, len: i32) ?[]const u8 {
-    const tok = sliceFrom(slice, ptr, len) orelse return null;
-    if (!Store.validToken(tok)) return null;
-    return tok;
+/// `bad` (in-bounds but not a wire token) is reported to the
+/// guest as -2 so it can emit its bad-token wire error;
+/// `oob` (negative/out-of-bounds ptr/len) stays the generic
+/// error it always was.
+const TokenResult = union(enum) { ok: []const u8, oob, bad };
+
+fn tokenFrom(slice: []const u8, ptr: i32, len: i32) TokenResult {
+    const tok = sliceFrom(slice, ptr, len) orelse return .oob;
+    if (!Store.validToken(tok)) return .bad;
+    return .{ .ok = tok };
 }
 
 fn outFrom(slice: []u8, ptr: i32, len: i32) ?[]u8 {
@@ -867,11 +887,6 @@ fn outFrom(slice: []u8, ptr: i32, len: i32) ?[]u8 {
     const n: usize = @intCast(len);
     if (p > slice.len or n > slice.len - p) return null;
     return slice[p..][0..n];
-}
-
-fn guestOutSlice(caller: *Caller, ptr: i32, len: i32) ?[]u8 {
-    const slice = guestMem(caller) orelse return null;
-    return outFrom(slice, ptr, len);
 }
 
 fn hostSelfId(caller: *Caller) i32 {
@@ -936,7 +951,11 @@ fn hostSpawn(caller: *Caller, module_id: i32) i32 {
 fn hostKvGet(caller: *Caller, kp: i32, kl: i32, op: i32, oc: i32) i32 {
     const vm = caller.data(Vm);
     const mem = guestMem(caller) orelse return -1;
-    const key = tokenFrom(mem, kp, kl) orelse return -1;
+    const key = switch (tokenFrom(mem, kp, kl)) {
+        .ok => |t| t,
+        .bad => return -2,
+        .oob => return -1,
+    };
     const out = outFrom(mem, op, oc) orelse return -1;
     // Returns the full value length; > out.len means truncated.
     const n = vm.store.getIntoSlice(key, out) orelse return -1;
@@ -946,8 +965,16 @@ fn hostKvGet(caller: *Caller, kp: i32, kl: i32, op: i32, oc: i32) i32 {
 fn hostKvSet(caller: *Caller, kp: i32, kl: i32, vp: i32, vl: i32) i32 {
     const vm = caller.data(Vm);
     const mem = guestMem(caller) orelse return -1;
-    const key = tokenFrom(mem, kp, kl) orelse return -1;
-    const value = tokenFrom(mem, vp, vl) orelse return -1;
+    const key = switch (tokenFrom(mem, kp, kl)) {
+        .ok => |t| t,
+        .bad => return -2,
+        .oob => return -1,
+    };
+    const value = switch (tokenFrom(mem, vp, vl)) {
+        .ok => |t| t,
+        .bad => return -2,
+        .oob => return -1,
+    };
     vm.store.set(key, value) catch return -1;
     return 0;
 }
@@ -955,16 +982,24 @@ fn hostKvSet(caller: *Caller, kp: i32, kl: i32, vp: i32, vl: i32) i32 {
 fn hostKvDel(caller: *Caller, kp: i32, kl: i32) i32 {
     const vm = caller.data(Vm);
     const mem = guestMem(caller) orelse return -1;
-    const key = tokenFrom(mem, kp, kl) orelse return -1;
+    const key = switch (tokenFrom(mem, kp, kl)) {
+        .ok => |t| t,
+        .bad => return -2,
+        .oob => return -1,
+    };
     const deleted = vm.store.del(key) catch return -1;
     return if (deleted) 1 else 0;
 }
 
 fn hostKvIncr(caller: *Caller, kp: i32, kl: i32, out_ptr: i32) i32 {
     const vm = caller.data(Vm);
-    const out = guestOutSlice(caller, out_ptr, 8) orelse return -1;
     const mem = guestMem(caller) orelse return -1;
-    const key = tokenFrom(mem, kp, kl) orelse return -1;
+    const key = switch (tokenFrom(mem, kp, kl)) {
+        .ok => |t| t,
+        .bad => return -2,
+        .oob => return -1,
+    };
+    const out = outFrom(mem, out_ptr, 8) orelse return -1;
     const value = vm.store.incr(key) catch return -1;
     std.mem.writeInt(i64, out[0..8], value, .little);
     return 0;
@@ -973,8 +1008,16 @@ fn hostKvIncr(caller: *Caller, kp: i32, kl: i32, out_ptr: i32) i32 {
 fn hostKvAddSet(caller: *Caller, kp: i32, kl: i32, mp: i32, ml: i32) i32 {
     const vm = caller.data(Vm);
     const mem = guestMem(caller) orelse return -1;
-    const key = tokenFrom(mem, kp, kl) orelse return -1;
-    const member = tokenFrom(mem, mp, ml) orelse return -1;
+    const key = switch (tokenFrom(mem, kp, kl)) {
+        .ok => |t| t,
+        .bad => return -2,
+        .oob => return -1,
+    };
+    const member = switch (tokenFrom(mem, mp, ml)) {
+        .ok => |t| t,
+        .bad => return -2,
+        .oob => return -1,
+    };
     var tag_buf: [128]u8 = undefined;
     _ = vm.store.addSetFast(key, member, &tag_buf) catch return -1;
     return 0;
@@ -983,8 +1026,16 @@ fn hostKvAddSet(caller: *Caller, kp: i32, kl: i32, mp: i32, ml: i32) i32 {
 fn hostKvHasSet(caller: *Caller, kp: i32, kl: i32, mp: i32, ml: i32) i32 {
     const vm = caller.data(Vm);
     const mem = guestMem(caller) orelse return 0;
-    const key = tokenFrom(mem, kp, kl) orelse return 0;
-    const member = tokenFrom(mem, mp, ml) orelse return 0;
+    const key = switch (tokenFrom(mem, kp, kl)) {
+        .ok => |t| t,
+        .bad => return -2,
+        .oob => return 0,
+    };
+    const member = switch (tokenFrom(mem, mp, ml)) {
+        .ok => |t| t,
+        .bad => return -2,
+        .oob => return 0,
+    };
     return if (vm.store.hasSet(key, member)) 1 else 0;
 }
 
@@ -1019,6 +1070,14 @@ test "vm: protocol round trip inside wasm actors" {
         .{ "GET k1", "$-1\n" },
         .{ "VERSION", "+VM1\n" },
         .{ "BOGUS x", "-ERR unknown command 'BOGUS'\n" },
+        // Bad tokens: host validates (-2), guest maps to the
+        // same wire errors its own check used to produce.
+        .{ "GET k\x01", "-ERR bad key\n" },
+        .{ "SET k v\x7f", "-ERR key/value must be printable ASCII, max 256 bytes, no spaces\n" },
+        .{ "DEL k\x01", "-ERR bad key\n" },
+        .{ "INCR k\x01", "-ERR bad key\n" },
+        .{ "ADDSET s m\x01", "-ERR key/member must be printable ASCII, max 256 bytes, no spaces\n" },
+        .{ "HASSET s m\x01", "-ERR bad key/member\n" },
     };
     for (cases) |c| {
         const reply = try execLine(vm, 0, c[0]);
@@ -1244,3 +1303,39 @@ test "vm: multi-worker Vms hammer one store concurrently" {
     }
 }
 
+test "vm: guest fuel per command stays bounded" {
+    // Deterministic interpreter-cost regression guard: fuel is
+    // guest instructions executed, so this measures the guest
+    // squeeze without wall-clock noise. Bench-shaped lines
+    // (mixed rotation keys/values). Bound is the measured
+    // rotation average plus headroom; tighten it when the
+    // guest gets cheaper, never loosen it to pass.
+    var store = Store.init(testing.allocator, "node-a", null, null);
+    defer store.deinit();
+    var vm = try Vm.init(testing.allocator, &store, .{ .actors = 1 });
+    defer vm.deinit();
+    // Warm: SET creates the key/counter/set the rotation reads.
+    for ([_][]const u8{ "SET k12345:7 v12345", "INCR cnt12345", "ADDSET s12345 m7" }) |line| {
+        const r = try execLine(vm, 0, line);
+        testing.allocator.free(r);
+    }
+    const rotation = [_][]const u8{
+        "PING",             "SET k12345:7 v12345",
+        "GET k12345:7",     "INCR cnt12345",
+        "ADDSET s12345 m7", "HASSET s12345 m7",
+        "GET k12345:7",     "PING",
+    };
+    var total: u64 = 0;
+    for (rotation) |line| {
+        const r = try execLine(vm, 0, line);
+        testing.allocator.free(r);
+        const remaining = vm.actors.items[0].inst.fuelRemaining() orelse
+            return error.FuelNotMetered;
+        const used = vm.fuel - remaining;
+        total += used;
+        std.debug.print("fuel: {s} = {d}\n", .{ line, used });
+    }
+    const avg = total / rotation.len;
+    std.debug.print("fuel: mixed rotation avg = {d}\n", .{avg});
+    try testing.expect(avg <= 520);
+}
