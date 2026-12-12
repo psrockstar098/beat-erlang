@@ -23,13 +23,13 @@ against. Plain `erlc` + Make, no rebar3.
 
 ## Benchmark state
 
-CI run 48908593365 (2026-12-12, commit `1b06139`): Erlang held
-50k/100k/200k, **0 errors** — 84,466 / 81,654 / 75,672 ops/s, RSS
-932.0 MB / 1,568.6 MB / 1,892.4 MB (8,902 B/conn at 200k, p99 5.5 s,
-CPU 234%). Compare within run only — runner variance is large.
+CI run 48964552112 (2026-12-12, commit `fa08479`): Erlang held
+50k/100k/200k, **0 errors** — 87,678 / 87,302 / 80,373 ops/s, RSS
+979.4 MB / 1,572.6 MB / 1,901.7 MB (p99 5.94 s at 200k,
+CPU 231%). Compare within run only — runner variance is large.
 Earlier runs stuck at ~489 held were our connect-path bug, now fixed.
-Zig multi at 200k: 134,207 ops/s in 137.6 MB — ~1.8× the throughput at
-~1/14 the memory.
+Zig multi at 200k: 135,483 ops/s in 156.8 MB — ~1.7× the throughput at
+~1/12 the memory. Zig VM also beats Erlang now (85,678 ops/s).
 
 Known genuine cost: process + socket per connection vs Zig's 32-byte
 slot. Erlang wins on isolation, preemptive fairness, hot upgrades.

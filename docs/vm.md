@@ -97,7 +97,8 @@ upgrade must re-run this audit and that test.**
 The interpreter ceiling is real: mixed workload is ~536 fuel
 (guest instructions) per command after the guest squeeze below, and
 single-core VM held 41,352 ops/s at 200k in CI vs Erlang's 75,672
-(multi-scheduler). Options:
+(multi-scheduler). Multi-worker landed: 85,678 ops/s at 200k in CI
+run 48964552112, beating Erlang's 80,373 in the same run. Options:
 
 - **Per-worker zwasm Engines (chosen):** keeps isolation, fuel,
   hot-swap and the guest ABI exactly; scales the interpreter across
@@ -162,10 +163,9 @@ Mixed rotation average: ~666 → ~536 fuel/cmd (−20%).
   serialize.
 - **Actor pool, not actor-per-connection.** Connections pin round-robin onto
   a bounded pool per worker (default 16; ~0.30 MiB RSS per actor).
-- **Capacity today:** holds 200k, 0 errors — 41,352 ops/s, 82.6 MB,
-  338 B/conn at 200k (CI run 48908593365, 2026-12-12, single-worker).
-  Multi-worker + guest squeeze numbers land with the next CI ramp;
-  not claimed until measured there.
+- **Capacity today:** holds 200k, 0 errors — 85,678 ops/s, 153.3 MB,
+  268% CPU at 200k (CI run 48964552112, 2026-12-12, multi-worker),
+  beating Erlang's 80,373 ops/s in the same run.
 - Binary ~23.6 MB vs ~5.8 MB raw. mTLS and `--threaded` don't combine with
   `--vm` yet.
 

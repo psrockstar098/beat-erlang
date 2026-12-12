@@ -5,19 +5,19 @@ the Zig variants. It is a 32-byte slot in a table.** One thread with
 `epoll` watches all of them and only touches the ones that sent
 something. That is the whole trick. Everything below is detail.
 
-Measured at 200,000 held connections (CI run 48908593365, commit
-`1b06139`, 4 vCPU runner shared by client and server, mixed workload,
+Measured at 200,000 held connections (CI run 48964552112, commit
+`fa08479`, 4 vCPU runner shared by client and server, mixed workload,
 pipeline 1, 0 errors everywhere). Runner variance is 20–40% between
 runs — compare within one run only.
 
-| Variant | Held | Ops/s | CPU | RSS | Bytes/conn |
-|---|---:|---:|---:|---:|---:|
-| Zig single | 200k | 94,983 | 99% | 111.9 MB | 474 |
-| Zig multi | 200k | 134,207 | 157% | 137.6 MB | 687 |
-| Zig VM | 200k | 41,352 | 96% | 82.6 MB | 338 |
-| Erlang | 200k | 75,672 | 234% | 1,892.4 MB | 8,902 |
+| Variant | Held | Ops/s | CPU | RSS |
+|---|---:|---:|---:|---:|
+| Zig single | 200k | 95,907 | 96% | 121 MB |
+| Zig multi | 200k | 135,483 | 159% | 156.8 MB |
+| Zig VM | 200k | 85,678 | 268% | 153.3 MB |
+| Erlang | 200k | 80,373 | 231% | 1,901.7 MB |
 
-CPU 100% = one core. Bytes/conn = (RSS − idle RSS) ÷ held.
+CPU 100% = one core. VM is multi-worker now and beats Erlang.
 
 ## The four ways to hold 200k connections
 
@@ -25,7 +25,7 @@ CPU 100% = one core. Bytes/conn = (RSS − idle RSS) ÷ held.
 |---|---|---|---|
 | Zig single | 32-byte slot | 1 reactor | slot only, no buffers |
 | Zig multi | 32-byte slot | N reactors (SO_REUSEPORT) | slot only, no buffers |
-| Zig VM | slot + share of 16 WASM actors | 1 host thread | slot only |
+| Zig VM | slot + share of 16 WASM actors | N reactors, one VM per worker | slot only |
 | Erlang | one BEAM process | all schedulers | process heap (hibernated) |
 
 ## Zig single — one epoll reactor
@@ -122,10 +122,9 @@ hook, so connection handling above is shared, not copied.
   resets).
 - **Round budget:** executor rounds cap at 1,024 visits / 2 ms so
   WAL flush + send passes stay frequent.
-- Limit, honest: zwasm's host-import path is an **interpreter**, and
-  zwasm is single-threaded per process, so VM mode is one host
-  thread regardless of `--workers`. That is why it is slowest and
-  still lean (369 B/conn).
+- Limit, honest: zwasm's host-import path is an **interpreter**.
+  VM mode now runs one reactor + VM per worker (multi-worker),
+  which is how it beats Erlang at 200k — at higher CPU (268%).
 
 ## Erlang — process per connection
 

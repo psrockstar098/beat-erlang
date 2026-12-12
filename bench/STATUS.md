@@ -4,6 +4,16 @@ Newest first. Bad runs stay listed; that is the point. Compare numbers
 within one run only — CI runner variance is 20–40% between runs.
 Full JSON/markdown per run: `bench/results/` and CI artifacts.
 
+## 2026-12-12 — VM multi-worker + WAL stripes/shards (run 48964552112, commit `fa08479`)
+
+All four held 50k/100k/200k, 0 errors. Compare within run only
+(runner variance 20-40%). At 200k: zig-multi 135,483 ops/s,
+156.8 MB, 159% CPU, p99 2.24 s; zig-single 95,907, 121 MB,
+96%, p99 2.35 s; zig-vm 85,678, 153.3 MB, 268%, p99 3.17 s;
+Erlang 80,373, 1,901.7 MB, 231%, p99 5.94 s. VM multi-worker
+now beats Erlang (was 41,352 single-worker). Multi ~1.7x Erlang
+at ~1/12 memory. 50k/100k in root README.
+
 ## 2026-12-12 — pass 6 + security (run 48908593365, commit `1b06139`)
 
 All four held 50k/100k/200k, 0 errors. Compare within run only

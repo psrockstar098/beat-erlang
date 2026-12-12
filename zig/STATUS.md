@@ -22,18 +22,18 @@ code-reading alone.
 | VM actors | `--vm` | WASM actors on zwasm; see `docs/vm.md` |
 | Actor-per-connection | `--threaded` | Threaded runtime; not the scale path |
 
-## Latest CI numbers (run 48908593365, commit `1b06139`, pass 6 + security)
+## Latest CI numbers (run 48964552112, commit `fa08479`, VM multi-worker + WAL stripes/shards)
 
 Compare within run only — runner variance is large.
 
 | Target | Single | Multi | VM |
 |---:|---|---|---|
-| 50k | 92,960 ops/s, 0 err, 44.3 MB | 137,460 ops/s, 0 err, 43.8 MB | 41,716 ops/s, 0 err, 45.3 MB |
-| 100k | 94,624 ops/s, 0 err, 74.3 MB | 135,292 ops/s, 0 err, 78.9 MB | 47,916 ops/s, 0 err, 55.3 MB |
-| 200k | 94,983 ops/s, 0 err, 111.9 MB | 134,207 ops/s, 0 err, 137.6 MB | 41,352 ops/s, 0 err, 82.6 MB |
+| 50k | 90,634 ops/s, 0 err, 58.7 MB | 147,839 ops/s, 0 err, 64.7 MB | 96,230 ops/s, 0 err, 86.6 MB |
+| 100k | 92,314 ops/s, 0 err, 100.4 MB | 138,704 ops/s, 0 err, 106.6 MB | 85,306 ops/s, 0 err, 128.8 MB |
+| 200k | 95,907 ops/s, 0 err, 121 MB | 135,483 ops/s, 0 err, 156.8 MB | 85,678 ops/s, 0 err, 153.3 MB |
 
-All held, 0 errors. At 200k: single 474 B/conn, multi 687 B/conn,
-VM 338 B/conn (leanest). Full table and Erlang row: root `README.md`.
+All held, 0 errors. VM multi-worker now beats Erlang at 200k
+(85,678 vs 80,373 ops/s). Full table and Erlang row: root `README.md`.
 
 ## What's real, what's not
 
