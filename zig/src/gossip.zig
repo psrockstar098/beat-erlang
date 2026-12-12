@@ -720,14 +720,15 @@ pub const Gossip = struct {
                 defer shard.mutex.unlock();
                 var vit = shard.values.iterator();
                 while (vit.next()) |e| {
-                    // Skip counter mirrors: counters are sent as INCR below.
+                    // A values entry shadowed by a counter (pre-mirror-removal
+                    // state) is skipped: counters are sent as INCR below.
                     if (shard.counters.contains(e.key_ptr.*)) continue;
-                    const payload_len = "SET ".len + e.key_ptr.len + 1 + e.value_ptr.slice().len;
+                    const payload_len = "SET ".len + e.key_ptr.slice().len + 1 + e.value_ptr.slice().len;
                     if (payload_len > max_payload) {
                         skipped_oversize += 1;
                         continue;
                     }
-                    const msg = std.fmt.allocPrint(self.allocator, "OP {s} {d} SET {s} {s}", .{ self.node_id, self.gossip_port, e.key_ptr.*, e.value_ptr.slice() }) catch continue;
+                    const msg = std.fmt.allocPrint(self.allocator, "OP {s} {d} SET {s} {s}", .{ self.node_id, self.gossip_port, e.key_ptr.slice(), e.value_ptr.slice() }) catch continue;
                     msgs.append(self.allocator, msg) catch self.allocator.free(msg);
                 }
                 var cit = shard.counters.iterator();
@@ -735,24 +736,24 @@ pub const Gossip = struct {
                     var entry_index: usize = 0;
                     while (e.value_ptr.entryAt(entry_index)) |entry| : (entry_index += 1) {
                         // 20 = max digits of an i64 value.
-                        const payload_len = "INCR ".len + e.key_ptr.len + 1 + entry.node.len + 1 + 20;
+                        const payload_len = "INCR ".len + e.key_ptr.slice().len + 1 + entry.node.len + 1 + 20;
                         if (payload_len > max_payload) {
                             skipped_oversize += 1;
                             continue;
                         }
-                        const msg = std.fmt.allocPrint(self.allocator, "OP {s} {d} INCR {s} {s} {d}", .{ self.node_id, self.gossip_port, e.key_ptr.*, entry.node, entry.value }) catch continue;
+                        const msg = std.fmt.allocPrint(self.allocator, "OP {s} {d} INCR {s} {s} {d}", .{ self.node_id, self.gossip_port, e.key_ptr.slice(), entry.node, entry.value }) catch continue;
                         msgs.append(self.allocator, msg) catch self.allocator.free(msg);
                     }
                 }
                 var sit = shard.sets.iterator();
                 while (sit.next()) |e| {
                     for (e.value_ptr.adds.items) |*pair| {
-                        const payload_len = "ADDSET ".len + e.key_ptr.len + 1 + pair.member.slice().len + 1 + pair.tag.slice().len;
+                        const payload_len = "ADDSET ".len + e.key_ptr.slice().len + 1 + pair.member.slice().len + 1 + pair.tag.slice().len;
                         if (payload_len > max_payload) {
                             skipped_oversize += 1;
                             continue;
                         }
-                        const msg = std.fmt.allocPrint(self.allocator, "OP {s} {d} ADDSET {s} {s} {s}", .{ self.node_id, self.gossip_port, e.key_ptr.*, pair.member.slice(), pair.tag.slice() }) catch continue;
+                        const msg = std.fmt.allocPrint(self.allocator, "OP {s} {d} ADDSET {s} {s} {s}", .{ self.node_id, self.gossip_port, e.key_ptr.slice(), pair.member.slice(), pair.tag.slice() }) catch continue;
                         msgs.append(self.allocator, msg) catch self.allocator.free(msg);
                     }
                 }

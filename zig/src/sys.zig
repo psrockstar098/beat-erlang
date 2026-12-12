@@ -327,6 +327,22 @@ pub const Mutex = struct {
     pub fn lock(self: *Mutex) void {
         // Fast path.
         if (self.state.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) return;
+        // Brief spin before sleeping: shard/WAL-stripe critical
+        // sections are ~100-500 ns (a map probe, a memcpy), so a
+        // contended reactor usually wins the lock within a few
+        // dozen pauses, while a futex sleep/wake round trip costs
+        // microseconds and stalls the whole reactor (every
+        // connection queued behind it). Spinning is bounded and
+        // only reads state until it looks free, so it does not
+        // add cacheline writes; the futex path below is unchanged
+        // for long holds (WAL flush writes, snapshot scans).
+        var spins: usize = 0;
+        while (spins < 64) : (spins += 1) {
+            std.atomic.spinLoopHint();
+            if (self.state.load(.monotonic) == 0 and
+                self.state.cmpxchgStrong(0, 1, .acquire, .monotonic) == null)
+                return;
+        }
         // Slow path: register as a waiter first so unlock knows a
         // wake is needed, then sleep on the futex until the state
         // changes. The futex checks the value, so a wake that

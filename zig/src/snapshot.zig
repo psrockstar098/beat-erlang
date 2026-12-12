@@ -40,21 +40,21 @@ pub const max_snapshot_bytes: usize = 1024 * 1024 * 1024;
 fn saveShard(shard: *Store.Shard, allocator: std.mem.Allocator, w: *std.Io.Writer) !void {
     var vit = shard.values.iterator();
     while (vit.next()) |e| {
-        try w.print("K {s} {s}\n", .{ e.key_ptr.*, e.value_ptr.slice() });
+        try w.print("K {s} {s}\n", .{ e.key_ptr.slice(), e.value_ptr.slice() });
     }
     var cit = shard.counters.iterator();
     while (cit.next()) |e| {
         const text = try e.value_ptr.serialize(allocator);
         defer allocator.free(text);
-        try w.print("C {s} {s}\n", .{ e.key_ptr.*, text });
+        try w.print("C {s} {s}\n", .{ e.key_ptr.slice(), text });
     }
     var sit = shard.sets.iterator();
     while (sit.next()) |e| {
-        const key = e.key_ptr.*;
+        const key = e.key_ptr.slice();
         for (e.value_ptr.adds.items) |*pair| {
             try w.print("S {s} {s} {s}\n", .{ key, pair.member.slice(), pair.tag.slice() });
         }
-        for (e.value_ptr.removes.items) |*pair| {
+        for (e.value_ptr.removesItems()) |*pair| {
             try w.print("R {s} {s} {s}\n", .{ key, pair.member.slice(), pair.tag.slice() });
         }
     }
@@ -223,7 +223,9 @@ test "snapshot: save, load, digest check" {
         var store = Store.init(alloc, "node-a", null, null);
         defer store.deinit();
         const n = try load(&store, snap_path);
-        try testing.expect(n >= 4);
+        // K k1 + C ctr + S s: counters no longer write a mirror
+        // K line, so exactly 3 records.
+        try testing.expectEqual(@as(usize, 3), n);
         const v = try store.get("k1", alloc);
         defer if (v) |x| alloc.free(x);
         try testing.expectEqualStrings("v1", v.?);

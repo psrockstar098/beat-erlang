@@ -90,8 +90,22 @@ pub const GCounter = struct {
     first_node: InlineStr = .{},
     first_value: i64 = 0,
     has_first: bool = false,
-    rest: std.ArrayList(OwnedEntry) = .empty,
-    cached_total: i64 = 0,
+    /// Spill entries (2nd replica onward), heap-boxed only when a
+    /// second replica appears: an inline ArrayList header cost
+    /// 24 B in every counters-map entry even though the common
+    /// single-replica counter never allocates it. Boxing saves
+    /// 16 B/entry; total() is computed from the entries (the
+    /// rest list is cluster-sized) instead of a cached field
+    /// (-8 B/entry more). GCounter is 40 B, was 64 B.
+    rest: ?*std.ArrayList(OwnedEntry) = null,
+
+    pub fn restItems(self: *const GCounter) []const OwnedEntry {
+        return if (self.rest) |rest| rest.items else &.{};
+    }
+
+    pub fn restItemsMut(self: *GCounter) []OwnedEntry {
+        return if (self.rest) |rest| rest.items else &.{};
+    }
 
     /// Unmanaged (pass 5): no stored allocator (-16 B per
     /// counter/set); callers pass theirs to allocating methods.
@@ -101,12 +115,16 @@ pub const GCounter = struct {
 
     pub fn deinit(self: *GCounter, allocator: std.mem.Allocator) void {
         self.first_node.deinit(allocator);
-        for (self.rest.items) |e| allocator.free(e.node);
-        self.rest.deinit(allocator);
+        if (self.rest) |rest| {
+            for (rest.items) |e| allocator.free(e.node);
+            rest.deinit(allocator);
+            allocator.destroy(rest);
+            self.rest = null;
+        }
     }
 
     pub fn entryCount(self: *const GCounter) usize {
-        return (if (self.has_first) @as(usize, 1) else 0) + self.rest.items.len;
+        return (if (self.has_first) @as(usize, 1) else 0) + self.restItems().len;
     }
 
     pub fn entryAt(self: *const GCounter, index: usize) ?Entry {
@@ -115,8 +133,9 @@ pub const GCounter = struct {
             return .{ .node = self.first_node.slice(), .value = self.first_value };
         }
         const rest_index = index - 1;
-        if (rest_index >= self.rest.items.len) return null;
-        const e = self.rest.items[rest_index];
+        const rest = self.restItems();
+        if (rest_index >= rest.len) return null;
+        const e = rest[rest_index];
         return .{ .node = e.node, .value = e.value };
     }
 
@@ -124,7 +143,7 @@ pub const GCounter = struct {
         if (self.has_first and self.first_node.eql(node_id)) {
             return &self.first_value;
         }
-        for (self.rest.items) |*e| {
+        for (self.restItemsMut()) |*e| {
             if (std.mem.eql(u8, e.node, node_id)) return &e.value;
         }
         return null;
@@ -138,10 +157,16 @@ pub const GCounter = struct {
             self.has_first = true;
             return &self.first_value;
         }
-        try self.rest.ensureUnusedCapacity(allocator, 1);
+        if (self.rest == null) {
+            const rest = try allocator.create(std.ArrayList(OwnedEntry));
+            rest.* = .empty;
+            self.rest = rest;
+        }
+        const rest = self.rest.?;
+        try rest.ensureUnusedCapacity(allocator, 1);
         const owned = try allocator.dupe(u8, node_id);
-        self.rest.appendAssumeCapacity(.{ .node = owned, .value = 0 });
-        return &self.rest.items[self.rest.items.len - 1].value;
+        rest.appendAssumeCapacity(.{ .node = owned, .value = 0 });
+        return &rest.items[rest.items.len - 1].value;
     }
 
     /// Increment and return this node's new entry value, so callers
@@ -151,12 +176,9 @@ pub const GCounter = struct {
         const entry = try self.getOrCreate(allocator, node_id);
         // Saturating: a replicated entry at maxInt(i64) (or a local
         // counter driven there) must never overflow-panic in safe
-        // builds or wrap negative in ReleaseFast. cached_total
-        // moves by the entry's actual (post-saturation) change, so
-        // it stays consistent with the entries at the ceiling.
-        const old = entry.*;
-        entry.* = addClamped(old, delta);
-        self.cached_total = addClamped(self.cached_total, @as(i128, entry.*) - old);
+        // builds or wrap negative in ReleaseFast. total() clamps
+        // the entry sum the same way.
+        entry.* = addClamped(entry.*, delta);
         return entry.*;
     }
 
@@ -166,12 +188,10 @@ pub const GCounter = struct {
     pub fn setEntry(self: *GCounter, allocator: std.mem.Allocator, node_id: []const u8, value: i64) !void {
         const entry = try self.getOrCreate(allocator, node_id);
         if (value > entry.*) {
-            // Saturating (see increment): value - entry.* can
-            // overflow when entry.* is very negative, and the sum
-            // of two near-max entries exceeds i64. The total pins
-            // at maxInt(i64) instead of panicking/wrapping; exact
-            // totals past that point are unrepresentable anyway.
-            self.cached_total = addClamped(self.cached_total, @as(i128, value) - entry.*);
+            // Saturating (see increment): the sum of two near-max
+            // entries exceeds i64; total() pins at maxInt(i64)
+            // instead of panicking/wrapping. Exact totals past
+            // that point are unrepresentable anyway.
             entry.* = value;
         }
     }
@@ -180,7 +200,7 @@ pub const GCounter = struct {
         if (self.has_first and self.first_node.eql(node_id)) {
             return self.first_value;
         }
-        for (self.rest.items) |e| {
+        for (self.restItems()) |e| {
             if (std.mem.eql(u8, e.node, node_id)) return e.value;
         }
         return 0;
@@ -197,7 +217,14 @@ pub const GCounter = struct {
     }
 
     pub fn total(self: *const GCounter) i64 {
-        return self.cached_total;
+        // Computed, not cached (-8 B/entry): the common
+        // single-replica counter is one branch, and replica
+        // counts are cluster-sized. Clamped like the entries.
+        var sum: i128 = if (self.has_first) self.first_value else 0;
+        for (self.restItems()) |e| sum += e.value;
+        if (sum > std.math.maxInt(i64)) return std.math.maxInt(i64);
+        if (sum < std.math.minInt(i64)) return std.math.minInt(i64);
+        return @intCast(sum);
     }
 
     /// Serialize as `node:count,node:count` (used by WAL replay / gossip).
@@ -244,7 +271,33 @@ pub const OrSet = struct {
     };
 
     adds: std.ArrayList(Pair) = .empty,
-    removes: std.ArrayList(Pair) = .empty,
+    /// Tombstones, heap-boxed only when a remove happens: most
+    /// sets are add-only, and an inline ArrayList header cost
+    /// 24 B in every sets-map entry. OrSet is 32 B, was 48 B.
+    removes: ?*std.ArrayList(Pair) = null,
+
+    pub fn removesItems(self: *const OrSet) []const Pair {
+        return if (self.removes) |removes| removes.items else &.{};
+    }
+
+    fn removesList(self: *OrSet, allocator: std.mem.Allocator) !*std.ArrayList(Pair) {
+        if (self.removes) |removes| return removes;
+        const removes = try allocator.create(std.ArrayList(Pair));
+        removes.* = .empty;
+        self.removes = removes;
+        return removes;
+    }
+
+    /// Reserve room for one more pair with exact growth. The
+    /// std growCapacity(1) for a 32 B Pair allocates 5 pairs
+    /// (160 B) for every new set; at 200k sets that was ~32 MB
+    /// of mostly-empty adds capacity. Precise doubling from 1
+    /// keeps a 1-2 pair set at 32-64 B.
+    pub fn ensureOneMoreAdd(self: *OrSet, allocator: std.mem.Allocator) !void {
+        if (self.adds.items.len < self.adds.capacity) return;
+        const new_capacity = @max(1, self.adds.capacity * 2);
+        try self.adds.ensureTotalCapacityPrecise(allocator, new_capacity);
+    }
 
     pub fn init() OrSet {
         return .{};
@@ -256,11 +309,15 @@ pub const OrSet = struct {
             pair.tag.deinit(allocator);
         }
         self.adds.deinit(allocator);
-        for (self.removes.items) |*pair| {
-            pair.member.deinit(allocator);
-            pair.tag.deinit(allocator);
+        if (self.removes) |removes| {
+            for (removes.items) |*pair| {
+                pair.member.deinit(allocator);
+                pair.tag.deinit(allocator);
+            }
+            removes.deinit(allocator);
+            allocator.destroy(removes);
+            self.removes = null;
         }
-        self.removes.deinit(allocator);
     }
 
     fn pairListContains(
@@ -281,7 +338,14 @@ pub const OrSet = struct {
         member: []const u8,
         tag: []const u8,
     ) !void {
-        try pairs.ensureUnusedCapacity(allocator, 1);
+        // Precise growth (see ensureOneMoreAdd): std growth
+        // over-allocates small pair lists several-fold.
+        if (pairs.items.len == pairs.capacity) {
+            try pairs.ensureTotalCapacityPrecise(
+                allocator,
+                @max(1, pairs.capacity * 2),
+            );
+        }
         var pair = Pair{
             .member = try InlineStr.init(allocator, member),
             .tag = undefined,
@@ -316,8 +380,8 @@ pub const OrSet = struct {
             try removed.ensureUnusedCapacity(allocator, 1);
             const owned_tag = try allocator.dupe(u8, tag);
             removed.appendAssumeCapacity(owned_tag);
-            if (!pairListContains(self.removes.items, member, tag)) {
-                try self.appendPair(allocator, &self.removes, member, tag);
+            if (!pairListContains(self.removesItems(), member, tag)) {
+                try self.appendPair(allocator, try self.removesList(allocator), member, tag);
             }
             var doomed = self.adds.swapRemove(i);
             doomed.member.deinit(allocator);
@@ -331,15 +395,15 @@ pub const OrSet = struct {
     /// load path added the tombstoned tag then called remove(),
     /// which wiped every live tag the member had.
     pub fn removeTag(self: *OrSet, allocator: std.mem.Allocator, member: []const u8, tag: []const u8) !void {
-        if (pairListContains(self.removes.items, member, tag)) return;
-        try self.appendPair(allocator, &self.removes, member, tag);
+        if (pairListContains(self.removesItems(), member, tag)) return;
+        try self.appendPair(allocator, try self.removesList(allocator), member, tag);
     }
 
     pub fn contains(self: *const OrSet, member: []const u8) bool {
         for (self.adds.items) |*pair| {
             if (!pair.member.eql(member)) continue;
             if (!pairListContains(
-                self.removes.items,
+                self.removesItems(),
                 member,
                 pair.tag.slice(),
             )) return true;
@@ -356,11 +420,11 @@ pub const OrSet = struct {
                 try self.appendPair(allocator, &self.adds, member, tag);
             }
         }
-        for (other.removes.items) |*pair| {
+        for (other.removesItems()) |*pair| {
             const member = pair.member.slice();
             const tag = pair.tag.slice();
-            if (!pairListContains(self.removes.items, member, tag)) {
-                try self.appendPair(allocator, &self.removes, member, tag);
+            if (!pairListContains(self.removesItems(), member, tag)) {
+                try self.appendPair(allocator, try self.removesList(allocator), member, tag);
             }
         }
         // Drop add pairs that are now tombstoned, keeping lists small.
@@ -368,7 +432,7 @@ pub const OrSet = struct {
         while (i < self.adds.items.len) {
             const pair = &self.adds.items[i];
             if (pairListContains(
-                self.removes.items,
+                self.removesItems(),
                 pair.member.slice(),
                 pair.tag.slice(),
             )) {
