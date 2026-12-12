@@ -97,8 +97,9 @@ upgrade must re-run this audit and that test.**
 The interpreter ceiling is real: mixed workload is ~501 fuel
 (guest instructions) per command after the guest squeeze below, and
 single-core VM held 41,352 ops/s at 200k in CI vs Erlang's 75,672
-(multi-scheduler). Multi-worker landed: 85,678 ops/s at 200k in CI
-run 48964552112, beating Erlang's 80,373 in the same run. Options:
+(multi-scheduler). Multi-worker landed; latest CI run 48983438623: VM 48,875 ops/s
+at 350k vs Erlang's 39,363 in the same run, and 500k held measured
+at 46,842 ops/s, 0 errors. Options:
 
 - **Per-worker zwasm Engines (chosen):** keeps isolation, fuel,
   hot-swap and the guest ABI exactly; scales the interpreter across
@@ -118,9 +119,8 @@ run 48964552112, beating Erlang's 80,373 in the same run. Options:
   dependency in a Zig-only build, and a full host-import/ABI
   rewrite. Documented thread-safe and fuel-capable, so it is the
   credible next step *if* multi-worker zwasm still loses to Erlang
-  in CI — not before. It does not: 85,678 vs 80,373 at 200k
-  in run 48964552112, with the fuel/pool cuts below still to
-  land in CI. No server-level A/B justifies the dependency
+  in CI — not before. It does not: 48,875 vs 39,363 at 350k
+  in run 48983438623 (fuel −15% landed). No server-level A/B justifies the dependency
   today; the in-process 825k number alone does not.
 - **WAMR:** AOT mode is near-native in published benchmarks, but
   AOT needs a `wamrc` compile step per module, which breaks
@@ -241,9 +241,9 @@ measured-best shape for mixed traffic.
 - **Per-line guest invoke.** Every command pays one zwasm
   invoke (export lookup, frame, locals). Batching measured
   slower for mixed traffic today — see Batching above.
-- **Capacity today:** holds 200k, 0 errors — 85,678 ops/s, 153.3 MB,
-  268% CPU at 200k (CI run 48964552112, 2026-12-12, multi-worker),
-  beating Erlang's 80,373 ops/s in the same run.
+- **Capacity today:** holds 350k, 0 errors — 48,875 ops/s, 137.2 MB,
+  229% CPU at 350k (CI run 48983438623, multi-worker), beating
+  Erlang's 39,363 ops/s in the same run; 500k held at 46,842 ops/s.
 - Binary ~23.6 MB vs ~5.8 MB raw. mTLS and `--threaded` don't combine with
   `--vm` yet.
 

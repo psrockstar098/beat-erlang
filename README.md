@@ -17,58 +17,62 @@ Numbers are published as measured, including where Zig loses.
 
 ## Latest results — CI ramp, 2026-12-12
 
-Run [48964552112](https://github.com/psrockstar098/beat-erlang/actions/runs/48964552112),
-commit `fa08479` (VM multi-worker, WAL stripes, 256 shards, core bug fixes). Runner
-variance is large — compare within this run only. C++ harness, mixed workload, pipeline 1, 5 s per level,
-connections cumulative, same parameters for all, 4 vCPU runner shared by
-client and server. CPU 100% = one core. Full data: `bench/results/`.
+Run [48983438623](https://github.com/psrockstar098/beat-erlang/actions/runs/48983438623),
+bench `20261212-141230` (pass 2: SSO inline keys, store memory −40%,
+VM fuel −15%, parallel connect issuing). Runner variance is large —
+compare within this run only. C++ harness, mixed workload, pipeline 1,
+5 s per level, connections cumulative, same parameters for all, 4 vCPU
+runner shared by client and server. CPU 100% = one core.
 
 | Target | Zig single | Zig multi | Zig VM | Erlang |
 |---:|---|---|---|---|
-| 50k | 90,634 ops/s, held 50k | 147,839 ops/s, held 50k | 96,230 ops/s, held 50k | 87,678 ops/s, held 50k |
-| 100k | 92,314 ops/s, held 100k | 138,704 ops/s, held 100k | 85,306 ops/s, held 100k | 87,302 ops/s, held 100k |
-| 200k | 95,907 ops/s, held 200k | 135,483 ops/s, held 200k | 85,678 ops/s, held 200k | 80,373 ops/s, held 200k |
+| 1k | 57,866 ops/s | 137,169 ops/s | 96,522 ops/s | 50,229 ops/s |
+| 5k | 39,007 | 104,479 | 73,149 | 44,458 |
+| 10k | 44,329 | 85,218 | 59,398 | 43,800 |
+| 30k | 45,941 | 75,136 | 44,715 | 45,888 |
+| 50k | 62,694 | 105,331 | 58,359 | 64,740 |
+| 80k | 64,851 | 105,694 | 62,106 | 64,479 |
+| 100k | 65,746 | 107,299 | 65,695 | 67,922 |
+| 150k | 64,535 | 106,995 | 58,753 | 60,747 |
+| 200k | 60,139 | 109,870 | 54,873 | 57,257 |
+| 350k | 57,799 | 106,394 | 48,875 | 39,363 |
+
+**All four held every level 1k→350k, 0 errors everywhere.**
+**500k held and measured** (separate run segment): multi 96,877 ops/s,
+VM 46,842 ops/s, 0 errors; single/Erlang 500k skipped on time budget.
 
 | Target | Single RSS | Multi RSS | VM RSS | Erlang RSS |
 |---:|---|---|---|---|
-| 50k | 58.7 MB | 64.7 MB | 86.6 MB | 979.4 MB |
-| 100k | 100.4 MB | 106.6 MB | 128.8 MB | 1,572.6 MB |
-| 200k | 121 MB | 156.8 MB | 153.3 MB | 1,901.7 MB |
-
-**All four held every level, 0 errors everywhere.** Erlang now genuinely
-holds 50k/100k/200k — earlier runs stuck at ~489 held were a connect-path
-bug in our Erlang code (per-request hibernate, one shared WAL process,
-acceptor stalls), fixed 2026-12-11; history in `bench/STATUS.md`. VM now
-holds 100k and 200k too. VM now runs one reactor per worker
-(multi-worker zwasm) and beats Erlang at 200k.
+| 50k | 44.4 MB | 64.5 MB | 58.6 MB | 1,076.2 MB |
+| 100k | 69.5 MB | 103.4 MB | 82.7 MB | 1,732.7 MB |
+| 200k | 115.4 MB | 135.1 MB | 130.9 MB | 2,454.4 MB |
+| 350k | 121.9 MB | 166.0 MB | 137.2 MB | 3,323.0 MB |
 
 ### Results in simple words
 
 The six tests, same run as above:
 
-1. **Scalability** — more connections, does it keep working? Yes, all four:
-   50k, then 100k, then 200k held, 0 errors. Nobody fell.
-2. **Concurrency** — many connections at the same time. All four held the
-   full 200,000. (Erlang was stuck at 489 before its fix.)
-3. **Load** — work done per second. At 200k: Zig multi 135,483 ops/s,
-   Zig single 95,907, Zig VM 85,678, Erlang 80,373. All three Zig
-   variants beat Erlang. (50k/100k in the table above.)
-4. **Performance** — how fast replies come back. p99 means the slowest 1%
-   of replies. At 200k: multi ~2.2 s, single ~2.4 s, VM ~3.2 s,
-   Erlang ~5.9 s. Multi answers fastest under load. (At pipeline 1 most
-   of this wait is queueing: held ÷ ops/s.)
-5. **CPU** at 200k (100% = one core): single 96% — one core nearly
-   full. Multi 159%, Erlang 231%, VM 268% spread over cores; VM does
-   more ops than Erlang but uses more CPU to do it.
-6. **Memory** at 200k: single 121 MB (lightest), VM 153.3 MB,
-   multi 156.8 MB, Erlang 1,901.7 MB (heaviest, ~12× multi).
+1. **Scalability** — more connections, does it keep working? Yes, all
+   four held 1k→350k, 0 errors. Multi speed stayed flat ~106k ops/s
+   from 50k to 350k.
+2. **Concurrency** — many connections at the same time. All four held
+   the full 350,000; multi and VM also held 500,000.
+3. **Load** — work done per second. At 350k: multi 106,394 ops/s,
+   single 57,799, VM 48,875, Erlang 39,363.
+4. **Performance** — p99 (slowest 1% of replies) at 350k: multi
+   ~3.2 s, VM ~5.0 s, single ~5.2 s, Erlang ~5.8 s. (Pipeline 1:
+   most of this wait is queueing, held ÷ ops/s.)
+5. **CPU** at 350k (100% = one core): single 91%, multi 168%,
+   Erlang 209%, VM 229%.
+6. **Memory** at 350k: single 121.9 MB, VM 137.2 MB, multi
+   166.0 MB, Erlang 3,323.0 MB (~20× multi).
 
-Verdict: Zig multi wins load, speed, and memory — ~1.7× Erlang's
-throughput at 200k at ~1/12 the memory. Even single-core Zig beats
-Erlang on both. VM now beats Erlang too (85,678 vs 80,373 ops/s,
-was 41,352 single-worker) and buys isolation/fairness/hot-swap, at
-higher CPU. Erlang holds everything, just heavy and slower. Runner variance is large (20–40% between runs) — compare
-within one run only. History, including bad runs: `bench/STATUS.md`.
+Verdict: multi ~2.7× Erlang's throughput at 350k at ~1/20 the
+memory; all three Zig variants beat Erlang at 350k. Pass-2 targets,
+honest: memory hit (store −40%), VM CPU/op ~−15%, speed 1–2×
+missed — 2 syscalls/op floor at pipeline 1; next lever multi-reactor
+io_uring. Runner variance 20–40% between runs — compare within one
+run only. History, including bad runs: `bench/STATUS.md`.
 
 ## What's inside
 
@@ -109,15 +113,11 @@ and harness kill-test/failover.
 
 ## Honest limits
 
-- 500k connections: attempted on the free CI runner (kernel tuning,
-  5 iterations). Best proven: 450k held during connect (zig-multi and
-  zig-single), connect cliff at ~400k held / ~800k sockets both sides
-  on the shared 4 vCPU/16GB box — runner ceiling, not a server error.
-  No measured 500k ops number yet; that needs the load client on a
-  separate machine. 1M+ needs a large host + several load generators.
-- VM is an interpreter on one host thread (zwasm limit), bounded actor pool
-  (default 16), ~23.6 MB binary vs ~5.8 MB raw. mTLS/`--threaded` don't
-  combine with `--vm` yet. Detail: `docs/vm.md`.
+- 500k held and measured for multi (96,877 ops/s) and VM (46,842),
+  0 errors, on the shared 4 vCPU runner; single/Erlang 500k skipped
+  on time budget. 1M+ needs a large host + several load generators.
+- VM is a zwasm interpreter, one reactor per worker, bounded actor
+  pool; mTLS doesn't combine with `--vm` yet. Detail: `docs/vm.md`.
 - GPU and eBPF are planned, not built. QUIC handshake and DPDK packet I/O are
   blocked in this environment; TCP carries the real traffic.
 - Erlang still wins on process isolation at scale, preemptive fairness (raw

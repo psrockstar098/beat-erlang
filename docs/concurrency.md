@@ -5,21 +5,22 @@ the Zig variants. It is a 32-byte slot in a table.** One thread with
 `epoll` watches all of them and only touches the ones that sent
 something. That is the whole trick. Everything below is detail.
 
-Measured at 200,000 held connections (CI run 48964552112, commit
-`fa08479`, 4 vCPU runner shared by client and server, mixed workload,
+Measured at 350,000 held connections (CI run 48983438623, bench
+`20261212-141230`, 4 vCPU runner shared by client and server, mixed workload,
 pipeline 1, 0 errors everywhere). Runner variance is 20–40% between
 runs — compare within one run only.
 
 | Variant | Held | Ops/s | CPU | RSS |
 |---|---:|---:|---:|---:|
-| Zig single | 200k | 95,907 | 96% | 121 MB |
-| Zig multi | 200k | 135,483 | 159% | 156.8 MB |
-| Zig VM | 200k | 85,678 | 268% | 153.3 MB |
-| Erlang | 200k | 80,373 | 231% | 1,901.7 MB |
+| Zig single | 350k | 57,799 | 91% | 121.9 MB |
+| Zig multi | 350k | 106,394 | 168% | 166.0 MB |
+| Zig VM | 350k | 48,875 | 229% | 137.2 MB |
+| Erlang | 350k | 39,363 | 209% | 3,323.0 MB |
 
-CPU 100% = one core. VM is multi-worker now and beats Erlang.
+CPU 100% = one core. All four held 1k→350k, 0 errors; multi and VM
+held 500k measured (96,877 / 46,842 ops/s).
 
-## The four ways to hold 200k connections
+## The four ways to hold 350k connections
 
 | Variant | One connection is… | Threads serving | Idle conn costs |
 |---|---|---|---|

@@ -22,18 +22,21 @@ code-reading alone.
 | VM actors | `--vm` | WASM actors on zwasm; see `docs/vm.md` |
 | Actor-per-connection | `--threaded` | Threaded runtime; not the scale path |
 
-## Latest CI numbers (run 48964552112, commit `fa08479`, VM multi-worker + WAL stripes/shards)
+## Latest CI numbers (run 48983438623, bench `20261212-141230`, pass 2: SSO inline keys, store memory −40%, VM fuel −15%)
 
 Compare within run only — runner variance is large.
 
 | Target | Single | Multi | VM |
 |---:|---|---|---|
-| 50k | 90,634 ops/s, 0 err, 58.7 MB | 147,839 ops/s, 0 err, 64.7 MB | 96,230 ops/s, 0 err, 86.6 MB |
-| 100k | 92,314 ops/s, 0 err, 100.4 MB | 138,704 ops/s, 0 err, 106.6 MB | 85,306 ops/s, 0 err, 128.8 MB |
-| 200k | 95,907 ops/s, 0 err, 121 MB | 135,483 ops/s, 0 err, 156.8 MB | 85,678 ops/s, 0 err, 153.3 MB |
+| 50k | 62,694 ops/s, 0 err, 44.4 MB | 105,331 ops/s, 0 err, 64.5 MB | 58,359 ops/s, 0 err, 58.6 MB |
+| 100k | 65,746 ops/s, 0 err, 69.5 MB | 107,299 ops/s, 0 err, 103.4 MB | 65,695 ops/s, 0 err, 82.7 MB |
+| 200k | 60,139 ops/s, 0 err, 115.4 MB | 109,870 ops/s, 0 err, 135.1 MB | 54,873 ops/s, 0 err, 130.9 MB |
+| 350k | 57,799 ops/s, 0 err, 121.9 MB | 106,394 ops/s, 0 err, 166.0 MB | 48,875 ops/s, 0 err, 137.2 MB |
 
-All held, 0 errors. VM multi-worker now beats Erlang at 200k
-(85,678 vs 80,373 ops/s). Full table and Erlang row: root `README.md`.
+All four held 1k→350k, 0 errors; 500k held measured multi 96,877 /
+VM 46,842 ops/s. All three Zig beat Erlang at 350k (39,363 ops/s).
+Pass-2 targets: memory hit, VM CPU/op ~−15%, speed 1–2× missed
+(syscall floor, pipeline 1; next io_uring). Full table: root `README.md`.
 
 ## What's real, what's not
 
