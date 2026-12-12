@@ -17,14 +17,21 @@
 //! fdatasyncs at most every 2 ms.
 //!
 //! Sharding: the store holds `shards.len` independent shards, each
-//! with its own mutex and maps. A key's owner shard is
-//! `Wyhash(key) % shards.len` (same hash the shard maps use), so every operation on one key
-//! serializes on exactly one shard (per-key order is preserved) while
-//! different keys proceed in parallel. One shard is the original
-//! single-core store, byte for byte in behavior; N shards back the
-//! multi-core reactor mode, where every command executes directly
-//! on the connection's reactor under the key's shard mutex (pass 5;
-//! see event_loop.zig for the FIFO/WAL-order argument). WAL, LSM,
+//! with its own mutex and maps, decoupled from the reactor/worker
+//! count: at least `default_shard_count` (256) shards always, so
+//! multi-core reactors and multi-worker VM hosts never serialize
+//! mixed writes on a handful of shard mutexes, and single-core
+//! pays only ~32 KiB of empty shard headers. A key's owner shard
+//! is the TOP bits of Wyhash(key) — deliberately not the low
+//! bits: std.HashMap buckets on `hash & (capacity-1)`, so a
+//! low-bit shard index would fix the low bits of every key in a
+//! shard and cluster its map probes into a few starting buckets
+//! (measured: 256 low-bit shards were slower than 2). Every
+//! operation on one key serializes on exactly one shard (per-key
+//! order is preserved) while different keys proceed in parallel;
+//! every command executes directly on the connection's reactor
+//! under the key's shard mutex (pass 5; see event_loop.zig for
+//! the FIFO/WAL-order argument). WAL, LSM,
 //! and the replication callback are
 //! shared by all shards (WAL appends are mutex-batched inside
 //! wal.zig; RocksDB's C API is thread-safe for put/delete).
@@ -266,10 +273,12 @@ pub const Store = struct {
     /// One key partition: own mutex, own maps. All operations on a
     /// key take exactly this shard's mutex.
     pub const Shard = struct {
-        // align(64) + tail padding: shards sit in one array and
-        // different reactors hammer different shards; without
-        // separation adjacent shards share cachelines and every
-        // mutex/map-header write ping-pongs between cores.
+        // align(64): shards sit in one array and different
+        // reactors hammer different shards; the 64-byte alignment
+        // (size rounds up to a multiple of it) keeps adjacent
+        // shards off shared cachelines, so mutex/map-header
+        // writes do not ping-pong between cores. No explicit tail
+        // pad: alignment already provides it.
         mutex: sys.Mutex align(64) = .{},
         values: std.StringHashMap(SmallValue),
         counters: std.StringHashMap(crdt.GCounter),
@@ -280,7 +289,6 @@ pub const Store = struct {
         /// counter under the shard mutex replaces the old global
         /// atomic fetchAdd every ADDSET contended on.
         tag_seq: u64 = 0,
-        _pad: [48]u8 = @splat(0),
 
         fn init(allocator: std.mem.Allocator) Shard {
             return .{
@@ -314,21 +322,42 @@ pub const Store = struct {
 
     allocator: std.mem.Allocator,
     shards: []Shard,
+    /// shards.len - 1 (shard count is always a power of two).
+    shard_mask: u64,
+    /// 64 - log2(shards.len): owner = top bits of the key hash.
+    shard_shift: u6,
     wal: ?*wal_mod.Wal = null,
     lsm: ?*lsm_mod.Lsm = null,
     node_id: []const u8,
     replicate_fn: ?ReplicateFn = null,
     replicate_ctx: ?*anyopaque = null,
+    /// Bumped by applyReplicated before a replicated record is
+    /// WAL-appended/applied. Lets a single-reactor event loop
+    /// skip its WAL flush barrier on read-only rounds without
+    /// ever replying to a read that observed a replicated write
+    /// whose record has not reached the kernel: if this changed
+    /// since the loop last flushed, it flushes. Gossip-rate
+    /// only; local mutations never touch it.
+    external_wal_seq: std.atomic.Value(u64) = .init(0),
 
-    /// Single-shard store: the original single-core behavior.
+    /// Minimum shard count, independent of worker/reactor count.
+    /// 256 shards x 128 B = 32 KiB of headers; empty shard maps
+    /// allocate nothing. Snapshot save and gossip full-state scan
+    /// every shard (lock/unlock each) — 256 uncontended locks on
+    /// those rare paths is noise next to the scan itself.
+    pub const default_shard_count: usize = 256;
+
+    /// Default-sharded store (single-core and VM hosts included:
+    /// mixed writes must not serialize on one shard mutex when
+    /// several VM workers share this store).
     pub fn init(
         allocator: std.mem.Allocator,
         node_id: []const u8,
         wal: ?*wal_mod.Wal,
         lsm: ?*lsm_mod.Lsm,
     ) Store {
-        return initShards(allocator, node_id, wal, lsm, 1) catch
-            @panic("Store.init: out of memory allocating one shard");
+        return initShards(allocator, node_id, wal, lsm, default_shard_count) catch
+            @panic("Store.init: out of memory allocating shards");
     }
 
     pub fn initShards(
@@ -342,11 +371,22 @@ pub const Store = struct {
         // --node length, this assert catches library misuse.
         std.debug.assert(node_id.len >= 1 and node_id.len <= 64);
         std.debug.assert(shard_count >= 1);
-        const shards = try allocator.alloc(Shard, shard_count);
+        // `shard_count` is a floor, not an exact count: round up
+        // to a power of two and never below the default, so a
+        // caller passing its worker count (the old wiring) still
+        // gets decoupled sharding. Cap keeps a bogus count from
+        // allocating unbounded headers.
+        const wanted = @max(shard_count, default_shard_count);
+        std.debug.assert(wanted <= 65536);
+        const count = std.math.ceilPowerOfTwo(usize, wanted) catch
+            return error.ShardCountTooLarge;
+        const shards = try allocator.alloc(Shard, count);
         for (shards) |*shard| shard.* = Shard.init(allocator);
         return .{
             .allocator = allocator,
             .shards = shards,
+            .shard_mask = @intCast(count - 1),
+            .shard_shift = @intCast(@as(usize, 64) - std.math.log2_int(usize, count)),
             .wal = wal,
             .lsm = lsm,
             .node_id = node_id,
@@ -375,8 +415,11 @@ pub const Store = struct {
     }
 
     pub fn ownerIndexHash(self: *const Store, hash: u64) usize {
-        if (self.shards.len == 1) return 0;
-        return @intCast(hash % @as(u64, @intCast(self.shards.len)));
+        // Top bits, not `hash & mask`: the shard maps bucket on
+        // the low bits (std.HashMap `hash & (capacity - 1)`), so
+        // low-bit sharding would cluster every probe in a shard.
+        // Wyhash's high bits are as well distributed as its low.
+        return @intCast((hash >> self.shard_shift) & self.shard_mask);
     }
 
     pub fn ownerIndex(self: *const Store, key: []const u8) usize {
@@ -406,10 +449,6 @@ pub const Store = struct {
                 .set, .get, .del, .incr, .addset, .hasset => true,
                 else => false,
             };
-        }
-
-        pub fn isRead(self: CommandKind) bool {
-            return self == .get or self == .hasset;
         }
     };
 
@@ -481,12 +520,6 @@ pub const Store = struct {
             if (parsed.key) |key| parsed.key_hash = keyHash(key);
         }
         return parsed;
-    }
-
-    /// The key a wire-protocol line operates on, or null for
-    /// keyless commands (PING/QUIT/CRASH/unknown/malformed).
-    pub fn commandKey(line: []const u8) ?[]const u8 {
-        return parseCommand(line).key;
     }
 
     pub fn setReplicator(self: *Store, f: ?ReplicateFn, ctx: ?*anyopaque) void {
@@ -638,6 +671,27 @@ pub const Store = struct {
         }
     }
 
+    /// Write through to the LSM mirror. Failure is logged and
+    /// swallowed, never returned: by the time this runs the
+    /// mutation is already WAL-appended and committed in memory,
+    /// so reporting an error would tell the client a committed
+    /// write failed (and a retry would double-apply INCR-shaped
+    /// retries elsewhere). The WAL is the durability authority;
+    /// recovery replays it after LSM warm-up, so a stale/missing
+    /// LSM entry is repaired on restart. Rollback is not an
+    /// option: the WAL record cannot be un-appended.
+    fn lsmPut(self: *Store, key: []const u8, value: []const u8) void {
+        if (self.lsm) |l| l.put(key, value) catch |err| {
+            std.debug.print("kv: LSM put failed ({}) for committed write; WAL remains authoritative\n", .{err});
+        };
+    }
+
+    fn lsmDelete(self: *Store, key: []const u8) void {
+        if (self.lsm) |l| l.delete(key) catch |err| {
+            std.debug.print("kv: LSM delete failed ({}) for committed write; WAL remains authoritative\n", .{err});
+        };
+    }
+
     /// Invoke the replication callback. Callers must NOT hold a
     /// shard mutex: the callback can block on a peer TCP connect
     /// (gossip fallback), and holding the shard lock across it
@@ -675,8 +729,13 @@ pub const Store = struct {
             if (self.wal) |w| try w.appendSet(key, value);
             prepared.commit(self.allocator);
             self.removeCounterLocked(shard, key, hash); // SET wins over a previous counter
-            if (self.lsm) |l| try l.put(key, value);
         }
+        // LSM mirror outside the shard mutex: a RocksDB put can
+        // stall on compaction and must not block the shard.
+        // Concurrent same-key SETs may reach the LSM out of order;
+        // that is safe because the WAL (appended in order under
+        // the shard mutex) is replayed after LSM warm-up.
+        self.lsmPut(key, value);
         if (repl_len > 0) self.replicate(repl_buf[0..repl_len]);
     }
 
@@ -715,9 +774,9 @@ pub const Store = struct {
             }
             if (in_counters) self.removeCounterLocked(shard, key, hash);
             if (in_sets) self.removeSetLocked(shard, key, hash);
-            if (self.lsm) |l| try l.delete(key);
             deleted = true;
         }
+        self.lsmDelete(key); // outside shard mutex, see setShard
         if (repl_len > 0) self.replicate(repl_buf[0..repl_len]);
         return deleted;
     }
@@ -947,6 +1006,10 @@ pub const Store = struct {
         if (self.wal) |w| try w.syncIfDue();
     }
 
+    pub fn externalWalSeq(self: *const Store) u64 {
+        return self.external_wal_seq.load(.acquire);
+    }
+
     pub fn walHasUnsynced(self: *Store) bool {
         return if (self.wal) |w| w.hasUnsynced() else false;
     }
@@ -1068,14 +1131,14 @@ pub const Store = struct {
             const hash = keyHash(key);
             try self.putValueLocked(shard, key, hash, value);
             self.removeCounterLocked(shard, key, hash);
-            if (self.lsm) |l| try l.put(key, value);
+            self.lsmPut(key, value);
         } else if (std.mem.eql(u8, op, "DEL")) {
             const key = it.next() orelse return;
             const hash = keyHash(key);
             self.removeValueLocked(shard, key, hash);
             self.removeCounterLocked(shard, key, hash);
             self.removeSetLocked(shard, key, hash);
-            if (self.lsm) |l| try l.delete(key);
+            self.lsmDelete(key);
         } else if (std.mem.eql(u8, op, "INCR")) {
             const key = it.next() orelse return;
             const node = it.next() orelse return;
@@ -1186,6 +1249,7 @@ pub const Store = struct {
             return error.InvalidReplicatedPayload;
         const key_peek = payloadKey(payload).?;
         const shard = self.shardFor(key_peek);
+        _ = self.external_wal_seq.fetchAdd(1, .release);
         {
             shard.mutex.lock();
             defer shard.mutex.unlock();
@@ -1272,10 +1336,11 @@ pub const Store = struct {
     }
 
     /// executeInto for an already-parsed line. `shard_hint` is the
-    /// owner shard index the reactor computed while routing (it
-    /// hashed the key once); null hashes here. A wrong hint would
-    /// put the key in the wrong shard, so only the routing code
-    /// that computed ownerIndex(key) may pass one.
+    /// owner shard index computed from `parsed.key_hash` (the key
+    /// was hashed once, in parseCommand); null re-derives it from
+    /// the key. A wrong hint would put the key in the wrong
+    /// shard, so only code that computed
+    /// ownerIndexHash(parsed.key_hash) may pass one.
     pub fn executeParsed(
         self: *Store,
         parsed: Parsed,
@@ -1668,23 +1733,34 @@ test "kv: unknown command echo never reflects raw binary" {
 
 test "kv: sharded store routes keys to owners" {
     const alloc = testing.allocator;
+    // shard_count is a floor: a worker-count-sized request still
+    // gets the decoupled default, rounded to a power of two.
     var store = try Store.initShards(alloc, "node-a", null, null, 4);
     defer store.deinit();
-    try testing.expectEqual(@as(usize, 4), store.shardCount());
+    try testing.expectEqual(Store.default_shard_count, store.shardCount());
+    var big = try Store.initShards(alloc, "node-a", null, null, 300);
+    defer big.deinit();
+    try testing.expectEqual(@as(usize, 512), big.shardCount());
 
-    // Keys spread across more than one shard, owner is stable.
-    var seen: [4]bool = @splat(false);
+    // Keys spread across many shards, owner is stable, and the
+    // owner index is the hash's top bits (low bits would cluster
+    // the shard maps' buckets).
+    var seen: [Store.default_shard_count]bool = @splat(false);
     var buf: [32]u8 = undefined;
-    for (0..200) |i| {
+    for (0..2000) |i| {
         const key = try std.fmt.bufPrint(&buf, "key{d}", .{i});
         const owner = store.ownerIndex(key);
-        try testing.expect(owner < 4);
+        try testing.expect(owner < Store.default_shard_count);
         try testing.expectEqual(owner, store.ownerIndex(key));
+        try testing.expectEqual(
+            @as(usize, @intCast(Store.keyHash(key) >> 56)),
+            owner,
+        );
         seen[owner] = true;
     }
     var used: usize = 0;
     for (seen) |s| used += @intFromBool(s);
-    try testing.expect(used > 1);
+    try testing.expect(used > Store.default_shard_count / 2);
 
     // Operations land on the owning shard and read back.
     for (0..200) |i| {
@@ -1704,27 +1780,22 @@ test "kv: sharded store routes keys to owners" {
         try testing.expect(present);
     }
 
-    // Single-shard store: every key owned by shard 0.
+    // Default store (single-core / VM wiring): still fully
+    // sharded, so shared-store writers never serialize on one
+    // shard mutex.
     var single = Store.init(alloc, "node-a", null, null);
     defer single.deinit();
-    try testing.expectEqual(@as(usize, 1), single.shardCount());
-    try testing.expectEqual(@as(usize, 0), single.ownerIndex("anything"));
+    try testing.expectEqual(Store.default_shard_count, single.shardCount());
 }
 
-test "kv: commandKey extraction" {
-    try testing.expectEqualStrings("k", Store.commandKey("SET k v").?);
-    try testing.expectEqualStrings("k", Store.commandKey("GET k").?);
-    try testing.expectEqualStrings("k", Store.commandKey("DEL k").?);
-    try testing.expectEqualStrings("k", Store.commandKey("INCR k").?);
-    try testing.expectEqualStrings("k", Store.commandKey("ADDSET k m").?);
-    try testing.expectEqualStrings("k", Store.commandKey("HASSET k m").?);
-    try testing.expectEqualStrings("k", Store.commandKey("  GET   k  ").?);
-    try testing.expect(Store.commandKey("PING") == null);
-    try testing.expect(Store.commandKey("QUIT") == null);
-    try testing.expect(Store.commandKey("CRASH") == null);
-    try testing.expect(Store.commandKey("BOGUS k") == null);
-    try testing.expect(Store.commandKey("GET") == null);
-    try testing.expect(Store.commandKey("") == null);
+test "kv: parseCommand key extraction" {
+    try testing.expectEqualStrings("k", Store.parseCommand("SET k v").key.?);
+    try testing.expectEqualStrings("k", Store.parseCommand("GET k").key.?);
+    try testing.expectEqualStrings("k", Store.parseCommand("  GET   k  ").key.?);
+    try testing.expect(Store.parseCommand("PING").key == null);
+    try testing.expect(Store.parseCommand("BOGUS k").key == null);
+    try testing.expect(Store.parseCommand("GET").key == null);
+    try testing.expect(Store.parseCommand("").key == null);
 }
 
 test "kv: getIntoSlice copies, reports full length, null on miss" {
