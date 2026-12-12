@@ -48,7 +48,7 @@ Pass-2 targets: memory hit, VM CPU/op ~−15%, speed 1–2× missed
   fallback live), DPDK (`rte_eal` wired, no packet I/O), io_uring
   (multi-reactor since 2026-12-12: one ring/worker SO_REUSEPORT,
   one WAL barrier + one submit_and_wait per CQE batch; opt-in
-  `--uring`, not yet CI-benched; epoll is default + measured.
+  `--uring`, CI-benched 2026-12-12 (run 49020856843): 117,329 ops/s @350k, 1,967.5 MB RSS; epoll default.
   Pass 5 fix: uring used to be the silent single-core default
   where permitted, so CI measured uring while docs said epoll)
 - **Planned only:** GPU, eBPF

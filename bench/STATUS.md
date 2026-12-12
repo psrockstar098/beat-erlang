@@ -4,6 +4,29 @@ Newest first. Bad runs stay listed; that is the point. Compare numbers
 within one run only — CI runner variance is 20–40% between runs.
 Full JSON/markdown per run: `bench/results/` and CI artifacts.
 
+## 2026-12-12 — zig-uring lane: CI permits io_uring, measured (run 49020856843)
+
+Compare is now five impls: zig-single, zig-multi (epoll),
+zig-uring (`--workers auto --uring`), zig-vm, Erlang. Results
+carry `serving_path_evidence` from server logs so an epoll
+fallback can never be labeled io_uring. This run's evidence:
+`net: io_uring multi-reactor path active (4 workers,
+SO_REUSEPORT, sharded store)` — the GitHub runner permits rings
+(the local VM sandbox does not). All five held every level
+1k..350k, 0 connect/measure errors. At 350k ops/s / RSS / CPU:
+uring 117,329 / 1,967.5 MB / 182%, multi 114,215 / 180.2 MB /
+159%, single 62,736 / 124.6 MB / 91%, VM 62,493 / 148.0 MB /
+237%, Erlang 47,460 / 3,638.4 MB / 219%. 500k attempts (uring
+first): uring 106,380 ops/s, 2,614.9 MB, held, 0 errors; multi
+110,830 / 51.3 MB; VM 67,480; single 59,576; Erlang timed out
+(rc=124, recorded). Verdict: io_uring gives no speed jump at
+pipeline 1 (+2.7% @350k, -4% @500k vs epoll multi, within
+runner variance) and costs ~11x memory (~5.9 KB/conn buffers).
+Epoll multi stays default. Next lever: shrink uring
+per-connection buffers / registered buffers+files, recv
+multishot. Artifact: bench-results-82a909b, file
+20261212-201758.json/.md.
+
 ## 2026-12-12 — full ramp 1k..350k: all four held every level (run 48983438623)
 
 Dominic's order: headline ramp is now 1k/5k/10k/30k/50k/80k/

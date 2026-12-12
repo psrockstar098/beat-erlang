@@ -146,7 +146,7 @@ Stated once, matched exactly on both sides:
 | eBPF / XDP | Planned only — design + integration point documented (`ebpf.zig`) |
 | QUIC | ngtcp2 linked; handshake blocked in this environment; TCP fallback carries traffic (`quic.zig`) |
 | DPDK | `rte_eal` wired; no packet I/O here (`dpdk.zig`) |
-| io_uring | Multi-reactor loop, opt-in `--uring`, not yet CI-benched; epoll is default and measured (`uring.zig`) |
+| io_uring | Multi-reactor loop, opt-in `--uring`, CI-benched 2026-12-12: epoll-multi speed, ~11× memory; epoll default (`uring.zig`) |
 | Zig VM | Interpreter, one host thread, actor pool default 16; ~23.6 MB binary vs ~5.8 MB raw |
 | Erlang DEL | Resurrection via anti-entropy possible (above) |
 | 500k conns | Attempt wired into CI; no held number claimed yet |

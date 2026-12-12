@@ -35,7 +35,7 @@ Code: `zig/src/event_loop.zig` (`EpollServer`). This is the default
 and measured single-core path (`--workers 1`); io_uring is opt-in
 (`--uring`) only — multi-reactor (one ring per worker,
 SO_REUSEPORT), one WAL barrier and one `submit_and_wait` per CQE
-batch, not yet CI-benched.
+batch. CI-benched 2026-12-12 (run 49020856843): same speed as epoll multi, ~11x memory; epoll stays default.
 
 - **Slot table.** Connections live in chunks of 4,096 slots that never
   move. A slot is 32 bytes (comptime-asserted): fd, generation,

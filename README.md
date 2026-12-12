@@ -37,7 +37,7 @@ including where Zig loses:
 - [x] **Distributed** — SWIM-lite gossip replication, CRDTs (G-Counter, OR-Set).
 - [x] **mTLS** — OpenSSL 3.0, tested live; C and Go SDKs with pooling, reconnect, batching. [docs/sdk.md](docs/sdk.md)
 - [x] **SIMD + lock-free** — `@Vector` hash, OpenSSL SHA-256 (asm), hand-built MPMC/SPSC queues.
-- [x] **io_uring** — multi-reactor opt-in `--uring` (one ring/worker, SO_REUSEPORT, batched WAL barrier + one submit per CQE batch); epoll is the default measured path, uring not yet CI-benched.
+- [x] **io_uring** — multi-reactor opt-in `--uring` (one ring/worker, SO_REUSEPORT, batched WAL barrier + one submit per CQE batch); CI-benched 2026-12-12 (below); epoll multi stays default: same speed, ~11× less memory.
 
 ## Quick Start
 
@@ -119,9 +119,20 @@ The six tests, same run as above:
 Verdict: multi ~2.7× Erlang's throughput at 350k at ~1/20 the
 memory; all three Zig variants beat Erlang at 350k. Pass-2 targets,
 honest: memory hit (store −40%), VM CPU/op ~−15%, speed 1–2×
-missed — 2 syscalls/op floor at pipeline 1; next lever multi-reactor
-io_uring. Runner variance 20–40% between runs — compare within one
-run only. History, including bad runs: `bench/STATUS.md`.
+missed — 2 syscalls/op floor at pipeline 1. Runner variance 20–40%
+between runs — compare within one run only. History, including bad
+runs: `bench/STATUS.md`.
+
+**io_uring measured** (CI run 49020856843, 2026-12-12, same-run
+compare, serving-path evidence in artifact: multi-reactor active,
+4 workers): all five held 1k→350k, 0 errors. At 350k: uring
+117,329 ops/s vs epoll multi 114,215 (+2.7%), single 62,736,
+VM 62,493, Erlang 47,460. At 500k: uring 106,380 vs multi 110,830
+(−4%), VM 67,480, single 59,576, Erlang timed out. Honest cost:
+uring RSS 1,967.5 MB at 350k vs multi 180.2 MB (~11×, ~5.9 KB/conn
+buffers), CPU 182% vs 159%. No speed jump yet — epoll multi stays
+default; next lever is shrinking uring per-connection buffers /
+registered buffers, not more rings.
 
 ## Architecture
 
@@ -134,7 +145,7 @@ run only. History, including bad runs: `bench/STATUS.md`.
 | mTLS | OpenSSL 3.0, tested live | OTP `ssl`, tested live |
 | SIMD | `@Vector` hash, OpenSSL SHA-256 (asm) | — |
 | Lock-free queues | Hand-built MPMC + SPSC | Built-in |
-| io_uring | Multi-reactor, opt-in `--uring` only, not yet CI-benched; epoll is the default and measured path | — |
+| io_uring | Multi-reactor, opt-in `--uring`; CI-benched: epoll-multi speed at ~11× memory, epoll stays default | — |
 | QUIC | ngtcp2 linked, handshake blocked here; TCP fallback live | Planned |
 | DPDK | `rte_eal` wired, no packet I/O here | — |
 | GPU, eBPF | Planned only — not built | — |
