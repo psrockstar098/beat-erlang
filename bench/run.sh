@@ -32,8 +32,8 @@
 #      bench/results/500k-<label>.log/.json; a failed/timed-out/
 #      skipped attempt is recorded, never hidden, and does not
 #      change the main compare's exit code.
-# Script budget: compare capped at 1500 s, everything done by
-# 2100 s, so the upload step always has room. If the compare is
+# Script budget: compare capped at 1750 s, everything done by
+# 2150 s, so the upload step always has room. If the compare is
 # killed by that cap (or OOM), the partial results already on
 # disk are the evidence: exit 0 so the artifact uploads (the
 # workflow upload step has no `if: always()`), with the kill
@@ -76,8 +76,8 @@ done
 echo "CI compare ramp extended: ${ARGS[*]}" >&2
 
 START=$SECONDS
-SCRIPT_BUDGET=2100   # hard stop for this script (see header)
-COMPARE_CAP=1500     # main compare timeout
+SCRIPT_BUDGET=2150   # hard stop for this script (see header)
+COMPARE_CAP=1750     # main compare timeout
 
 cleanup_orphans() {
   # A timeout/OOM kill can orphan the server child; it holds the

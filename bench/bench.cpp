@@ -1462,6 +1462,133 @@ struct RampClient {
     long last_progress_mark = held() / 25000;
     int ep = ::epoll_create1(0);
 
+    if (target > 200000) {
+      // Sliding-window connect, no batch barrier. Measured
+      // 2026-12-12 (run 48969891844): cumulative ramp connects in
+      // ~1.6 s up to 200k held, then the 350k level took 786.8 s
+      // with 0 errors — every 5000-batch waited ~60 s because a
+      // few dropped SYNs retransmit on 1/2/4/8/16/32 s backoff
+      // and the barrier serialised the whole batch behind them.
+      // Here up to 5000 connects stay in flight and each slot
+      // refills as soon as its connect completes, so retransmits
+      // overlap thousands of good connects. Same semantics as
+      // the batch path: 60 s per-connect deadline, any error
+      // stops issuing new connects (pending drain first), held/
+      // errors/not_attempted recorded identically. Same for
+      // every impl; levels <= 200k keep the historical batches.
+      const long kWindow = 5000;
+      const double kConnectDeadlineS = 60.0;
+      std::map<int, double> pending;  // fd -> deadline
+      bool stop_issuing = false;
+      while (held() < target) {
+        if (!server.alive()) {
+          long remaining = target - held();
+          errors.add("server", "server_process_exited", remaining);
+          not_attempted += remaining;
+          for (auto& kv : pending) ::close(kv.first);
+          pending.clear();
+          break;
+        }
+        while (!stop_issuing && (long)pending.size() < kWindow &&
+               held() + (long)pending.size() < target) {
+          ++attempted;
+          int err = 0;
+          int fd = make_client_socket(opts, attempt_index++, err);
+          if (fd < 0) {
+            auto [side, cat] =
+                classify_error(err, "connect", server.alive());
+            errors.add(side, cat);
+            stop_issuing = true;
+            break;
+          }
+          sockaddr_in addr = server_addr(opts.port);
+          int r = ::connect(fd, (sockaddr*)&addr, sizeof(addr));
+          if (r == 0) {
+            accept_connected(fd);
+            ++added;
+          } else if (errno == EINPROGRESS || errno == EALREADY ||
+                     errno == EWOULDBLOCK) {
+            pending[fd] = now_s() + kConnectDeadlineS;
+            epoll_event ev{};
+            ev.events = EPOLLOUT;
+            ev.data.fd = fd;
+            ::epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev);
+          } else {
+            auto [side, cat] =
+                classify_error(errno, "connect", server.alive());
+            errors.add(side, cat);
+            ::close(fd);
+            stop_issuing = true;
+          }
+        }
+        if (pending.empty()) break;
+        double now = now_s();
+        if (now - last_rss_poll >= 0.25) {
+          server.poll_rss();
+          last_rss_poll = now;
+        }
+        std::vector<epoll_event> events(1024);
+        int n = ::epoll_wait(ep, events.data(), (int)events.size(),
+                             250);
+        for (int i = 0; i < n; ++i) {
+          int fd = events[i].data.fd;
+          if (!pending.count(fd)) continue;
+          pending.erase(fd);
+          ::epoll_ctl(ep, EPOLL_CTL_DEL, fd, nullptr);
+          int err = 0;
+          socklen_t len = sizeof(err);
+          ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len);
+          if (err == 0) {
+            accept_connected(fd);
+            ++added;
+          } else {
+            auto [side, cat] =
+                classify_error(err, "connect", server.alive());
+            errors.add(side, cat);
+            ::close(fd);
+            stop_issuing = true;
+          }
+        }
+        // Expire connects past their individual deadline.
+        now = now_s();
+        for (auto it = pending.begin(); it != pending.end();) {
+          if (now < it->second) {
+            ++it;
+            continue;
+          }
+          auto [side, cat] = classify_error(
+              0, "connect", server.alive(),
+              /*timeout=*/server.alive());
+          errors.add(side, cat);
+          ::epoll_ctl(ep, EPOLL_CTL_DEL, it->first, nullptr);
+          ::close(it->first);
+          it = pending.erase(it);
+          stop_issuing = true;
+        }
+        if (held() / 25000 > last_progress_mark) {
+          last_progress_mark = held() / 25000;
+          std::fprintf(stderr,
+                       "connect progress: held %ld / %ld at %.1fs\n",
+                       held(), target, now_s() - started);
+          std::fflush(stderr);
+        }
+        if (stop_issuing && pending.empty()) break;
+      }
+      if (held() < target && errors.total)
+        not_attempted += target - held();
+      ::close(ep);
+      server.poll_rss();
+      Json j = Json::object();
+      j.set("held_before", Json(held_before));
+      j.set("attempted", Json(attempted));
+      j.set("added", Json(added));
+      j.set("held_after_connect", Json(held()));
+      j.set("not_attempted", Json(not_attempted));
+      j.set("connect_errors", errors.as_dict());
+      j.set("connect_s", Json(round_to(now_s() - started, 3)));
+      return j;
+    }
+
     while (held() < target) {
       if (!server.alive()) {
         long remaining = target - held();

@@ -4,7 +4,7 @@ Newest first. Bad runs stay listed; that is the point. Compare numbers
 within one run only — CI runner variance is 20–40% between runs.
 Full JSON/markdown per run: `bench/results/` and CI artifacts.
 
-## 2026-12-12 — full ramp 1k..350k wired (results pending)
+## 2026-12-12 — full ramp first run (48969891844): single held 350k, compare timed out mid-multi
 
 Dominic's order: headline ramp is now 1k/5k/10k/30k/50k/80k/
 100k/150k/200k/350k, all four impls, identical parameters
@@ -16,15 +16,30 @@ result, not a wall attempt. The workflow still hardcodes
 rewrites that argument to the full ramp, runs the compare FIRST
 on a fresh kernel (the old 500k-attempt-first order burned
 750 s and polluted the compare's connects), then the 500k
-attempts while the script budget (2100 s; compare capped at
-1500 s) allows. Results JSON/markdown are rewritten after every
-impl (`complete: false` until the last lands), so an OOM/timeout
-kill mid-impl cannot erase finished impls' numbers; a killed
-compare exits 0 so the artifact uploads (upload step has no
-`if: always()` — workflow fix still wanted), while a finished
-compare with a skipped/errored impl still exits nonzero. No
-350k number is claimed until a run artifact shows held/errors
-per impl.
+attempts while the script budget allows. Results JSON/markdown
+are rewritten after every impl (`complete: false` until the
+last lands), so an OOM/timeout kill mid-impl cannot erase
+finished impls' numbers; a killed compare exits 0 so the
+artifact uploads (upload step has no `if: always()` — workflow
+fix still wanted), while a finished compare with a
+skipped/errored impl still exits nonzero.
+
+First run (48969891844, commit `7c0b327`, job success via the
+partial-results path — not a complete comparison): zig-single
+held EVERY level 1k..350k, 0 connect/measure errors; at 350k
+57,054 ops/s, p99 5.37 s, RSS 176.0 MB, 472 B/conn. But the
+350k connect took 786.8 s (levels up to 200k connected in
+<=1.6 s each): every 5000-batch waited ~60 s on a few dropped
+SYNs retransmitting on backoff, the batch barrier serialising
+behind them. zig-multi hit the same wall (325k held at 414.7 s
+into its 350k connect) and the 1500 s compare cap killed the
+run mid-multi; zig-vm and Erlang never ran. Partial artifact
+(`complete: false`, zig-single only) is the record; no held
+claim for multi/vm/Erlang from this run. Fix: sliding-window
+connect for targets >200k (5000 in flight, slots refill on
+completion, 60 s per-connect deadline, same error semantics),
+compare cap 1500->1750 s, script budget 2100->2150 s. Results
+pending the next run.
 
 ## 2026-12-12 — VM multi-worker + WAL stripes/shards (run 48964552112, commit `fa08479`)
 
