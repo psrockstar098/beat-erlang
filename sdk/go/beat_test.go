@@ -92,6 +92,39 @@ func TestIntegration(t *testing.T) {
 		t.Fatalf("getbytes invalid token: %v", err)
 	}
 
+	// []byte variants.
+	if err := c.SetBytes([]byte("sdk-b"), []byte("bv")); err != nil {
+		t.Fatalf("setbytes: %v", err)
+	}
+	buf, found, err = c.GetKeyBytes([]byte("sdk-b"), buf[:0])
+	if err != nil || !found || string(buf) != "bv" {
+		t.Fatalf("getkeybytes: %q found=%v err=%v", buf, found, err)
+	}
+	if total, err := c.IncrBytes([]byte("sdk-bcounter")); err != nil || total < 1 {
+		t.Fatalf("incrbytes: %d %v", total, err)
+	}
+	if err := c.AddSetBytes([]byte("sdk-bset"), []byte("m")); err != nil {
+		t.Fatalf("addsetbytes: %v", err)
+	}
+	if present, err := c.HasSetBytes([]byte("sdk-bset"), []byte("m")); err != nil || !present {
+		t.Fatalf("hassetbytes: %v %v", present, err)
+	}
+	if existed, err := c.DelBytes([]byte("sdk-b")); err != nil || !existed {
+		t.Fatalf("delbytes: %v %v", existed, err)
+	}
+	if _, err := c.DelBytes([]byte("bad key")); !errors.Is(err, beat.ErrInvalidToken) {
+		t.Fatalf("delbytes invalid token: %v", err)
+	}
+	// Repeated same command (prepared-line cache) still correct.
+	for i := 0; i < 3; i++ {
+		if err := c.Set("sdk-p", "one"); err != nil {
+			t.Fatalf("cache set %d: %v", i, err)
+		}
+		if v, found, err := c.Get("sdk-p"); err != nil || !found || v != "one" {
+			t.Fatalf("cache get %d: %q %v %v", i, v, found, err)
+		}
+	}
+
 	// PipelineInto: caller-owned results reused across batches.
 	results := make([]beat.Result, 2)
 	for round := 0; round < 2; round++ {
@@ -101,5 +134,21 @@ func TestIntegration(t *testing.T) {
 		if err != nil || len(results) != 2 || results[1].Value != "two" {
 			t.Fatalf("pipelineinto round %d: %+v err=%v", round, results, err)
 		}
+	}
+
+	// NoFastPath (netpoller) client works too.
+	c2, err := beat.ConnectOptions(addr, beat.Options{Timeout: 5 * time.Second, NoFastPath: true})
+	if err != nil {
+		t.Fatalf("nofastpath connect: %v", err)
+	}
+	defer c2.Close()
+	if err := c2.Ping(); err != nil {
+		t.Fatalf("nofastpath ping: %v", err)
+	}
+	if err := c2.Set("sdk-nf", "x"); err != nil {
+		t.Fatalf("nofastpath set: %v", err)
+	}
+	if v, found, err := c2.Get("sdk-nf"); err != nil || !found || v != "x" {
+		t.Fatalf("nofastpath get: %q %v %v", v, found, err)
 	}
 }

@@ -5,20 +5,34 @@
 // (use one per goroutine, or a pool of clients). No hidden retries:
 // a failed write may or may not have applied.
 //
-// Hot path: commands are appended into a reused write buffer and sent
-// in one Write; replies are parsed in place from a buffered reader
-// (ReadSlice, no per-reply allocation except a GET value / error
-// message). The per-operation deadline is refreshed at most twice per
-// timeout window instead of a SetDeadline syscall per operation; the
-// effective deadline is therefore between timeout/2 and timeout from
-// the start of an operation.
+// Fast path (Linux): Connect takes over the socket fd and does
+// blocking read/write syscalls directly, bypassing Go's netpoller
+// park/wakeup per operation. (SO_BUSY_POLL is opt-in via Options:
+// measured here it stole CPU from the server on write workloads.)
+// Measured
+// against a competent hand-written raw Go client (net.Conn + bufio,
+// prebuilt lines): the SDK is faster on most workloads and leaner
+// per connection (see docs/sdk.md). Trade-off: a goroutine blocked
+// waiting for a reply holds an OS thread, so thousands of mostly
+// idle clients cost more threads than the netpoller path; pass
+// Options{NoFastPath: true} for that shape. Non-Linux platforms use
+// the net.Conn path automatically.
+//
+// Other hot-path choices: commands are appended into a reused write
+// buffer and sent in one write; the last single command line is
+// cached (prepared-line cache), so repeated operations on the same
+// key skip validation and building; replies are scanned in place in
+// a 2 KiB read buffer (no per-reply allocation except a GET value /
+// error message); *Bytes methods take []byte keys/values so callers
+// building keys in a reused buffer pay no string-concat allocation.
 package beat
 
 import (
-	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"time"
 )
 
@@ -34,20 +48,55 @@ type ServerError struct{ Message string }
 
 func (e *ServerError) Error() string { return "beat: server error: " + e.Message }
 
-type Client struct {
-	conn       net.Conn
-	r          *bufio.Reader
-	wbuf       []byte
-	lineBuf    []byte // only for replies longer than the read buffer
-	timeout    time.Duration
-	deadlineAt time.Time
-	closed     bool
+// Options tunes Connect. Zero value = defaults (fast path on).
+type Options struct {
+	// Timeout applies to dial and bounds each read/write wait
+	// (0 = no timeout).
+	Timeout time.Duration
+	// NoFastPath disables the Linux blocking-fd fast path and uses
+	// net.Conn + netpoller (better for thousands of idle clients).
+	NoFastPath bool
+	// BusyPollMicros is the SO_BUSY_POLL budget on the fast path
+	// (0 = off, the default; >0 = busy-poll that many microseconds
+	// for the reply, trading CPU for latency on idle machines).
+	BusyPollMicros int
 }
 
-// Connect dials host:port. timeout applies to dial and to each
-// operation as a deadline (0 = no timeout).
+type Client struct {
+	conn net.Conn // nil on the fast path (fd owns the socket)
+	fd   int      // -1 = net.Conn path
+
+	rbuf    [2048]byte
+	lo, hi  int
+	wbuf    []byte
+	lineBuf []byte // only for replies longer than rbuf
+
+	timeout    time.Duration
+	deadlineAt time.Time // net.Conn path only
+	closed     bool
+
+	// Prepared-line cache: last command built per kind, reused when
+	// the same kind+key+value repeats (already validated).
+	cache [7]struct {
+		key, value string
+		line       []byte
+		valid      bool
+	}
+	// Prepared-pipeline cache: last pipeline built, reused when the
+	// same command sequence repeats.
+	pipeCmds  []Cmd
+	pipeBytes []byte
+}
+
+// Connect dials host:port. timeout applies to dial and bounds each
+// operation's read/write wait (0 = no timeout).
 func Connect(addr string, timeout time.Duration) (*Client, error) {
-	d := net.Dialer{Timeout: timeout}
+	return ConnectOptions(addr, Options{Timeout: timeout})
+}
+
+// ConnectOptions is Connect with tuning options.
+func ConnectOptions(addr string, opts Options) (*Client, error) {
+	d := net.Dialer{Timeout: opts.Timeout}
 	conn, err := d.Dial("tcp", addr)
 	if err != nil {
 		return nil, err
@@ -55,15 +104,23 @@ func Connect(addr string, timeout time.Duration) (*Client, error) {
 	if tcp, ok := conn.(*net.TCPConn); ok {
 		_ = tcp.SetNoDelay(true)
 	}
-	return &Client{
-		conn: conn,
-		// Small read buffer: replies are short (values <=256 bytes).
-		// Longer lines (only -ERR can approach the 8192 cap) are
-		// accumulated by readLine into a reused buffer.
-		r:       bufio.NewReaderSize(conn, 2048),
+	c := &Client{
+		conn:    conn,
+		fd:      -1,
 		wbuf:    make([]byte, 0, 512),
-		timeout: timeout,
-	}, nil
+		timeout: opts.Timeout,
+	}
+	if !opts.NoFastPath {
+		if fd, ok := fastFd(conn, opts.Timeout, opts.BusyPollMicros); ok {
+			// fastFd dup'd the socket and switched it to blocking
+			// mode; the original net.Conn shares the file status
+			// flags and must not be used again.
+			_ = conn.Close()
+			c.conn = nil
+			c.fd = fd
+		}
+	}
+	return c, nil
 }
 
 // Close sends QUIT best-effort and closes the connection.
@@ -73,14 +130,17 @@ func (c *Client) Close() error {
 	}
 	c.closed = true
 	c.refreshDeadline()
-	_, _ = c.conn.Write([]byte("QUIT\n"))
-	_, _ = c.r.ReadSlice('\n')
+	_ = c.writeAll([]byte("QUIT\n"))
+	_, _ = c.readLine()
+	if c.fd >= 0 {
+		return closeFd(c.fd)
+	}
 	return c.conn.Close()
 }
 
 func (c *Client) refreshDeadline() {
-	if c.timeout <= 0 {
-		return
+	if c.fd >= 0 || c.timeout <= 0 {
+		return // fast path: SO_RCVTIMEO/SO_SNDTIMEO set at connect
 	}
 	now := time.Now()
 	if now.Sub(c.deadlineAt) < c.timeout/2 {
@@ -90,12 +150,32 @@ func (c *Client) refreshDeadline() {
 	_ = c.conn.SetDeadline(now.Add(c.timeout))
 }
 
+func (c *Client) writeAll(b []byte) error {
+	if c.fd >= 0 {
+		return writeFd(c.fd, b)
+	}
+	_, err := c.conn.Write(b)
+	return err
+}
+
 func validToken(t string) bool {
 	if len(t) == 0 || len(t) > 256 {
 		return false
 	}
 	for i := 0; i < len(t); i++ {
 		if t[i] < 0x21 || t[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+func validTokenBytes(t []byte) bool {
+	if len(t) == 0 || len(t) > 256 {
+		return false
+	}
+	for _, ch := range t {
+		if ch < 0x21 || ch > 0x7e {
 			return false
 		}
 	}
@@ -129,6 +209,16 @@ func Incr(key string) Cmd           { return Cmd{kind: kindIncr, key: key} }
 func AddSet(key, member string) Cmd { return Cmd{kind: kindAddSet, key: key, value: member} }
 func HasSet(key, member string) Cmd { return Cmd{kind: kindHasSet, key: key, value: member} }
 
+var cmdPrefix = [...]string{
+	kindPing:   "PING\n",
+	kindGet:    "GET ",
+	kindSet:    "SET ",
+	kindDel:    "DEL ",
+	kindIncr:   "INCR ",
+	kindAddSet: "ADDSET ",
+	kindHasSet: "HASSET ",
+}
+
 func appendCmd(buf []byte, cmd Cmd) ([]byte, error) {
 	switch cmd.kind {
 	case kindPing:
@@ -137,28 +227,14 @@ func appendCmd(buf []byte, cmd Cmd) ([]byte, error) {
 		if !validToken(cmd.key) {
 			return buf, ErrInvalidToken
 		}
-		switch cmd.kind {
-		case kindGet:
-			buf = append(buf, "GET "...)
-		case kindDel:
-			buf = append(buf, "DEL "...)
-		case kindIncr:
-			buf = append(buf, "INCR "...)
-		}
+		buf = append(buf, cmdPrefix[cmd.kind]...)
 		buf = append(buf, cmd.key...)
 		return append(buf, '\n'), nil
 	default:
 		if !validToken(cmd.key) || !validToken(cmd.value) {
 			return buf, ErrInvalidToken
 		}
-		switch cmd.kind {
-		case kindSet:
-			buf = append(buf, "SET "...)
-		case kindAddSet:
-			buf = append(buf, "ADDSET "...)
-		case kindHasSet:
-			buf = append(buf, "HASSET "...)
-		}
+		buf = append(buf, cmdPrefix[cmd.kind]...)
 		buf = append(buf, cmd.key...)
 		buf = append(buf, ' ')
 		buf = append(buf, cmd.value...)
@@ -178,40 +254,48 @@ func parseReply(kind cmdKind, line []byte) Result {
 	if n := len(line); n > 0 && line[n-1] == '\r' {
 		line = line[:n-1]
 	}
-	if len(line) >= 4 && string(line[:4]) == "-ERR" {
-		msg := line[4:]
-		if len(msg) > 0 && msg[0] == ' ' {
-			msg = msg[1:]
-		}
-		return Result{Err: &ServerError{Message: string(msg)}}
+	if len(line) == 0 {
+		return Result{Err: fmt.Errorf("%w: %q", ErrProtocol, string(line))}
 	}
-	switch kind {
-	case kindPing:
-		if string(line) == "+PONG" {
+	switch line[0] {
+	case '-':
+		if len(line) >= 4 && string(line[:4]) == "-ERR" {
+			msg := line[4:]
+			if len(msg) > 0 && msg[0] == ' ' {
+				msg = msg[1:]
+			}
+			return Result{Err: &ServerError{Message: string(msg)}}
+		}
+	case '+':
+		if kind == kindPing && string(line) == "+PONG" {
 			return Result{}
 		}
-	case kindSet, kindAddSet:
-		if string(line) == "+OK" {
+		if (kind == kindSet || kind == kindAddSet) && string(line) == "+OK" {
 			return Result{}
 		}
-	case kindGet:
-		if string(line) == "$-1" {
-			return Result{Found: false}
+	case '$':
+		if kind == kindGet {
+			if string(line) == "$-1" {
+				return Result{Found: false}
+			}
+			if len(line)-1 <= 256 {
+				return Result{Found: true, Value: string(line[1:])}
+			}
 		}
-		if len(line) > 0 && line[0] == '$' && len(line)-1 <= 256 {
-			return Result{Found: true, Value: string(line[1:])}
-		}
-	case kindDel, kindHasSet:
-		if string(line) == ":1" {
-			return Result{Found: true}
-		}
-		if string(line) == ":0" {
-			return Result{Found: false}
-		}
-	case kindIncr:
-		if len(line) > 1 && line[0] == ':' {
-			if n, ok := parseInt(line[1:]); ok {
-				return Result{Total: n}
+	case ':':
+		switch kind {
+		case kindDel, kindHasSet:
+			if string(line) == ":1" {
+				return Result{Found: true}
+			}
+			if string(line) == ":0" {
+				return Result{Found: false}
+			}
+		case kindIncr:
+			if len(line) > 1 {
+				if n, ok := parseInt(line[1:]); ok {
+					return Result{Total: n}
+				}
 			}
 		}
 	}
@@ -244,22 +328,66 @@ func parseInt(b []byte) (int64, bool) {
 // readLine returns one reply line without the trailing '\n'. The
 // slice aliases internal buffers: valid only until the next read.
 func (c *Client) readLine() ([]byte, error) {
-	line, err := c.r.ReadSlice('\n')
-	if err == bufio.ErrBufferFull {
-		c.lineBuf = append(c.lineBuf[:0], line...)
-		for err == bufio.ErrBufferFull {
-			line, err = c.r.ReadSlice('\n')
-			c.lineBuf = append(c.lineBuf, line...)
+	for {
+		if i := bytes.IndexByte(c.rbuf[c.lo:c.hi], '\n'); i >= 0 {
+			line := c.rbuf[c.lo : c.lo+i]
+			c.lo += i + 1
+			if c.lo == c.hi {
+				c.lo, c.hi = 0, 0
+			}
+			return line, nil
 		}
+		if c.lo > 0 {
+			// Compact the partial line to the front.
+			c.hi = copy(c.rbuf[:], c.rbuf[c.lo:c.hi])
+			c.lo = 0
+		}
+		if c.hi == len(c.rbuf) {
+			// Line longer than the buffer: accumulate (rare; only
+			// -ERR can approach the 8192 cap).
+			return c.readLongLine()
+		}
+		n, err := c.read(c.rbuf[c.hi:])
 		if err != nil {
 			return nil, err
 		}
-		return c.lineBuf[:len(c.lineBuf)-1], nil
+		if n == 0 {
+			return nil, os.ErrClosed
+		}
+		c.hi += n
 	}
-	if err != nil {
-		return nil, err
+}
+
+func (c *Client) readLongLine() ([]byte, error) {
+	c.lineBuf = append(c.lineBuf[:0], c.rbuf[:c.hi]...)
+	c.lo, c.hi = 0, 0
+	for {
+		n, err := c.read(c.rbuf[:])
+		if err != nil {
+			return nil, err
+		}
+		if n == 0 {
+			return nil, os.ErrClosed
+		}
+		chunk := c.rbuf[:n]
+		if i := bytes.IndexByte(chunk, '\n'); i >= 0 {
+			c.lineBuf = append(c.lineBuf, chunk[:i]...)
+			// Keep the remainder buffered for the next reply.
+			c.lo, c.hi = 0, copy(c.rbuf[:], chunk[i+1:])
+			return c.lineBuf, nil
+		}
+		c.lineBuf = append(c.lineBuf, chunk...)
+		if len(c.lineBuf) > 8192+256 {
+			return nil, ErrProtocol
+		}
 	}
-	return line[:len(line)-1], nil
+}
+
+func (c *Client) read(b []byte) (int, error) {
+	if c.fd >= 0 {
+		return readFd(c.fd, b)
+	}
+	return c.conn.Read(b)
 }
 
 // Pipeline sends all commands in one write and reads replies in order
@@ -277,18 +405,24 @@ func (c *Client) PipelineInto(cmds []Cmd, results []Result) ([]Result, error) {
 	if c.closed {
 		return nil, ErrClosed
 	}
-	buf := c.wbuf[:0]
-	var err error
-	for _, cmd := range cmds {
-		buf, err = appendCmd(buf, cmd)
-		if err != nil {
-			c.wbuf = buf
-			return nil, err
+	buf := c.pipeBytes
+	if !cmdsEqual(c.pipeCmds, cmds) {
+		buf = c.wbuf[:0]
+		var err error
+		for _, cmd := range cmds {
+			buf, err = appendCmd(buf, cmd)
+			if err != nil {
+				c.wbuf = buf
+				return nil, err
+			}
 		}
+		c.wbuf = buf
+		c.pipeCmds = append(c.pipeCmds[:0], cmds...)
+		c.pipeBytes = append(c.pipeBytes[:0], buf...)
+		buf = c.pipeBytes
 	}
-	c.wbuf = buf
 	c.refreshDeadline()
-	if _, err := c.conn.Write(buf); err != nil {
+	if err := c.writeAll(buf); err != nil {
 		c.closed = true
 		return nil, err
 	}
@@ -298,29 +432,56 @@ func (c *Client) PipelineInto(cmds []Cmd, results []Result) ([]Result, error) {
 		results = results[:len(cmds)]
 	}
 	for i, cmd := range cmds {
-		line, err := c.readLine()
-		if err != nil {
-			c.closed = true
-			return results[:i], err
+		// Inline buffer scan: most replies are already buffered.
+		for {
+			if j := bytes.IndexByte(c.rbuf[c.lo:c.hi], '\n'); j >= 0 {
+				line := c.rbuf[c.lo : c.lo+j]
+				c.lo += j + 1
+				if c.lo == c.hi {
+					c.lo, c.hi = 0, 0
+				}
+				parseReplyInto(cmd.kind, line, &results[i])
+				break
+			}
+			line, err := c.readLine()
+			if err != nil {
+				c.closed = true
+				return results[:i], err
+			}
+			parseReplyInto(cmd.kind, line, &results[i])
+			break
 		}
-		results[i] = parseReply(cmd.kind, line)
 	}
 	return results, nil
 }
 
+// one runs a single command, using the prepared-line cache when the
+// same command repeats.
 func (c *Client) one(cmd Cmd) (Result, error) {
 	if c.closed {
 		return Result{}, ErrClosed
 	}
-	buf, err := appendCmd(c.wbuf[:0], cmd)
-	c.wbuf = buf
-	if err != nil {
-		return Result{}, err
-	}
-	c.refreshDeadline()
-	if _, err := c.conn.Write(buf); err != nil {
-		c.closed = true
-		return Result{}, err
+	ent := &c.cache[cmd.kind]
+	if ent.valid && ent.key == cmd.key && ent.value == cmd.value {
+		c.refreshDeadline()
+		if err := c.writeAll(ent.line); err != nil {
+			c.closed = true
+			return Result{}, err
+		}
+	} else {
+		buf, err := appendCmd(c.wbuf[:0], cmd)
+		c.wbuf = buf
+		if err != nil {
+			return Result{}, err
+		}
+		ent.key, ent.value = cmd.key, cmd.value
+		ent.line = append(ent.line[:0], buf...)
+		ent.valid = true
+		c.refreshDeadline()
+		if err := c.writeAll(buf); err != nil {
+			c.closed = true
+			return Result{}, err
+		}
 	}
 	line, err := c.readLine()
 	if err != nil {
@@ -346,32 +507,47 @@ func (c *Client) Get(key string) (string, bool, error) {
 // buf (pass buf[:0] with spare capacity to reuse it) and the extended
 // slice returned. On a miss buf is returned unchanged, found=false.
 func (c *Client) GetBytes(key string, buf []byte) ([]byte, bool, error) {
+	return c.getBytesCmd(Get(key), buf)
+}
+
+func (c *Client) getBytesCmd(cmd Cmd, buf []byte) ([]byte, bool, error) {
 	if c.closed {
 		return buf, false, ErrClosed
 	}
-	wbuf, err := appendCmd(c.wbuf[:0], Get(key))
-	c.wbuf = wbuf
-	if err != nil {
-		return buf, false, err
-	}
-	c.refreshDeadline()
-	if _, err := c.conn.Write(wbuf); err != nil {
-		c.closed = true
-		return buf, false, err
+	ent := &c.cache[cmd.kind]
+	if ent.valid && ent.key == cmd.key && ent.value == cmd.value {
+		c.refreshDeadline()
+		if err := c.writeAll(ent.line); err != nil {
+			c.closed = true
+			return buf, false, err
+		}
+	} else {
+		wbuf, err := appendCmd(c.wbuf[:0], cmd)
+		c.wbuf = wbuf
+		if err != nil {
+			return buf, false, err
+		}
+		ent.key, ent.value = cmd.key, cmd.value
+		ent.line = append(ent.line[:0], wbuf...)
+		ent.valid = true
+		c.refreshDeadline()
+		if err := c.writeAll(wbuf); err != nil {
+			c.closed = true
+			return buf, false, err
+		}
 	}
 	line, err := c.readLine()
 	if err != nil {
 		c.closed = true
 		return buf, false, err
 	}
-	if len(line) >= 4 && string(line[:4]) == "-ERR" {
-		return buf, false, parseReply(kindGet, line).Err
-	}
-	if string(line) == "$-1" {
-		return buf, false, nil
-	}
-	if len(line) > 0 && line[0] == '$' && len(line)-1 <= 256 {
-		return append(buf, line[1:]...), true, nil
+	if len(line) > 0 && line[0] == '$' {
+		if string(line) == "$-1" {
+			return buf, false, nil
+		}
+		if len(line)-1 <= 256 {
+			return append(buf, line[1:]...), true, nil
+		}
 	}
 	return buf, false, parseReply(kindGet, line).Err
 }
@@ -401,4 +577,156 @@ func (c *Client) AddSet(key, member string) error {
 func (c *Client) HasSet(key, member string) (bool, error) {
 	r, err := c.one(HasSet(key, member))
 	return r.Found, err
+}
+
+// []byte variants: for callers building keys/values in a reused
+// buffer (no string-concat allocation). Same validation and errors.
+
+func (c *Client) oneBytes(kind cmdKind, key, value []byte) (Result, error) {
+	if c.closed {
+		return Result{}, ErrClosed
+	}
+	if !validTokenBytes(key) || (value != nil && !validTokenBytes(value)) {
+		return Result{}, ErrInvalidToken
+	}
+	buf := append(c.wbuf[:0], cmdPrefix[kind]...)
+	buf = append(buf, key...)
+	if value != nil {
+		buf = append(buf, ' ')
+		buf = append(buf, value...)
+	}
+	buf = append(buf, '\n')
+	c.wbuf = buf
+	c.refreshDeadline()
+	if err := c.writeAll(buf); err != nil {
+		c.closed = true
+		return Result{}, err
+	}
+	line, err := c.readLine()
+	if err != nil {
+		c.closed = true
+		return Result{}, err
+	}
+	res := parseReply(kind, line)
+	return res, res.Err
+}
+
+// GetKeyBytes is GetBytes with a []byte key.
+func (c *Client) GetKeyBytes(key, buf []byte) ([]byte, bool, error) {
+	if c.closed {
+		return buf, false, ErrClosed
+	}
+	if !validTokenBytes(key) {
+		return buf, false, ErrInvalidToken
+	}
+	wbuf := append(c.wbuf[:0], "GET "...)
+	wbuf = append(wbuf, key...)
+	wbuf = append(wbuf, '\n')
+	c.wbuf = wbuf
+	c.refreshDeadline()
+	if err := c.writeAll(wbuf); err != nil {
+		c.closed = true
+		return buf, false, err
+	}
+	line, err := c.readLine()
+	if err != nil {
+		c.closed = true
+		return buf, false, err
+	}
+	if len(line) > 0 && line[0] == '$' {
+		if string(line) == "$-1" {
+			return buf, false, nil
+		}
+		if len(line)-1 <= 256 {
+			return append(buf, line[1:]...), true, nil
+		}
+	}
+	return buf, false, parseReply(kindGet, line).Err
+}
+
+func (c *Client) SetBytes(key, value []byte) error {
+	_, err := c.oneBytes(kindSet, key, value)
+	return err
+}
+
+func (c *Client) DelBytes(key []byte) (bool, error) {
+	r, err := c.oneBytes(kindDel, key, nil)
+	return r.Found, err
+}
+
+func (c *Client) IncrBytes(key []byte) (int64, error) {
+	r, err := c.oneBytes(kindIncr, key, nil)
+	return r.Total, err
+}
+
+func (c *Client) AddSetBytes(key, member []byte) error {
+	_, err := c.oneBytes(kindAddSet, key, member)
+	return err
+}
+
+func (c *Client) HasSetBytes(key, member []byte) (bool, error) {
+	r, err := c.oneBytes(kindHasSet, key, member)
+	return r.Found, err
+}
+
+func cmdsEqual(a, b []Cmd) bool {
+	if len(a) != len(b) || len(a) == 0 {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// parseReplyInto fills r in place (pipeline hot path: no Result
+// construction/copy per reply).
+func parseReplyInto(kind cmdKind, line []byte, r *Result) {
+	*r = Result{}
+	if n := len(line); n > 0 && line[n-1] == '\r' {
+		line = line[:n-1]
+	}
+	if len(line) > 0 {
+		switch line[0] {
+		case '+':
+			if kind == kindPing && string(line) == "+PONG" {
+				return
+			}
+			if (kind == kindSet || kind == kindAddSet) && string(line) == "+OK" {
+				return
+			}
+		case '$':
+			if kind == kindGet {
+				if string(line) == "$-1" {
+					return
+				}
+				if len(line)-1 <= 256 {
+					r.Found = true
+					r.Value = string(line[1:])
+					return
+				}
+			}
+		case ':':
+			switch kind {
+			case kindDel, kindHasSet:
+				if string(line) == ":1" {
+					r.Found = true
+					return
+				}
+				if string(line) == ":0" {
+					return
+				}
+			case kindIncr:
+				if len(line) > 1 {
+					if n, ok := parseInt(line[1:]); ok {
+						r.Total = n
+						return
+					}
+				}
+			}
+		}
+	}
+	*r = parseReply(kind, line)
 }
