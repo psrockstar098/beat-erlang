@@ -25,8 +25,8 @@ TCP, line-delimited, one-line replies. Default port 5555.
 Errors: `-ERR <message>`. Tokens (key/value/member): printable ASCII
 `0x21..0x7e`, no spaces, max 256 bytes. Max line 8192 bytes
 (`-ERR line too long`, connection closed). Counters read via `GET` as
-decimal. No auth in protocol; mTLS is a server option (SDK v1 is
-plain TCP — see limits).
+decimal. No auth in protocol; mTLS is a server option and both SDKs
+support it as clients (see Patterns).
 
 ## API shape (every language)
 
@@ -41,6 +41,12 @@ addset(key, member) -> ok
 hasset(key, member) -> bool
 pipeline(cmds)    -> per-command results, in order
 close()
+
+Patterns (both languages, same semantics):
+pool(size)        -> bounded checkout for concurrent callers
+connect_retry / reconnect(backoff) -> redial only, never replay writes
+deadline/context  -> per-operation bound (Go context, C timeout)
+tls options       -> mTLS client (Go tls.Config, C beat_tls_options)
 ```
 
 ## Principles
@@ -49,16 +55,20 @@ close()
   server `-ERR` (message preserved), connection/IO, timeout, closed.
 - **No hidden retries.** A failed write may or may not have applied;
   the SDK says so instead of silently retrying. Reconnect is explicit
-  (`connect` again); pipelined results report per-command outcomes.
+  and opt-in, and retries *dialing only* (bounded backoff); whether
+  to re-issue the failed operation is the caller's decision.
+  Pipelined results report per-command outcomes.
 - **Pipelining first-class**: one write, N replies read in order
   (server guarantees per-connection FIFO). Partial failure mid-pipeline
   returns results received plus an error for the rest.
 - **Timeouts** on connect and per operation (deadline, not per-byte).
 - **Validation mirrors the server** so bad tokens fail locally with a
   typed error instead of a round trip.
-- One connection per client; pooling = multiple clients (documented,
-  not hidden). Client is not thread-safe unless the language doc says
-  so; use one client per thread/goroutine.
+- One connection per client; a client is not thread-safe. Concurrency
+  goes through the bounded pool (exclusive checkout), which also
+  bounds connections — and, on the Go fast path, OS threads blocked
+  on replies. Broken pooled clients are discarded and replaced
+  lazily; the pool never retries an operation.
 
 ## Why no shared C core under Go
 
@@ -67,11 +77,118 @@ complex. Ours is one line in, one line out: pure-Go is cgo-free and
 cross-compiles anywhere; the C SDK serves C/C++. This spec plus
 identical integration-test vectors keep languages in lockstep.
 
-## Limits (v1)
+## Patterns (C + Go in lockstep)
 
-- Plain TCP only; no mTLS client support yet.
-- No automatic reconnect/pooling built in.
+### Pooling
+
+Bounded pool, exclusive checkout, lazy dial, broken-client discard.
+Go: `NewPool(PoolOptions{Addr, Size, Options, Prewarm,
+PingOnAcquire})`, `pool.Do(ctx, fn)` or `Acquire`/`Release`;
+`TryAcquire` returns `ErrPoolExhausted` instead of blocking.
+C: `beat_pool_create[_ex]`, `beat_pool_acquire(pool, wait_ms, &c)`
+(`0` = `BEAT_ERR_POOL_EXHAUSTED`, `-1` = wait forever, `>0` =
+`BEAT_ERR_TIMEOUT` after the wait), `beat_pool_release`,
+`beat_pool_destroy` (idle close now, checked-out close on release;
+release after destroy is safe). `PingOnAcquire` /
+`beat_pool_set_ping_on_acquire` optionally validates idle clients
+with PING (one round trip per checkout, off by default: a dead idle
+connection otherwise surfaces as a typed IO error on first use).
+Size the pool to the concurrency you want against the server; each
+in-flight operation holds one connection.
+
+### Reconnect with backoff (opt-in, dial-only)
+
+Go: `DialWithBackoff(ctx, addr, opts, DefaultBackoff())`,
+`Client.Reconnect(ctx, policy)`. C: `beat_connect_retry`,
+`beat_connect_ex`, `beat_reconnect(c, &backoff)`,
+`beat_backoff_default()`. Default policy both languages: 5 attempts,
+100 ms doubling to a 5 s cap, ±25% jitter (spreads reconnect storms).
+Only dial-retryable failures (IO/timeout) are retried; TLS verify
+failures, invalid tokens and server errors stop immediately. The
+failed operation is **never replayed**: re-issuing an idempotent
+SET/GET after reconnect is safe; INCR/DEL need a check first.
+
+### Context / deadlines
+
+Go: `ConnectContext` plus a `*Context` twin for every operation.
+Pre-canceled context sends nothing and leaves the client usable;
+mid-operation cancellation interrupts the socket, returns
+`ctx.Err()`, and closes the client (the reply stream can no longer
+be trusted in sync — release to pool or `Reconnect`). A write
+interrupted this way may or may not have applied, like a timeout.
+`Options.Timeout` applies independently; first to fire wins.
+C: `timeout_ms` bounds connect and each operation,
+`beat_set_timeout(c, ms)` overrides per call, pool acquire takes
+`wait_ms`. A C timeout likewise kills the connection (parity fix:
+previously the desynced connection stayed usable).
+
+### Error taxonomy parity
+
+| Meaning | Go | C |
+|---|---|---|
+| ok | `nil` / `KindOK` | `BEAT_OK` |
+| invalid token (local, nothing sent) | `ErrInvalidToken` | `BEAT_ERR_INVALID_TOKEN` |
+| server `-ERR` | `*ServerError` | `BEAT_ERR_SERVER` + `beat_last_error()` |
+| IO failure, connection dead | `ErrIO` (wraps net/os error) | `BEAT_ERR_IO` |
+| timeout | `ErrTimeout` (wraps `os.ErrDeadlineExceeded`) | `BEAT_ERR_TIMEOUT` |
+| local client/pool closed | `ErrClosed` | `BEAT_ERR_CLOSED` |
+| reply off-spec | `ErrProtocol` | `BEAT_ERR_PROTOCOL` |
+| pool full, non-blocking acquire | `ErrPoolExhausted` | `BEAT_ERR_POOL_EXHAUSTED` |
+| TLS handshake/verify | `ErrTLS` | `BEAT_ERR_TLS` |
+| allocation failure | — (runtime aborts) | `BEAT_ERR_NOMEM` |
+| context canceled | `context.Canceled` / `KindCanceled` | — (use timeout) |
+
+Classify with `beat.Kind(err)` / `beat_status_str(s)` (same string
+tokens); decide redial with `beat.DialRetryable(err)` /
+`beat_dial_retryable(s)`. Go IO/timeout errors wrap the underlying
+error, so existing `errors.Is/As` checks keep working.
+
+### Pipeline patterns
+
+One write, N replies in order, invalid token anywhere sends nothing,
+partial failure returns results received plus the error. Go:
+`Pipeline`, `PipelineInto` (caller-owned results), `Batch` builder +
+`PipelineBatch`, `PipelineIntoContext`. C: `beat_pipeline` with
+caller-owned `beat_result` array (already the `PipelineInto` twin)
+and `beat_cmd_set(...)`-style constructors (the `Batch` twin).
+Repeating the same pipeline shape hits Go's prepared-pipeline cache.
+
+### mTLS clients
+
+Server: `--tls-cert/--tls-key/--tls-ca` (client certificate
+required). Go: `Options{TLS: &tls.Config{RootCAs, Certificates,
+ServerName}}` (stdlib; `ServerName` defaults to the addr host; TLS
+connections use the net.Conn path, not the blocking-fd fast path).
+C: `beat_connect_tls` / `beat_connect_ex` / `beat_pool_create_ex`
+with `beat_tls_options{ca_file, cert_file, key_file, server_name,
+insecure_skip_verify}`, built with `-DBEAT_WITH_TLS` and linked
+`-lssl -lcrypto` (OpenSSL); the plain build stays dependency-free
+and returns `BEAT_ERR_TLS` if TLS options are passed. Both verify
+the server (CA + hostname/SNI) by default, minimum TLS 1.2, and
+`Reconnect` keeps the TLS identity. Note: with TLS 1.3 a missing
+client certificate can surface as failure on the first operation
+rather than at connect (observed against the real server); both SDK
+test suites assert the no-cert client cannot run commands, not
+where the failure lands.
+
+### Migration note
+
+Additive only; no API break. Existing signatures unchanged in both
+languages. Observable changes: (1) Go IO/timeout error strings gain
+an `ErrIO`/`ErrTimeout` wrap prefix (`errors.Is/As` against the
+underlying error unchanged); (2) a C operation timeout now closes
+the connection, matching Go (previously a late reply could desync
+the next operation); (3) Go `Close` after an IO failure now releases
+the fd (previously leaked until process exit); (4) new C statuses
+`BEAT_ERR_POOL_EXHAUSTED`/`BEAT_ERR_TLS` are appended, existing
+values unchanged.
+
+## Limits
+
 - `CRASH`/VM actor commands are test/debug surface, not in the SDK.
+- Go context methods pay one watcher goroutine per call; the
+  non-context fast path is untouched.
+- C pool needs `-lpthread`; C mTLS needs the OpenSSL build above.
 
 ## Benchmark: raw Go vs SDK Go
 
@@ -216,3 +333,17 @@ load showed the transport effect directly: raw netpoller+bufio
 769 ops/s vs blocking-fd 1,605 vs blocking-fd+busy-poll 2,132
 (PING); busy-poll was still left opt-in because it hurt write
 workloads in the full bench.
+
+## Patterns pass re-benchmark (2026-12-12)
+
+Paired mode (`sdk/go/bench -paired`, 3 rounds × 3–5k ops/burst/side)
+before vs after the patterns pass (pool/reconnect/context/Batch/
+mTLS/taxonomy). The hot path is unchanged by construction — error
+wrapping is error-path only, context/pool are separate entry points —
+and the numbers agree within this VM's noise: SDK faster than raw on
+8/10, 6/10, 6/10 workloads in three before runs and 6/10, 5/9, 7/10
+in three after runs (one after run and one earlier 5×20k run were cut
+short by the server exiting with `epoll: reactor failed:
+error.Unexpected` under load; absolute ops/s swung 2× between runs
+with other agents on the box). No regression attributable to the
+patterns pass; per-connection memory unchanged (2 KiB read buffer).

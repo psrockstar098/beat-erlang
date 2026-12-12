@@ -111,3 +111,9 @@ func readFd(fd int, b []byte) (int, error) {
 func closeFd(fd int) error {
 	return syscall.Close(fd)
 }
+
+// shutdownFd wakes a goroutine blocked in read/write on fd
+// (context cancellation). The fd stays open for Close to release.
+func shutdownFd(fd int) {
+	_ = syscall.Shutdown(fd, syscall.SHUT_RDWR)
+}

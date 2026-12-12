@@ -18,3 +18,5 @@ func readFd(fd int, b []byte) (int, error) {
 	return 0, errors.New("beat: fast path unavailable")
 }
 func closeFd(fd int) error { return errors.New("beat: fast path unavailable") }
+
+func shutdownFd(fd int) {}

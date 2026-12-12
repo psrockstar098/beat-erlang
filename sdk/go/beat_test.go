@@ -1,8 +1,12 @@
 package beat_test
 
 import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -150,5 +154,153 @@ func TestIntegration(t *testing.T) {
 	}
 	if v, found, err := c2.Get("sdk-nf"); err != nil || !found || v != "x" {
 		t.Fatalf("nofastpath get: %q %v %v", v, found, err)
+	}
+
+	// Context methods against the real server.
+	ctx := context.Background()
+	if err := c.SetContext(ctx, "sdk-ctx", "v"); err != nil {
+		t.Fatalf("setcontext: %v", err)
+	}
+	if v, found, err := c.GetContext(ctx, "sdk-ctx"); err != nil || !found || v != "v" {
+		t.Fatalf("getcontext: %q %v %v", v, found, err)
+	}
+	deadCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := c.PingContext(deadCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pingcontext canceled: %v", err)
+	}
+	if c.IsClosed() {
+		t.Fatalf("pre-canceled context must not close client")
+	}
+	if err := c.Ping(); err != nil {
+		t.Fatalf("ping after canceled context: %v", err)
+	}
+
+	// Batch builder + PipelineBatch with reused results.
+	b := beat.NewBatch(3)
+	b.Set("sdk-batch", "one").Incr("sdk-batch-counter").Get("sdk-batch")
+	bres, err := c.PipelineBatch(b, nil)
+	if err != nil || len(bres) != 3 || bres[2].Value != "one" {
+		t.Fatalf("pipelinebatch: %+v err=%v", bres, err)
+	}
+	b.Reset().Get("sdk-batch")
+	bres, err = c.PipelineBatch(b, bres)
+	if err != nil || len(bres) != 1 || bres[0].Value != "one" {
+		t.Fatalf("pipelinebatch reuse: %+v err=%v", bres, err)
+	}
+
+	// Explicit reconnect in place (dial-only retry, no replay).
+	if err := c.Reconnect(ctx, beat.DefaultBackoff()); err != nil {
+		t.Fatalf("reconnect: %v", err)
+	}
+	if err := c.Ping(); err != nil {
+		t.Fatalf("ping after reconnect: %v", err)
+	}
+	if v, found, err := c.Get("sdk-batch"); err != nil || !found || v != "one" {
+		t.Fatalf("get after reconnect: %q %v %v", v, found, err)
+	}
+
+	// DialWithBackoff: dead port fails as KindIO after attempts.
+	fast := beat.Backoff{MaxAttempts: 2, Initial: 10 * time.Millisecond,
+		Max: 20 * time.Millisecond, Multiplier: 2}
+	if _, err := beat.DialWithBackoff(ctx, "127.0.0.1:1",
+		beat.Options{Timeout: 500 * time.Millisecond}, fast); beat.Kind(err) != beat.KindIO {
+		t.Fatalf("dialwithbackoff dead port kind: %v (%v)", beat.Kind(err), err)
+	}
+
+	// Pool: concurrent checkout, Do helper, exhausted bound.
+	pool, err := beat.NewPool(beat.PoolOptions{
+		Addr: addr, Size: 4, Prewarm: true,
+		Options: beat.Options{Timeout: 5 * time.Second},
+	})
+	if err != nil {
+		t.Fatalf("pool: %v", err)
+	}
+	defer pool.Close()
+	if _, err := c.Del("sdk-pool-counter"); err != nil {
+		t.Fatalf("pool counter reset: %v", err)
+	}
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 25; i++ {
+				err := pool.Do(ctx, func(pc *beat.Client) error {
+					_, err := pc.Incr("sdk-pool-counter")
+					return err
+				})
+				if err != nil {
+					t.Errorf("pool do: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if total, err := c.Incr("sdk-pool-counter"); err != nil || total != 201 {
+		t.Fatalf("pool counter total=%d err=%v, want 201", total, err)
+	}
+}
+
+// mTLS integration: set BEAT_TLS_ADDR, BEAT_TLS_CA, BEAT_TLS_CERT,
+// BEAT_TLS_KEY (server started with --tls-cert/--tls-key/--tls-ca).
+func TestIntegrationTLS(t *testing.T) {
+	addr := os.Getenv("BEAT_TLS_ADDR")
+	if addr == "" {
+		t.Skip("BEAT_TLS_ADDR not set")
+	}
+	caPEM, err := os.ReadFile(os.Getenv("BEAT_TLS_CA"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(caPEM) {
+		t.Fatal("bad CA pem")
+	}
+	cert, err := tls.LoadX509KeyPair(os.Getenv("BEAT_TLS_CERT"),
+		os.Getenv("BEAT_TLS_KEY"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := beat.ConnectOptions(addr, beat.Options{
+		Timeout: 5 * time.Second,
+		TLS: &tls.Config{
+			RootCAs:      roots,
+			Certificates: []tls.Certificate{cert},
+			ServerName:   "localhost",
+			MinVersion:   tls.VersionTLS12,
+		},
+	})
+	if err != nil {
+		t.Fatalf("mtls connect: %v (kind %v)", err, beat.Kind(err))
+	}
+	defer c.Close()
+	if err := c.Set("sdk-tls", "secret"); err != nil {
+		t.Fatalf("mtls set: %v", err)
+	}
+	if v, found, err := c.Get("sdk-tls"); err != nil || !found || v != "secret" {
+		t.Fatalf("mtls get: %q %v %v", v, found, err)
+	}
+	if err := c.Reconnect(context.Background(), beat.DefaultBackoff()); err != nil {
+		t.Fatalf("mtls reconnect: %v", err)
+	}
+	if err := c.Ping(); err != nil {
+		t.Fatalf("mtls ping after reconnect: %v", err)
+	}
+	// No client certificate: must not be able to run commands.
+	nc, err := beat.ConnectOptions(addr, beat.Options{
+		Timeout: 5 * time.Second,
+		TLS: &tls.Config{
+			RootCAs:    roots,
+			ServerName: "localhost",
+			MinVersion: tls.VersionTLS12,
+		},
+	})
+	if err == nil {
+		defer nc.Close()
+		if err := nc.Ping(); err == nil {
+			t.Fatalf("no-cert client ran a command over mTLS")
+		}
 	}
 }

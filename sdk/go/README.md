@@ -1,9 +1,10 @@
 # beat-erlang Go SDK
 
 Pure-Go client (no cgo) for the beat-erlang protocol
-([design](../../docs/sdk.md)). One connection per `Client`, not safe
-for concurrent use (one per goroutine, or pool clients). No hidden
-retries: a failed write may or may not have applied.
+([design + patterns](../../docs/sdk.md)). One connection per
+`Client`, not safe for concurrent use — use a `Pool` for concurrent
+callers. No hidden retries: a failed write may or may not have
+applied; reconnect is explicit and retries dialing only.
 
 ```go
 c, err := beat.Connect("127.0.0.1:5555", 5*time.Second)
@@ -13,26 +14,40 @@ v, found, err := c.Get("greeting")
 total, err := c.Incr("visits")
 ```
 
-Pipelining: `c.Pipeline([]beat.Cmd{beat.Set(...), beat.Get(...)})` —
-one write, per-command `Result`s in order. Hot paths can avoid
-allocations: `c.PipelineInto(cmds, results)` reuses caller-owned
-results storage, `c.GetBytes(key, buf[:0])` appends the value to a
-reused buffer instead of copying it into a string, and the `*Bytes`
-methods (`SetBytes`, `DelBytes`, `IncrBytes`, `AddSetBytes`,
-`HasSetBytes`, `GetKeyBytes`) take `[]byte` keys/values for callers
-building keys in a reused buffer. Repeated commands and pipelines
-hit a prepared-line cache (no re-validation or rebuild). Errors are
-typed: `ErrInvalidToken`, `*ServerError` (message preserved),
-`ErrClosed`, `ErrProtocol`, plus net errors.
+Patterns:
 
-On Linux, `Connect` uses a blocking-fd fast path (direct read/write
-syscalls, `SO_BUSY_POLL`, bypassing Go's netpoller) — measured faster
-than a hand-written raw Go client on most workloads and leaner per
-connection (see [docs/sdk.md](../../docs/sdk.md)). A goroutine blocked
-on a reply holds an OS thread, so for thousands of mostly idle
-clients use `beat.ConnectOptions(addr, beat.Options{Timeout: ...,
-NoFastPath: true})`. `Options.BusyPollMicros` tunes/disables busy
-polling. Non-Linux uses the net.Conn path automatically.
+- **Pool**: `beat.NewPool(beat.PoolOptions{Addr: ..., Size: 16})`,
+  then `pool.Do(ctx, func(c *beat.Client) error { ... })` or
+  `Acquire`/`Release` (`TryAcquire` → `ErrPoolExhausted`). Broken
+  clients are discarded and replaced lazily.
+- **Reconnect**: `beat.DialWithBackoff(ctx, addr, opts,
+  beat.DefaultBackoff())` and `c.Reconnect(ctx, policy)` — bounded
+  exponential backoff on dial failures only, never on writes.
+- **Context/deadlines**: every op has a `*Context` twin
+  (`GetContext`, `PipelineIntoContext`, `ConnectContext`, ...).
+  Mid-operation cancellation closes the connection (reply stream
+  desync); pre-canceled contexts send nothing.
+- **Pipelining**: `c.Pipeline([]beat.Cmd{beat.Set(...), beat.Get(...)})`,
+  `PipelineInto` (caller-owned results), or the reusable `Batch`
+  builder + `PipelineBatch`. One write, per-command results in order.
+- **mTLS**: `beat.ConnectOptions(addr, beat.Options{TLS: &tls.Config{...}})`
+  with a client certificate + `RootCAs` for a server started with
+  `--tls-cert/--tls-key/--tls-ca`. TLS uses the net.Conn path.
+- **Errors**: typed taxonomy in lockstep with C — `ErrInvalidToken`,
+  `*ServerError`, `ErrIO`, `ErrTimeout`, `ErrClosed`, `ErrProtocol`,
+  `ErrPoolExhausted`, `ErrTLS`; classify with `beat.Kind(err)`,
+  decide redial with `beat.DialRetryable(err)`.
+
+Hot paths avoid allocations: `GetBytes`/`*Bytes` methods, prepared-line
+cache, 2 KiB read buffer. On Linux, `Connect` uses a blocking-fd fast
+path (direct read/write syscalls, bypassing Go's netpoller) — measured
+faster than a hand-written raw Go client on most workloads and leaner
+per connection (see [docs/sdk.md](../../docs/sdk.md)). A goroutine
+blocked on a reply holds an OS thread, so a bounded `Pool` (or
+`Options{NoFastPath: true}` for thousands of idle clients) is the
+right shape. `Options.BusyPollMicros` is opt-in busy polling.
+Non-Linux uses the net.Conn path automatically.
 
 Test (server running): `BEAT_ADDR=127.0.0.1:5555 go test ./...`
+(mTLS test also needs `BEAT_TLS_ADDR/CA/CERT/KEY`).
 Example: `go run ./example 127.0.0.1:5555`

@@ -2,8 +2,13 @@
 // Design: docs/sdk.md in the repo root. Pure Go, no cgo.
 //
 // One connection per Client; a Client is not safe for concurrent use
-// (use one per goroutine, or a pool of clients). No hidden retries:
-// a failed write may or may not have applied.
+// (use one per goroutine, or a Pool). No hidden retries: a failed
+// write may or may not have applied. Patterns in this package:
+// Pool (bounded concurrent checkout), DialWithBackoff and
+// Client.Reconnect (opt-in, dial-only retry), *Context methods
+// (deadline/cancellation), Batch + PipelineInto (pipelining),
+// Options.TLS (mTLS), and a typed error taxonomy (Kind) in lockstep
+// with the C SDK. See docs/sdk.md.
 //
 // Fast path (Linux): Connect takes over the socket fd and does
 // blocking read/write syscalls directly, bypassing Go's netpoller
@@ -29,6 +34,8 @@ package beat
 
 import (
 	"bytes"
+	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -60,6 +67,13 @@ type Options struct {
 	// (0 = off, the default; >0 = busy-poll that many microseconds
 	// for the reply, trading CPU for latency on idle machines).
 	BusyPollMicros int
+	// TLS, when non-nil, dials mTLS (server started with
+	// --tls-cert/--tls-key/--tls-ca): the config must carry a
+	// client certificate and a RootCAs pool trusting the server
+	// CA. ServerName defaults to the host part of addr. TLS
+	// connections use the net.Conn path (no blocking-fd fast
+	// path: the fd would carry ciphertext, not protocol lines).
+	TLS *tls.Config
 }
 
 type Client struct {
@@ -74,6 +88,8 @@ type Client struct {
 	timeout    time.Duration
 	deadlineAt time.Time // net.Conn path only
 	closed     bool
+	addr       string  // for Reconnect
+	opts       Options // for Reconnect
 
 	// Prepared-line cache: last command built per kind, reused when
 	// the same kind+key+value repeats (already validated).
@@ -96,21 +112,54 @@ func Connect(addr string, timeout time.Duration) (*Client, error) {
 
 // ConnectOptions is Connect with tuning options.
 func ConnectOptions(addr string, opts Options) (*Client, error) {
+	return ConnectContext(context.Background(), addr, opts)
+}
+
+// ConnectContext is ConnectOptions bounded by ctx (dial and, for
+// mTLS, the handshake). Dial failures are KindIO/KindTimeout;
+// handshake failures are KindTLS.
+func ConnectContext(ctx context.Context, addr string, opts Options) (*Client, error) {
 	d := net.Dialer{Timeout: opts.Timeout}
-	conn, err := d.Dial("tcp", addr)
+	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return nil, err
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
+		return nil, wrapIO(err)
 	}
 	if tcp, ok := conn.(*net.TCPConn); ok {
 		_ = tcp.SetNoDelay(true)
+	}
+	if opts.TLS != nil {
+		cfg := opts.TLS.Clone()
+		if cfg.ServerName == "" {
+			if host, _, err := net.SplitHostPort(addr); err == nil {
+				cfg.ServerName = host
+			}
+		}
+		tconn := tls.Client(conn, cfg)
+		if opts.Timeout > 0 {
+			_ = tconn.SetDeadline(time.Now().Add(opts.Timeout))
+		}
+		if err := tconn.HandshakeContext(ctx); err != nil {
+			_ = conn.Close()
+			if cerr := ctx.Err(); cerr != nil {
+				return nil, cerr
+			}
+			return nil, fmt.Errorf("%w: %w", ErrTLS, err)
+		}
+		_ = tconn.SetDeadline(time.Time{})
+		conn = tconn
 	}
 	c := &Client{
 		conn:    conn,
 		fd:      -1,
 		wbuf:    make([]byte, 0, 512),
 		timeout: opts.Timeout,
+		addr:    addr,
+		opts:    opts,
 	}
-	if !opts.NoFastPath {
+	if opts.TLS == nil && !opts.NoFastPath {
 		if fd, ok := fastFd(conn, opts.Timeout, opts.BusyPollMicros); ok {
 			// fastFd dup'd the socket and switched it to blocking
 			// mode; the original net.Conn shares the file status
@@ -123,19 +172,51 @@ func ConnectOptions(addr string, opts Options) (*Client, error) {
 	return c, nil
 }
 
-// Close sends QUIT best-effort and closes the connection.
+// Close sends QUIT best-effort and closes the connection. Safe to
+// call after an IO failure (the fd is still released) and more
+// than once.
 func (c *Client) Close() error {
-	if c.closed {
-		return nil
+	if !c.closed {
+		c.closed = true
+		c.refreshDeadline()
+		_ = c.writeAll([]byte("QUIT\n"))
+		_, _ = c.readLine()
 	}
-	c.closed = true
-	c.refreshDeadline()
-	_ = c.writeAll([]byte("QUIT\n"))
-	_, _ = c.readLine()
+	return c.closeTransport()
+}
+
+// IsClosed reports whether the client is unusable (closed, or dead
+// after an IO/timeout/protocol failure). Pool uses it to discard
+// broken clients; callers can use it to decide on Reconnect.
+func (c *Client) IsClosed() bool { return c.closed }
+
+// closeTransport releases the fd/conn without QUIT. Idempotent.
+func (c *Client) closeTransport() error {
 	if c.fd >= 0 {
-		return closeFd(c.fd)
+		fd := c.fd
+		c.fd = -1
+		return closeFd(fd)
 	}
-	return c.conn.Close()
+	if c.conn != nil {
+		conn := c.conn
+		c.conn = nil
+		return conn.Close()
+	}
+	return nil
+}
+
+// interrupt unblocks a goroutine stuck in read/write (context
+// cancellation): socket shutdown on the fast path, immediate
+// deadline expiry on the net.Conn/TLS path. The client is dead
+// afterwards; runContext marks it closed.
+func (c *Client) interrupt() {
+	if c.fd >= 0 {
+		shutdownFd(c.fd)
+		return
+	}
+	if c.conn != nil {
+		_ = c.conn.SetDeadline(time.Now())
+	}
 }
 
 func (c *Client) refreshDeadline() {
@@ -424,7 +505,7 @@ func (c *Client) PipelineInto(cmds []Cmd, results []Result) ([]Result, error) {
 	c.refreshDeadline()
 	if err := c.writeAll(buf); err != nil {
 		c.closed = true
-		return nil, err
+		return nil, wrapIO(err)
 	}
 	if cap(results) < len(cmds) {
 		results = make([]Result, len(cmds))
@@ -446,7 +527,7 @@ func (c *Client) PipelineInto(cmds []Cmd, results []Result) ([]Result, error) {
 			line, err := c.readLine()
 			if err != nil {
 				c.closed = true
-				return results[:i], err
+				return results[:i], wrapIO(err)
 			}
 			parseReplyInto(cmd.kind, line, &results[i])
 			break
@@ -466,7 +547,7 @@ func (c *Client) one(cmd Cmd) (Result, error) {
 		c.refreshDeadline()
 		if err := c.writeAll(ent.line); err != nil {
 			c.closed = true
-			return Result{}, err
+			return Result{}, wrapIO(err)
 		}
 	} else {
 		buf, err := appendCmd(c.wbuf[:0], cmd)
@@ -480,13 +561,13 @@ func (c *Client) one(cmd Cmd) (Result, error) {
 		c.refreshDeadline()
 		if err := c.writeAll(buf); err != nil {
 			c.closed = true
-			return Result{}, err
+			return Result{}, wrapIO(err)
 		}
 	}
 	line, err := c.readLine()
 	if err != nil {
 		c.closed = true
-		return Result{}, err
+		return Result{}, wrapIO(err)
 	}
 	res := parseReply(cmd.kind, line)
 	return res, res.Err
@@ -519,13 +600,13 @@ func (c *Client) getBytesCmd(cmd Cmd, buf []byte) ([]byte, bool, error) {
 		c.refreshDeadline()
 		if err := c.writeAll(ent.line); err != nil {
 			c.closed = true
-			return buf, false, err
+			return buf, false, wrapIO(err)
 		}
 	} else {
 		wbuf, err := appendCmd(c.wbuf[:0], cmd)
 		c.wbuf = wbuf
 		if err != nil {
-			return buf, false, err
+			return buf, false, wrapIO(err)
 		}
 		ent.key, ent.value = cmd.key, cmd.value
 		ent.line = append(ent.line[:0], wbuf...)
@@ -533,13 +614,13 @@ func (c *Client) getBytesCmd(cmd Cmd, buf []byte) ([]byte, bool, error) {
 		c.refreshDeadline()
 		if err := c.writeAll(wbuf); err != nil {
 			c.closed = true
-			return buf, false, err
+			return buf, false, wrapIO(err)
 		}
 	}
 	line, err := c.readLine()
 	if err != nil {
 		c.closed = true
-		return buf, false, err
+		return buf, false, wrapIO(err)
 	}
 	if len(line) > 0 && line[0] == '$' {
 		if string(line) == "$-1" {
@@ -600,12 +681,12 @@ func (c *Client) oneBytes(kind cmdKind, key, value []byte) (Result, error) {
 	c.refreshDeadline()
 	if err := c.writeAll(buf); err != nil {
 		c.closed = true
-		return Result{}, err
+		return Result{}, wrapIO(err)
 	}
 	line, err := c.readLine()
 	if err != nil {
 		c.closed = true
-		return Result{}, err
+		return Result{}, wrapIO(err)
 	}
 	res := parseReply(kind, line)
 	return res, res.Err
@@ -626,12 +707,12 @@ func (c *Client) GetKeyBytes(key, buf []byte) ([]byte, bool, error) {
 	c.refreshDeadline()
 	if err := c.writeAll(wbuf); err != nil {
 		c.closed = true
-		return buf, false, err
+		return buf, false, wrapIO(err)
 	}
 	line, err := c.readLine()
 	if err != nil {
 		c.closed = true
-		return buf, false, err
+		return buf, false, wrapIO(err)
 	}
 	if len(line) > 0 && line[0] == '$' {
 		if string(line) == "$-1" {
