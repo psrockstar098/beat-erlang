@@ -14,7 +14,7 @@ Run:
 ```sh
 # terminal 1: server (multi-worker default)
 cd zig && zig build -Doptimize=ReleaseFast
-./zig-out/bin/beat-zig --port 15555 --data-dir /tmp/beat-data
+./zig-out/bin/beat-zig --port 15555 --data-dir "$HOME/beat-data"  # not /tmp: small tmpfs fills -> WAL ENOSPC
 
 # terminal 2
 cd sdk/go && go run ./bench -addr 127.0.0.1:15555 -reps 5 -ops 20000

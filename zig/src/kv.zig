@@ -33,8 +33,11 @@
 //! under the key's shard mutex (pass 5; see event_loop.zig for
 //! the FIFO/WAL-order argument). WAL, LSM,
 //! and the replication callback are
-//! shared by all shards (WAL appends are mutex-batched inside
-//! wal.zig; RocksDB's C API is thread-safe for put/delete).
+//! shared by all shards (WAL appends are striped inside wal.zig
+//! by the top 2 hash bits — one shard group per stripe, so a
+//! key's records stay in one stripe in apply order while
+//! different shard groups append in parallel; RocksDB's C API
+//! is thread-safe for put/delete).
 //! Batch-locking a shard once per event-loop round was considered
 //! and rejected: the uncontended futex mutex is already syscall-free,
 //! and snapshot save holds a shard lock for its scan, so longer
@@ -726,7 +729,7 @@ pub const Store = struct {
                 const payload = try std.fmt.bufPrint(&repl_buf, "SET {s} {s}", .{ key, value });
                 repl_len = payload.len;
             }
-            if (self.wal) |w| try w.appendSet(key, value);
+            if (self.wal) |w| try w.appendSetStripe(wal_mod.stripeForHash(hash), key, value);
             prepared.commit(self.allocator);
             self.removeCounterLocked(shard, key, hash); // SET wins over a previous counter
         }
@@ -764,7 +767,7 @@ pub const Store = struct {
                 const payload = try std.fmt.bufPrint(&repl_buf, "DEL {s}", .{key});
                 repl_len = payload.len;
             }
-            if (self.wal) |w| try w.appendDel(key);
+            if (self.wal) |w| try w.appendDelStripe(wal_mod.stripeForHash(hash), key);
             if (entry) |e| {
                 const owned_key = e.key_ptr.*;
                 var value = e.value_ptr.*;
@@ -850,7 +853,7 @@ pub const Store = struct {
             // WAL + replication carry the ABSOLUTE per-node value so a
             // replayed or duplicated record merges idempotently (max).
             if (is_local) {
-                if (self.wal) |w| try w.appendIncr(key, node, node_value);
+                if (self.wal) |w| try w.appendIncrStripe(wal_mod.stripeForHash(hash), key, node, node_value);
             }
             // Entry exists: increment is now pure arithmetic.
             if (entry_ptr) |p| {
@@ -924,7 +927,7 @@ pub const Store = struct {
                 const payload = try std.fmt.bufPrint(&repl_buf, "ADDSET {s} {s} {s}", .{ key, member, tag });
                 repl_len = payload.len;
             }
-            if (self.wal) |w| try w.appendAddSet(key, member, tag);
+            if (self.wal) |w| try w.appendAddSetStripe(wal_mod.stripeForHash(hash), key, member, tag);
             prepared.commit();
         }
         if (repl_len > 0) self.replicate(repl_buf[0..repl_len]);
@@ -1248,12 +1251,16 @@ pub const Store = struct {
         if (!validateReplicatedPayload(payload))
             return error.InvalidReplicatedPayload;
         const key_peek = payloadKey(payload).?;
-        const shard = self.shardFor(key_peek);
+        const hash = keyHash(key_peek);
+        const shard = &self.shards[self.ownerIndexHash(hash)];
         _ = self.external_wal_seq.fetchAdd(1, .release);
         {
             shard.mutex.lock();
             defer shard.mutex.unlock();
-            if (self.wal) |w| try w.append(payload);
+            // Same stripe the key's local mutations use (top
+            // hash bits), so replicated and local records for
+            // one key stay in one stripe, in apply order.
+            if (self.wal) |w| try w.appendStripe(wal_mod.stripeForHash(hash), payload);
             try self.applyPayloadLocked(shard, payload);
         }
         if (self.wal) |w| try w.flushForReplies();
@@ -1961,4 +1968,59 @@ test "kv: prepared slot discard rolls back the claimed insert" {
     try testing.expect(slot3.existing != null);
     slot3.discard(&map, alloc);
     try testing.expectEqualStrings("v", map.get("ghost").?.slice());
+}
+
+test "kv: striped wal replay preserves per-key order across stripes" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const wal_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/wal.log", .{tmp.sub_path});
+    defer alloc.free(wal_path);
+
+    // Many keys (spread over stripes by hash), each overwritten
+    // repeatedly and interleaved; the last write per key must
+    // win after replay, and a DEL after SETs must stick.
+    const keys = 64;
+    const rounds = 20;
+    {
+        var w = try wal_mod.Wal.open(alloc, wal_path);
+        defer w.close();
+        var store = Store.init(alloc, "node-a", &w, null);
+        defer store.deinit();
+        var key_buf: [32]u8 = undefined;
+        var val_buf: [32]u8 = undefined;
+        for (0..rounds) |round| {
+            for (0..keys) |k| {
+                const key = try std.fmt.bufPrint(&key_buf, "key-{d}", .{k});
+                const val = try std.fmt.bufPrint(&val_buf, "v{d}", .{round});
+                try store.set(key, val);
+            }
+        }
+        _ = try store.del("key-7");
+        try store.flushWalForReplies();
+    }
+    var store = Store.init(alloc, "node-a", null, null);
+    defer store.deinit();
+    const Ctx = struct {
+        store: *Store,
+        fn apply(ctx: *anyopaque, payload: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try self.store.applyPayload(payload);
+        }
+    };
+    var ctx = Ctx{ .store = &store };
+    const res = try wal_mod.Wal.replay(alloc, wal_path, Ctx.apply, &ctx);
+    try testing.expectEqual(@as(usize, keys * rounds + 1), res.applied);
+    try testing.expect(!res.truncated_tail);
+    var key_buf: [32]u8 = undefined;
+    for (0..keys) |k| {
+        const key = try std.fmt.bufPrint(&key_buf, "key-{d}", .{k});
+        const v = try store.get(key, alloc);
+        if (k == 7) {
+            try testing.expect(v == null);
+        } else {
+            defer alloc.free(v.?);
+            try testing.expectEqualStrings("v19", v.?);
+        }
+    }
 }

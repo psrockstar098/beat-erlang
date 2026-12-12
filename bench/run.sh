@@ -61,7 +61,7 @@ attempt_500k() {
   local out="$HERE/results/500k-$label.json"
   timeout --signal=TERM --kill-after=30 750 \
     "$BIN" run --ramp 500000 --duration 5 --workload mixed \
-      --data-dir "/tmp/beat-bench-500k-$label" --out "$out" "$@" \
+      --data-dir "$HERE/results/data-500k-$label" --out "$out" "$@" \
       >"$log" 2>&1
   local rc=$?
   echo "500k $label rc=$rc elapsed=$((SECONDS-START))s log=$log" \

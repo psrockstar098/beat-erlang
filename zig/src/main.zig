@@ -351,27 +351,26 @@ pub fn main(init: std.process.Init) !void {
             }
         };
         var ctx = Ctx{ .store = &store };
+        // Replay order: legacy wal.log first (pre-striping data
+        // dirs; strictly older, new appends never touch it),
+        // then the stripe files wal.log.0 .. wal.log.3.
         const res = try wal_mod.Wal.replay(allocator, wal_path, Ctx.apply, &ctx);
-        std.debug.print("beat-zig: WAL replay: {d} records applied{s}\n", .{
+        std.debug.print("beat-zig: WAL replay: {d} records applied{s} (legacy {d}, {d} stripes)\n", .{
             res.applied,
             if (res.truncated_tail) " (torn tail truncated)" else "",
+            res.files[0].applied,
+            wal_mod.stripe_count,
         });
-        // Repair the tail BEFORE gossip/serving accept writes:
-        // appending after a corrupt tail strands every later
-        // record behind it at the next replay (acknowledged
-        // writes silently lost). Fail closed if the repair
-        // fails rather than serve on an unreplayable WAL.
-        if (res.truncated_tail) {
-            wal.truncate(res.valid_len) catch |err| {
-                std.debug.print("beat-zig: WAL torn-tail truncation to {d} bytes failed: {}\n", .{ res.valid_len, err });
-                return err;
-            };
-        } else if (!res.ends_with_newline) {
-            wal.terminateLastLine() catch |err| {
-                std.debug.print("beat-zig: WAL last-line termination failed: {}\n", .{err});
-                return err;
-            };
-        }
+        // Repair every torn file BEFORE gossip/serving accept
+        // writes: appending after a corrupt tail strands every
+        // later record in that file behind it at the next replay
+        // (acknowledged writes silently lost). Fail closed if
+        // the repair fails rather than serve on an unreplayable
+        // WAL.
+        wal.repair(&res) catch |err| {
+            std.debug.print("beat-zig: WAL torn-tail repair failed: {}\n", .{err});
+            return err;
+        };
     }
 
     // Supervision. The work-stealing scheduler stays in the library

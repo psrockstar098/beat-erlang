@@ -1,4 +1,4 @@
-//! Append-only write-ahead log (hand-built).
+//! Append-only write-ahead log (hand-built), striped.
 //!
 //! Format: one record per line, fields separated by single spaces.
 //! Every record carries a checksum (see simd.hashBytes) so a torn tail
@@ -10,45 +10,96 @@
 //!   ADDSET <key> <member> <tag> <checksum>
 //!   REMSET <key> <member> <tag...> <checksum>   (tags comma-joined)
 //!   CLEARSET <key> <checksum>                    (whole set deleted by DEL)
+//! The record format is unchanged from the single-file WAL; only
+//! the file layout changed (below), so old and new records are
+//! byte-identical and interchangeable.
 //!
-//! Group commit: appends are formatted directly into one reusable
-//! pending buffer (appendParts, no stack join buffer, no double
-//! copy) under the WAL mutex, and append NEVER writes to the file:
-//! it cannot block on write(), only on the brief mutex. Flushing
-//! is double-buffered — flushForReplies swaps pending with a spare
-//! buffer under the mutex (O(1)), then writes the swapped-out
-//! batch WITHOUT the mutex, so appends proceed during the write.
-//! Concurrent flushers help: one writes, the others futex-wait
-//! until the written sequence covers their records. Flush happens
-//! only when replies are pending (flushForReplies/flushAndSync);
-//! there is no size-triggered write in append, so pending growth
-//! is bounded by callers' flush discipline — every mutation path
-//! flushes before acknowledging, gossip flushes per applied op.
+//! Stripes: the log is partitioned into `stripe_count` (4) files,
+//! `<base>.0` .. `<base>.7` next to the legacy single file
+//! `<base>` (e.g. wal.log.0 .. wal.log.3 beside wal.log). A key's
+//! stripe is the TOP 2 bits of its key hash (stripeForHash) — the
+//! same top bits the store shards on (256 top-bit shards), so a
+//! shard group (64 shards) maps to exactly one stripe and every
+//! record for one key lands in one stripe, in order. This exists
+//! because the single global append mutex (with the checksum
+//! computed under it) was the multi-core serializer: at 200k
+//! connections CI measured multi 134k ops/s vs single 95k, and
+//! locally multi-worker writes ran SLOWER than single-worker.
+//! Each stripe has its own mutex, pending/spare double buffer,
+//! flush helping state and sequence counters, so appends to
+//! different stripes never contend; records are also formatted
+//! and checksummed into stack storage BEFORE the stripe mutex is
+//! taken, leaving only one contiguous memcpy + bookkeeping in
+//! the critical section.
 //!
-//! Ordering (the pass-3 objection to per-reactor staging): there
-//! is deliberately NO per-reactor staging buffer. One pending
-//! buffer, appended under one mutex, swapped in order and written
-//! by one flusher at a time, so file order is exactly append
-//! order. And append order equals apply order per key, because
-//! every mutation path — local set/del/incr/addset and gossip
-//! applyReplicated — holds the key's shard mutex across both the
-//! WAL append and the in-memory commit. A gossip append therefore
-//! cannot overtake a staged same-key local mutation in WAL order
-//! while applying after it in memory; crash replay in file order
-//! reproduces live state. flushForReplies writes to the kernel
-//! before the caller releases the corresponding replies, so an
-//! acknowledged mutation survives SIGKILL of this process.
-//! `fdatasync` never runs on the serving thread: a background sync
-//! thread fdatasyncs every 2 ms
-//! whenever the written sequence has advanced past the synced
-//! sequence, without holding the WAL mutex (safe against O_APPEND
-//! writes on POSIX). Therefore the power-loss window for
-//! acknowledged writes is at most about 2 ms plus one fdatasync
-//! duration, while process-kill durability has no such window. If
-//! the sync thread cannot be spawned, flushForReplies falls back to
-//! the old inline group-commit fdatasync on the same 2 ms window.
-//! Replay streams the file in 1 MiB chunks (no whole-file size cap)
-//! and stops at the first corrupt / truncated line.
+//! Ordering: per-key order is the only order recovery needs, and
+//! it is preserved exactly. Every mutation path holds the key's
+//! shard mutex across both the WAL append and the in-memory
+//! commit, so append order equals apply order per key, and all
+//! of a key's records sit in one stripe in that order. Cross-key
+//! order is deliberately not preserved (stripes replay one after
+//! another): no record form spans two keys, INCR carries an
+//! absolute max-merged value, and snapshot+WAL recovery already
+//! relies on per-key order only (the snapshot itself is taken
+//! shard by shard, not atomically). Replay order is: legacy
+//! single file first (it is strictly older — see compat), then
+//! stripes 0..3.
+//!
+//! Backward compat: `open` takes the legacy path (wal.log) as
+//! the base. A data dir written by the old single-file build
+//! replays its wal.log first, then the (initially absent)
+//! stripes; new appends go only to stripes, never to wal.log,
+//! so the legacy file is frozen history and replay order stays
+//! correct forever. The reverse is NOT supported: an old binary
+//! reads only wal.log and would miss stripe records — downgrade
+//! after striping loses post-upgrade writes. Torn-tail repair is
+//! per file: each file's corrupt tail is truncated (or its final
+//! newline restored) independently, so corruption in one stripe
+//! never strands valid records in another.
+//!
+//! Group commit: appends are formatted into the stripe's
+//! reusable pending buffer and append NEVER writes to the file:
+//! it cannot block on write(), only on the brief stripe mutex.
+//! Flushing is double-buffered per stripe — flush swaps pending
+//! with a spare buffer under the mutex (O(1)), then writes the
+//! swapped-out batch WITHOUT the mutex, so appends proceed
+//! during the write. Concurrent flushers of one stripe help: one
+//! writes, the others futex-wait until the written sequence
+//! covers their records. `flushForReplies` is the durability
+//! barrier: it flushes every stripe with pending records (clean
+//! stripes are one atomic load each) and returns only when all
+//! of them are written to the kernel, so an acknowledged
+//! mutation survives SIGKILL of this process. It attempts every
+//! stripe even if one fails, then returns the first error —
+//! callers must not release replies on error (event_loop logs
+//! `wal: flush failed: ...; exiting` and exits; no false acks).
+//! `fdatasync` never runs on the serving thread: one background
+//! sync thread fdatasyncs every dirty stripe every 2 ms,
+//! without holding any stripe mutex (safe against O_APPEND
+//! writes on POSIX). One thread, deliberately: total sync
+//! concurrency stays at the single-file level (one fdatasync
+//! in flight). Per-stripe sync threads were measured and
+//! rejected — on the dev VM's disk one fdatasync costs
+//! ~17 ms, so parallel sync threads sync continuously and
+//! that sync load, not the striped appends, collapsed write
+//! throughput 15-40% at small round sizes (an experiment build
+//! with sync disabled restored parity-or-better everywhere;
+//! pacing each thread to 50% duty recovered only half the
+//! loss). On a fast disk the serial sweep of 4 stripes fits
+//! inside the 2 ms tick; on a slow disk the power-loss window
+//! grows to about one sweep (4 fdatasyncs) under flood, which
+//! that disk's own latency makes unavoidable — process-kill
+//! durability has no such window either way. If the sync
+//! thread cannot be spawned, flushForReplies falls back to
+//! inline group-commit fdatasync on the same 2 ms window. Replay streams each file in 1 MiB
+//! chunks (no whole-file size cap) and stops that file at its
+//! first corrupt / truncated line.
+//!
+//! Snapshots never truncate the WAL (snapshot.zig), striped or
+//! not: recovery is snapshot, then full WAL replay in per-key
+//! order over it. There is no WAL reset path to keep in sync
+//! across stripes; if one is ever added it must truncate the
+//! legacy file and all stripes under the same quiesce barrier.
 
 const std = @import("std");
 const simd = @import("simd.zig");
@@ -62,21 +113,53 @@ pub const group_commit_max_records: usize = 8192;
 /// that batch appends between flushes.
 pub const group_commit_max_bytes: usize = 256 * 1024;
 
-/// Heap-allocated so the sync thread's pointer stays valid wherever
-/// the Wal struct itself lives (stack in main, tests, ...).
-const SyncState = struct {
+/// Number of WAL stripe files. 4, measured, not 8: the flush
+/// barrier writes one batch per dirty stripe per reactor
+/// round, and on a real disk those extra small write()s cost
+/// more than the append-mutex contention they remove at small
+/// round sizes (local A/B, 4 workers, disk data dir: 8 stripes
+/// ran ~15-35% SLOWER than the single file at pipeline
+/// 10-100, parity at pipeline 1000 where batches are large;
+/// tmpfs was parity throughout). 4 stripes still give every
+/// reactor its own append mutex at the common 4-worker shape
+/// and halve the barrier writes and fdatasyncs vs 8. Fixed,
+/// not configurable: the stripe of a key is derived from its
+/// hash, so changing the count on an existing data dir would
+/// split one key's records across files whose replay order no
+/// longer matches append order.
+pub const stripe_count: usize = 4;
+
+/// Stripe for a key hash: the top 2 bits. The store shards on
+/// the top bits of the same hash (256 shards = top 8 bits), so
+/// this is exactly "shard index >> 6" — one shard group per
+/// stripe, per-key order inside one stripe — while staying
+/// correct for any shard count >= stripe_count.
+pub fn stripeForHash(hash: u64) usize {
+    comptime std.debug.assert(stripe_count == 4);
+    return @intCast(hash >> 62);
+}
+
+/// Heap-allocated so the sync thread's pointer stays valid
+/// wherever the Wal struct itself lives (stack in main, tests).
+const StripeSync = struct {
     file: sys.File,
-    /// Records written to the kernel (flushToKernelLocked).
+    /// Records written to the kernel (flushToKernel).
     written_seq: std.atomic.Value(u64) = .init(0),
     /// Records covered by a completed fdatasync.
     synced_seq: std.atomic.Value(u64) = .init(0),
+};
+
+const SyncState = struct {
+    stripes: [stripe_count]StripeSync,
     closing: std.atomic.Value(bool) = .init(false),
 };
 
-pub const Wal = struct {
+/// One stripe: an independent append buffer + flush machine
+/// over one file. All fields are stripe-local; nothing here is
+/// shared across stripes, which is the point.
+const Stripe = struct {
     file: sys.File,
-    path: []const u8,
-    allocator: std.mem.Allocator,
+    sync: *StripeSync,
     mutex: sys.Mutex = .{},
     /// Append target. Only touched under `mutex`.
     pending: std.ArrayList(u8) = .empty,
@@ -95,53 +178,330 @@ pub const Wal = struct {
     flush_err: ?anyerror = null,
     flush_err_seq: u64 = 0,
     flush_err_gen: u64 = 0,
-    /// Total records ever appended. Atomic: flushForReplies reads
+    /// Total records ever appended. Atomic: flushToKernel reads
     /// it unlocked to snapshot its durability target.
     appended_seq: std.atomic.Value(u64) = .init(0),
     // Atomic: the gossip thread appends under `mutex` while the
-    // event loop reads this unlocked in flushForReplies/hasUnsynced
-    // (fast path). A plain field there was a data race. Counts
-    // records appended but not yet written to the kernel.
+    // event loop reads this unlocked in flushForReplies (fast
+    // path). Counts records appended but not yet written.
     pending_records: std.atomic.Value(usize) = .init(0),
     /// Bumped (with a futex wake) whenever a batch write finishes
     /// or fails, so waiting flushers re-check the written seq.
-    /// The wake syscall is skipped when no flusher is waiting
-    /// (the common single-reactor case): `flush_waiters` is only
-    /// touched under `mutex`, and a waiter registers there before
-    /// sleeping, so a flusher that checks it under the mutex after
-    /// updating written_seq can never miss a sleeper — a flusher
-    /// arriving later re-checks written_seq under the mutex first.
+    /// The wake syscall is skipped when no flusher is waiting:
+    /// `flush_waiters` is only touched under `mutex`, and a
+    /// waiter registers there before sleeping, so a flusher that
+    /// checks it under the mutex after updating written_seq can
+    /// never miss a sleeper.
     flush_gen: std.atomic.Value(u32) = .init(0),
     flush_waiters: usize = 0,
     /// Plain mirrors of appended_seq / pending_records /
-    /// written_seq, only touched under `mutex`. Appends and flush
-    /// completions already hold the mutex, so publishing the new
-    /// value is a plain atomic store; the old fetchAdd RMWs were
-    /// pure contention on a cacheline every reactor touches.
+    /// written_seq, only touched under `mutex`. Appends and
+    /// flush completions already hold the mutex, so publishing
+    /// is a plain atomic store, not a contended fetchAdd RMW.
     appended_count: u64 = 0,
     pending_count: usize = 0,
     written_count: u64 = 0,
+
+    fn noteAppendedLocked(self: *Stripe) void {
+        self.pending_buf_records += 1;
+        self.appended_count += 1;
+        self.appended_seq.store(self.appended_count, .release);
+        self.pending_count += 1;
+        self.pending_records.store(self.pending_count, .release);
+    }
+
+    /// Buffer one record payload given as parts. The record is
+    /// formatted and checksummed into stack storage BEFORE the
+    /// stripe mutex is taken (the checksum-under-mutex was half
+    /// the old serializer); the critical section is one
+    /// capacity check, one contiguous memcpy, and bookkeeping.
+    /// Oversized payloads (only reachable through the generic
+    /// append path, never the kv record forms, whose maximum is
+    /// ~610 bytes) fall back to formatting under the mutex.
+    /// Append never writes to the file and never fdatasyncs, at
+    /// any buffer size; callers must flushForReplies before
+    /// acknowledging the record.
+    fn appendParts(self: *Stripe, allocator: std.mem.Allocator, parts: []const []const u8) !void {
+        var payload_len: usize = 0;
+        for (parts) |part| payload_len += part.len;
+        const record_len = payload_len + 18; // ' ' + 16 hex + '\n'
+
+        var stack_buf: [1152]u8 = undefined;
+        if (record_len <= stack_buf.len) {
+            var dest: [*]u8 = &stack_buf;
+            for (parts) |part| {
+                @memcpy(dest[0..part.len], part);
+                dest += part.len;
+            }
+            const sum = Wal.checksumHex(stack_buf[0..payload_len]);
+            dest[0] = ' ';
+            @memcpy(dest[1..17], &sum);
+            dest[17] = '\n';
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            try self.pending.ensureUnusedCapacity(allocator, record_len);
+            self.pending.appendSliceAssumeCapacity(stack_buf[0..record_len]);
+            self.noteAppendedLocked();
+            return;
+        }
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.pending.ensureUnusedCapacity(allocator, record_len);
+        const start = self.pending.items.len;
+        var dest = self.pending.items.ptr + start;
+        for (parts) |part| {
+            @memcpy(dest[0..part.len], part);
+            dest += part.len;
+        }
+        const sum = Wal.checksumHex(self.pending.items.ptr[start..][0..payload_len]);
+        dest[0] = ' ';
+        @memcpy(dest[1..17], &sum);
+        dest[17] = '\n';
+        self.pending.items.len = start + record_len;
+        self.noteAppendedLocked();
+    }
+
+    fn wakeFlushWaiters(self: *Stripe) void {
+        _ = self.flush_gen.fetchAdd(1, .release);
+        _ = std.os.linux.futex_3arg(
+            @ptrCast(&self.flush_gen),
+            .{ .cmd = .WAKE, .private = true },
+            std.math.maxInt(i32),
+        );
+    }
+
+    /// Write this stripe's buffered records to the kernel, up to
+    /// the sequence snapshot taken at entry (records appended
+    /// after it are the appending caller's own flush
+    /// responsibility). Double-buffer swap: the batch is swapped
+    /// out under the mutex and written without it, so appends
+    /// never block on write(). If another flusher is already
+    /// writing this stripe, wait on a futex until the written
+    /// sequence covers the target — helping semantics: whichever
+    /// flusher finds pending records and no active writer
+    /// becomes the writer. Batches are written strictly in swap
+    /// order by one writer at a time, so stripe file order
+    /// equals append order. On write error the batch is retained
+    /// in `spare` ahead of newer records and every flusher
+    /// waiting on it gets the error; the next flush call retries
+    /// it. (A partial write before the error can therefore
+    /// duplicate records on retry; replay forms are idempotent,
+    /// and a torn partial line stops that stripe's replay at
+    /// that point — the same failure shape as the single-file
+    /// code. In practice a flush error is fatal: the event loop
+    /// exits before acking rather than retrying on a full disk.)
+    fn flushToKernel(self: *Stripe) !void {
+        const target = self.appended_seq.load(.acquire);
+        if (self.sync.written_seq.load(.acquire) >= target) return;
+        var seen_err_gen: ?u64 = null;
+        var registered_waiter = false;
+        while (true) {
+            self.mutex.lock();
+            if (registered_waiter) {
+                self.flush_waiters -= 1;
+                registered_waiter = false;
+            }
+            if (seen_err_gen == null) seen_err_gen = self.flush_err_gen;
+            if (self.sync.written_seq.load(.monotonic) >= target) {
+                self.mutex.unlock();
+                return;
+            }
+            if (self.flush_err) |err| {
+                if (self.flush_err_gen != seen_err_gen.? and
+                    target <= self.flush_err_seq)
+                {
+                    self.mutex.unlock();
+                    return err;
+                }
+            }
+            if (self.flushing) {
+                // Another flusher owns the write; sleep until it
+                // bumps flush_gen. Snapshot before unlocking so a
+                // wake in between is not lost (futex WAIT on a
+                // changed value returns immediately).
+                const gen = self.flush_gen.load(.acquire);
+                self.flush_waiters += 1;
+                registered_waiter = true;
+                self.mutex.unlock();
+                _ = std.os.linux.futex_4arg(
+                    @ptrCast(&self.flush_gen),
+                    .{ .cmd = .WAIT, .private = true },
+                    gen,
+                    null,
+                );
+                continue;
+            }
+            if (self.spare_records == 0) {
+                if (self.pending_buf_records == 0) {
+                    // Target records are in a batch another
+                    // flusher already swapped out but has not
+                    // finished; `flushing` above covers that, so
+                    // this is unreachable unless written_seq
+                    // raced ahead.
+                    self.mutex.unlock();
+                    continue;
+                }
+                std.mem.swap(std.ArrayList(u8), &self.pending, &self.spare);
+                self.spare_records = self.pending_buf_records;
+                self.pending_buf_records = 0;
+            }
+            // Become the writer for the spare batch (which may be
+            // a retained failed batch, ahead of pending in order).
+            self.flushing = true;
+            const batch = self.spare.items;
+            const batch_records = self.spare_records;
+            self.mutex.unlock();
+
+            const write_result = self.file.writeAll(batch);
+
+            self.mutex.lock();
+            self.flushing = false;
+            if (write_result) |_| {
+                self.written_count += batch_records;
+                self.sync.written_seq.store(self.written_count, .release);
+                self.pending_count -= batch_records;
+                self.pending_records.store(self.pending_count, .release);
+                self.spare.clearRetainingCapacity();
+                self.spare_records = 0;
+                self.flush_err = null;
+            } else |err| {
+                self.flush_err = err;
+                self.flush_err_seq = self.written_count + batch_records;
+                self.flush_err_gen += 1;
+            }
+            const need_wake = self.flush_waiters > 0;
+            self.mutex.unlock();
+            if (need_wake) self.wakeFlushWaiters();
+            if (write_result) |_| {} else |err| return err;
+            // Loop: our target may need a further batch (records
+            // appended while we wrote, if they were in target).
+        }
+    }
+
+    fn flushForReplies(self: *Stripe) !void {
+        // Fast path: everything appended is already written.
+        // The barrier calls this for every stripe after every
+        // batch, including read-only batches; a clean stripe is
+        // one atomic load. Race-free against a concurrent
+        // gossip-thread append, which flushes its own record
+        // before acknowledging it.
+        if (self.pending_records.load(.acquire) == 0) return;
+        try self.flushToKernel();
+    }
+
+    fn unsyncedCount(self: *const Stripe) u64 {
+        return self.sync.written_seq.load(.acquire) -
+            self.sync.synced_seq.load(.acquire);
+    }
+
+    fn hasUnsynced(self: *const Stripe) bool {
+        return self.pending_records.load(.acquire) > 0 or
+            self.unsyncedCount() > 0;
+    }
+
+    /// Truncate this stripe's file to `len` (torn-tail repair).
+    /// Startup-only, before serving; the mutex is taken anyway
+    /// so the invariant "file mutation under stripe mutex" holds
+    /// unconditionally.
+    fn truncate(self: *Stripe, len: u64) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.file.truncate(len);
+    }
+
+    fn terminateLastLine(self: *Stripe) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.file.writeAll("\n");
+        try self.file.dataSync();
+    }
+};
+
+/// Per-file replay outcome. `files[0]` in ReplayResult is the
+/// legacy single file; `files[1 + i]` is stripe i.
+pub const FileResult = struct {
+    applied: usize = 0,
+    truncated_tail: bool = false,
+    /// File offset of the first corrupt byte (end of the valid
+    /// prefix), for truncate repair.
+    valid_len: u64 = 0,
+    ends_with_newline: bool = true,
+    exists: bool = false,
+};
+
+pub const ReplayResult = struct {
+    applied: usize = 0,
+    /// Any file had a torn/corrupt tail.
+    truncated_tail: bool = false,
+    /// Every existing file ends with a newline (or is empty).
+    ends_with_newline: bool = true,
+    files: [stripe_count + 1]FileResult = @splat(.{}),
+};
+
+pub const Wal = struct {
+    allocator: std.mem.Allocator,
+    /// Legacy single-file path (wal.log); stripes are
+    /// `<base_path>.0` .. `<base_path>.7`. Owned.
+    base_path: []const u8,
+    /// Legacy file handle, kept for torn-tail repair only. New
+    /// appends never go here (see module doc, compat).
+    legacy_file: sys.File,
+    stripes: [stripe_count]Stripe,
     sync_state: *SyncState,
+    /// Background fdatasync thread (one for all stripes; see
+    /// module doc). Null = spawn failed, sync inline instead.
     sync_thread: ?std.Thread = null,
+    /// Serializes flush barriers: one flusher writes every
+    /// dirty stripe's batch while other barriers wait on this
+    /// one mutex. Without it, each barrier futex-waits stripe
+    /// by stripe behind other flushers — a chain of wakeups
+    /// per round that measured slower than the single-file
+    /// barrier at small round sizes, even though appends were
+    /// parallel. Appends never take this mutex.
+    flush_mutex: sys.Mutex = .{},
     // Inline-fallback bookkeeping (no sync thread only).
+    inline_sync_mutex: sys.Mutex = .{},
     last_sync_ms: i64 = 0,
 
-    pub fn open(allocator: std.mem.Allocator, path: []const u8) !Wal {
-        const file = try sys.File.openAppend(path);
-        errdefer file.close();
-        try file.seekEnd();
+    /// Path of stripe `i` for a base path. Caller frees.
+    pub fn stripePath(allocator: std.mem.Allocator, base_path: []const u8, i: usize) ![]u8 {
+        return std.fmt.allocPrint(allocator, "{s}.{d}", .{ base_path, i });
+    }
+
+    pub fn open(allocator: std.mem.Allocator, base_path: []const u8) !Wal {
+        const legacy_file = try sys.File.openAppend(base_path);
+        errdefer legacy_file.close();
+        try legacy_file.seekEnd();
+
         const state = try allocator.create(SyncState);
         errdefer allocator.destroy(state);
-        state.* = .{ .file = file };
+        state.* = .{ .stripes = undefined, .closing = .init(false) };
+
+        var stripes: [stripe_count]Stripe = undefined;
+        var opened: usize = 0;
+        errdefer for (stripes[0..opened]) |*stripe| stripe.file.close();
+        for (0..stripe_count) |i| {
+            const path = try stripePath(allocator, base_path, i);
+            defer allocator.free(path);
+            const file = try sys.File.openAppend(path);
+            errdefer file.close();
+            try file.seekEnd();
+            state.stripes[i] = .{ .file = file };
+            stripes[i] = .{ .file = file, .sync = &state.stripes[i] };
+            opened += 1;
+        }
+
         var wal = Wal{
-            .file = file,
-            .path = try allocator.dupe(u8, path),
             .allocator = allocator,
+            .base_path = try allocator.dupe(u8, base_path),
+            .legacy_file = legacy_file,
+            .stripes = stripes,
             .sync_state = state,
             .last_sync_ms = sys.milliNow(),
         };
-        // Background fdatasync thread. Spawn failure is not fatal:
-        // flushForReplies then group-commits inline, as before.
+        // Background fdatasync thread. Spawn failure is not
+        // fatal: flushForReplies then group-commits inline.
         wal.sync_thread = std.Thread.spawn(.{}, syncWorker, .{state}) catch null;
         return wal;
     }
@@ -153,25 +513,34 @@ pub const Wal = struct {
             self.sync_thread = null;
         }
         self.flushAndSync() catch {};
-        self.pending.deinit(self.allocator);
-        self.spare.deinit(self.allocator);
-        self.file.close();
+        for (&self.stripes) |*stripe| {
+            stripe.pending.deinit(self.allocator);
+            stripe.spare.deinit(self.allocator);
+            stripe.file.close();
+        }
+        self.legacy_file.close();
         self.allocator.destroy(self.sync_state);
-        self.allocator.free(self.path);
+        self.allocator.free(self.base_path);
     }
 
-    /// fdatasync every group-commit interval while written records
-    /// are ahead of synced records. Runs without the WAL mutex:
-    /// fdatasync concurrent with O_APPEND writes is safe on POSIX,
-    /// and the sequence snapshot taken before the sync is the
-    /// conservative bound of what that sync is credited with.
+    /// fdatasync every group-commit interval, per stripe, while
+    /// that stripe's written records are ahead of its synced
+    /// records. Runs without any stripe mutex: fdatasync
+    /// concurrent with O_APPEND writes is safe on POSIX, and the
+    /// sequence snapshot taken before the sync is the
+    /// conservative bound of what that sync is credited with. A
+    /// failed sync (full disk) is retried next tick and never
+    /// credited; the write path surfaces the same failure by
+    /// name at the flush barrier.
     fn syncWorker(state: *SyncState) void {
         while (!state.closing.load(.acquire)) {
             sys.sleepNs(@intCast(group_commit_interval_ms * std.time.ns_per_ms));
-            const written = state.written_seq.load(.acquire);
-            if (written == state.synced_seq.load(.monotonic)) continue;
-            state.file.dataSync() catch continue;
-            state.synced_seq.store(written, .release);
+            for (&state.stripes) |*stripe| {
+                const written = stripe.written_seq.load(.acquire);
+                if (written == stripe.synced_seq.load(.monotonic)) continue;
+                stripe.file.dataSync() catch continue;
+                stripe.synced_seq.store(written, .release);
+            }
         }
     }
 
@@ -187,11 +556,12 @@ pub const Wal = struct {
 
     /// Checksum over a record payload. This is simd.hashBytes'
     /// 4-lane FNV-1a computed with scalar lanes: byte-identical
-    /// output (on-disk format unchanged, proven by the test below
-    /// against simd.hashBytes), but for record-sized payloads
-    /// (~15-40 B) the vector version's lane setup + tail-mask
-    /// construction cost several times the arithmetic itself
-    /// (microbench pass 6: ~30-47 ns vector vs ~6-7 ns scalar).
+    /// output (on-disk format unchanged, proven by the test
+    /// below against simd.hashBytes), but for record-sized
+    /// payloads (~15-40 B) the vector version's lane setup +
+    /// tail-mask construction cost several times the arithmetic
+    /// itself (microbench pass 6: ~30-47 ns vector vs ~6-7 ns
+    /// scalar).
     fn checksum(payload: []const u8) u64 {
         var s0: u64 = 0xcbf29ce484222325;
         var s1: u64 = 0xcbf29ce484222325;
@@ -231,9 +601,9 @@ pub const Wal = struct {
         return out;
     }
 
-    /// Format a signed decimal into `buf`, returning the slice used.
-    /// Manual formatting keeps std.fmt off the mutation hot path.
-    /// Two-digit table for formatI64: one division per digit pair
+    /// Format a signed decimal into `buf`, returning the slice
+    /// used. Manual formatting keeps std.fmt off the mutation
+    /// hot path. Two-digit table: one division per digit pair
     /// instead of per digit (INCR formats three numbers per op:
     /// mirror value, WAL absolute value, reply).
     const digit_pairs: [100][2]u8 = blk: {
@@ -274,190 +644,125 @@ pub const Wal = struct {
         return buf[0 .. len + digits.len];
     }
 
-    /// Buffer one record payload given as parts, writing the parts
-    /// directly into the pending buffer after a single capacity
-    /// reservation (no stack join buffer, no double copy). The
-    /// checksum is computed over the contiguous region just written,
-    /// so the on-disk bytes are identical to the joined-payload form.
-    /// This does not by itself make the record visible to a restarted
-    /// process: callers must `flushForReplies` before acknowledging
-    /// it. Append never writes to the file and never fdatasyncs, at
-    /// any buffer size; the only blocking is the brief WAL mutex
-    /// (a concurrent flush writes its swapped-out batch without
-    /// holding it).
+    /// Buffer one record payload given as parts on `stripe`.
+    /// This does not by itself make the record visible to a
+    /// restarted process: callers must `flushForReplies` before
+    /// acknowledging it.
+    pub fn appendPartsStripe(self: *Wal, stripe: usize, parts: []const []const u8) !void {
+        std.debug.assert(stripe < stripe_count);
+        try self.stripes[stripe].appendParts(self.allocator, parts);
+    }
+
+    /// Buffer one already-formatted record payload (without
+    /// checksum) on `stripe`.
+    pub fn appendStripe(self: *Wal, stripe: usize, payload: []const u8) !void {
+        return self.appendPartsStripe(stripe, &.{payload});
+    }
+
+    /// Stripe-0 appends, kept for callers without a key hash
+    /// (tests, one-off records). The kv mutation paths always
+    /// route by stripeForHash; routing a key's records through
+    /// here AND through its stripe would break per-key order.
     pub fn appendParts(self: *Wal, parts: []const []const u8) !void {
-        var payload_len: usize = 0;
-        for (parts) |part| payload_len += part.len;
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        try self.pending.ensureUnusedCapacity(
-            self.allocator,
-            payload_len + 18, // ' ' + 16 hex + '\n'
-        );
-        const start = self.pending.items.len;
-        // Write straight into the reserved capacity and publish
-        // the new length once, instead of an appendSlice (length
-        // load/store + bounds slice) per part.
-        var dest = self.pending.items.ptr + start;
-        for (parts) |part| {
-            @memcpy(dest[0..part.len], part);
-            dest += part.len;
-        }
-        const sum = checksumHex(self.pending.items.ptr[start..][0..payload_len]);
-        dest[0] = ' ';
-        @memcpy(dest[1..17], &sum);
-        dest[17] = '\n';
-        self.pending.items.len = start + payload_len + 18;
-        self.pending_buf_records += 1;
-        self.appended_count += 1;
-        self.appended_seq.store(self.appended_count, .release);
-        self.pending_count += 1;
-        self.pending_records.store(self.pending_count, .release);
+        return self.appendPartsStripe(0, parts);
     }
 
-    /// Buffer one already-formatted record payload (without checksum).
     pub fn append(self: *Wal, payload: []const u8) !void {
-        return self.appendParts(&.{payload});
+        return self.appendStripe(0, payload);
     }
 
-    fn wakeFlushWaiters(self: *Wal) void {
-        _ = self.flush_gen.fetchAdd(1, .release);
-        _ = std.os.linux.futex_3arg(
-            @ptrCast(&self.flush_gen),
-            .{ .cmd = .WAKE, .private = true },
-            std.math.maxInt(i32),
-        );
+    pub fn appendSetStripe(self: *Wal, stripe: usize, key: []const u8, value: []const u8) !void {
+        try self.appendPartsStripe(stripe, &.{ "SET ", key, " ", value });
     }
 
-    /// Write buffered records to the kernel, up to the sequence
-    /// snapshot taken at entry (records appended after it are the
-    /// appending caller's own flush responsibility). Double-buffer
-    /// swap: the batch is swapped out under the mutex and written
-    /// without it, so appends never block on write(). If another
-    /// flusher is already writing, wait on a futex until the
-    /// written sequence covers the target — helping semantics:
-    /// whichever flusher finds pending records and no active
-    /// writer becomes the writer. Batches are written strictly in
-    /// swap order by one writer at a time, so file order equals
-    /// append order. On write error the batch is retained in
-    /// `spare` ahead of newer records and every flusher waiting on
-    /// it gets the error; the next flush call retries it. (A
-    /// partial write before the error can therefore duplicate
-    /// records on retry; replay forms are idempotent, and a torn
-    /// partial line stops replay at that point — the same failure
-    /// shape as the old write-under-mutex code.)
-    fn flushToKernel(self: *Wal) !void {
-        const target = self.appended_seq.load(.acquire);
-        if (self.sync_state.written_seq.load(.acquire) >= target) return;
-        var seen_err_gen: ?u64 = null;
-        var registered_waiter = false;
-        while (true) {
-            self.mutex.lock();
-            if (registered_waiter) {
-                self.flush_waiters -= 1;
-                registered_waiter = false;
-            }
-            if (seen_err_gen == null) seen_err_gen = self.flush_err_gen;
-            if (self.sync_state.written_seq.load(.monotonic) >= target) {
-                self.mutex.unlock();
-                return;
-            }
-            if (self.flush_err) |err| {
-                if (self.flush_err_gen != seen_err_gen.? and
-                    target <= self.flush_err_seq)
-                {
-                    self.mutex.unlock();
-                    return err;
-                }
-            }
-            if (self.flushing) {
-                // Another flusher owns the write; sleep until it
-                // bumps flush_gen. Snapshot before unlocking so a
-                // wake in between is not lost (futex WAIT on a
-                // changed value returns immediately).
-                const gen = self.flush_gen.load(.acquire);
-                self.flush_waiters += 1;
-                registered_waiter = true;
-                self.mutex.unlock();
-                _ = std.os.linux.futex_4arg(
-                    @ptrCast(&self.flush_gen),
-                    .{ .cmd = .WAIT, .private = true },
-                    gen,
-                    null,
-                );
-                continue;
-            }
-            if (self.spare_records == 0) {
-                if (self.pending_buf_records == 0) {
-                    // Target records are in a batch another flusher
-                    // already swapped out but has not finished;
-                    // `flushing` above covers that, so this is
-                    // unreachable unless written_seq raced ahead.
-                    self.mutex.unlock();
-                    continue;
-                }
-                std.mem.swap(std.ArrayList(u8), &self.pending, &self.spare);
-                self.spare_records = self.pending_buf_records;
-                self.pending_buf_records = 0;
-            }
-            // Become the writer for the spare batch (which may be
-            // a retained failed batch, ahead of pending in order).
-            self.flushing = true;
-            const batch = self.spare.items;
-            const batch_records = self.spare_records;
-            self.mutex.unlock();
-
-            const write_result = self.file.writeAll(batch);
-
-            self.mutex.lock();
-            self.flushing = false;
-            if (write_result) |_| {
-                self.written_count += batch_records;
-                self.sync_state.written_seq.store(self.written_count, .release);
-                self.pending_count -= batch_records;
-                self.pending_records.store(self.pending_count, .release);
-                self.spare.clearRetainingCapacity();
-                self.spare_records = 0;
-                self.flush_err = null;
-            } else |err| {
-                self.flush_err = err;
-                self.flush_err_seq = self.written_count + batch_records;
-                self.flush_err_gen += 1;
-            }
-            const need_wake = self.flush_waiters > 0;
-            self.mutex.unlock();
-            if (need_wake) self.wakeFlushWaiters();
-            if (write_result) |_| {} else |err| return err;
-            // Loop: our target may need a further batch (records
-            // appended while we wrote, if they were in target).
-        }
+    pub fn appendDelStripe(self: *Wal, stripe: usize, key: []const u8) !void {
+        try self.appendPartsStripe(stripe, &.{ "DEL ", key });
     }
 
-    /// Write all buffered records to the kernel. After this returns,
-    /// a SIGKILL of this process cannot lose them. fdatasync is the
-    /// background thread's job (2 ms window); only when that thread
-    /// could not be spawned does this fdatasync inline, on the same
-    /// window as before.
+    pub fn appendIncrStripe(self: *Wal, stripe: usize, key: []const u8, node: []const u8, absolute: i64) !void {
+        var num_buf: [24]u8 = undefined;
+        const num = formatI64(&num_buf, absolute);
+        try self.appendPartsStripe(stripe, &.{ "INCR ", key, " ", node, " ", num });
+    }
+
+    pub fn appendAddSetStripe(self: *Wal, stripe: usize, key: []const u8, member: []const u8, tag: []const u8) !void {
+        try self.appendPartsStripe(stripe, &.{ "ADDSET ", key, " ", member, " ", tag });
+    }
+
+    pub fn appendSet(self: *Wal, key: []const u8, value: []const u8) !void {
+        try self.appendSetStripe(0, key, value);
+    }
+
+    pub fn appendDel(self: *Wal, key: []const u8) !void {
+        try self.appendDelStripe(0, key);
+    }
+
+    pub fn appendIncr(self: *Wal, key: []const u8, node: []const u8, absolute: i64) !void {
+        try self.appendIncrStripe(0, key, node, absolute);
+    }
+
+    pub fn appendAddSet(self: *Wal, key: []const u8, member: []const u8, tag: []const u8) !void {
+        try self.appendAddSetStripe(0, key, member, tag);
+    }
+
+    /// Durability barrier: write every stripe's buffered
+    /// records to the kernel. After this returns, a SIGKILL of
+    /// this process cannot lose any record appended before the
+    /// call (each stripe's target is its appended sequence at
+    /// entry; a record appended concurrently by another thread
+    /// is that thread's flush responsibility, and per-key it
+    /// cannot be visible to this caller's replies before its
+    /// own barrier — see event_loop). Every stripe is attempted
+    /// even if one fails; the first error is returned and the
+    /// caller must not release replies. fdatasync is the
+    /// background thread's job (2 ms window); only when that
+    /// thread could not be spawned does this fdatasync inline,
+    /// on the same window as before.
     pub fn flushForReplies(self: *Wal) !void {
-        // Fast path: everything appended is already written. The
-        // serving loop calls this after every batch, including
-        // read-only batches. The atomic loads are race-free
-        // against a concurrent gossip-thread append, which flushes
-        // its own record before acknowledging it, so no reply
-        // depends on this check.
-        if (self.pending_records.load(.acquire) == 0) return;
-        try self.flushToKernel();
-        if (self.sync_thread == null) try self.syncIfDue();
+        // Fast path without the barrier mutex: nothing pending
+        // on any stripe (read-only rounds, and barriers that
+        // arrive after another reactor already drained).
+        if (!self.hasPending()) {
+            try self.syncIfDue();
+            return;
+        }
+        var first_err: ?anyerror = null;
+        self.flush_mutex.lock();
+        for (&self.stripes) |*stripe| {
+            stripe.flushForReplies() catch |err| {
+                if (first_err == null) first_err = err;
+            };
+        }
+        self.flush_mutex.unlock();
+        if (first_err) |err| return err;
+        try self.syncIfDue();
     }
 
-    /// Kept for callers that used to drive the group-commit clock
-    /// (event loop, io_uring). With the sync thread running this is
-    /// a no-op; without it, it fdatasyncs when due.
+    fn hasPending(self: *const Wal) bool {
+        for (&self.stripes) |*stripe| {
+            if (stripe.pending_records.load(.acquire) > 0) return true;
+        }
+        return false;
+    }
+
+    /// Kept for callers that used to drive the group-commit
+    /// clock (event loop, io_uring). With the sync thread
+    /// running this is a no-op; without it, it fdatasyncs all
+    /// dirty stripes inline when due.
     pub fn syncIfDue(self: *Wal) !void {
         if (self.sync_thread != null) return;
         if (!self.hasUnsynced()) return;
-        const pending = self.pending_records.load(.monotonic);
-        const unsynced = self.unsyncedCount();
+        // Serialize the inline fdatasync + bookkeeping;
+        // concurrent inline-fallback syncs are harmless but racy
+        // on last_sync_ms without this.
+        self.inline_sync_mutex.lock();
+        defer self.inline_sync_mutex.unlock();
+        var pending: usize = 0;
+        var unsynced: u64 = 0;
+        for (&self.stripes) |*stripe| {
+            pending += stripe.pending_records.load(.monotonic);
+            unsynced += stripe.unsyncedCount();
+        }
         if (pending == 0 and unsynced == 0) return;
         const now = sys.milliNow();
         if (now - self.last_sync_ms < group_commit_interval_ms and
@@ -465,101 +770,152 @@ pub const Wal = struct {
         {
             return;
         }
-        try self.flushToKernel();
-        // Serialize the fdatasync + bookkeeping; concurrent
-        // inline-fallback syncs are harmless but racy on
-        // last_sync_ms without this.
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        try self.file.dataSync();
-        self.sync_state.synced_seq.store(
-            self.sync_state.written_seq.load(.monotonic),
-            .release,
-        );
+        var first_err: ?anyerror = null;
+        for (&self.stripes) |*stripe| {
+            stripe.flushToKernel() catch |err| {
+                if (first_err == null) first_err = err;
+            };
+            if (stripe.unsyncedCount() == 0) continue;
+            stripe.file.dataSync() catch |err| {
+                if (first_err == null) first_err = err;
+                continue;
+            };
+            stripe.sync.synced_seq.store(
+                stripe.sync.written_seq.load(.monotonic),
+                .release,
+            );
+        }
         self.last_sync_ms = now;
+        if (first_err) |err| return err;
     }
 
-    fn unsyncedCount(self: *const Wal) u64 {
-        return self.sync_state.written_seq.load(.acquire) -
-            self.sync_state.synced_seq.load(.acquire);
+    /// Flush all stripes to the kernel and fdatasync every
+    /// stripe with unsynced records. Every stripe is attempted;
+    /// first error returned. Caller holds inline_sync_mutex or
+    /// is the only flusher (close).
+    fn flushAndSyncLocked(self: *Wal) !void {
+        var first_err: ?anyerror = null;
+        for (&self.stripes) |*stripe| {
+            stripe.flushToKernel() catch |err| {
+                if (first_err == null) first_err = err;
+            };
+        }
+        for (&self.stripes) |*stripe| {
+            if (stripe.unsyncedCount() == 0) continue;
+            stripe.file.dataSync() catch |err| {
+                if (first_err == null) first_err = err;
+                continue;
+            };
+            stripe.sync.synced_seq.store(
+                stripe.sync.written_seq.load(.monotonic),
+                .release,
+            );
+        }
+        if (first_err) |err| return err;
     }
 
     pub fn flushAndSync(self: *Wal) !void {
-        try self.flushToKernel();
-        if (self.unsyncedCount() > 0) {
-            try self.file.dataSync();
-            self.sync_state.synced_seq.store(
-                self.sync_state.written_seq.load(.monotonic),
-                .release,
-            );
-            self.last_sync_ms = sys.milliNow();
-        }
+        try self.flushAndSyncLocked();
+        self.last_sync_ms = sys.milliNow();
     }
 
     pub fn hasUnsynced(self: *const Wal) bool {
-        return self.pending_records.load(.acquire) > 0 or
-            self.unsyncedCount() > 0;
+        for (&self.stripes) |*stripe| {
+            if (stripe.hasUnsynced()) return true;
+        }
+        return false;
     }
 
-    pub fn appendSet(self: *Wal, key: []const u8, value: []const u8) !void {
-        try self.appendParts(&.{ "SET ", key, " ", value });
-    }
-
-    pub fn appendDel(self: *Wal, key: []const u8) !void {
-        try self.appendParts(&.{ "DEL ", key });
-    }
-
-    pub fn appendIncr(self: *Wal, key: []const u8, node: []const u8, absolute: i64) !void {
-        var num_buf: [24]u8 = undefined;
-        const num = formatI64(&num_buf, absolute);
-        try self.appendParts(&.{ "INCR ", key, " ", node, " ", num });
-    }
-
-    pub fn appendAddSet(self: *Wal, key: []const u8, member: []const u8, tag: []const u8) !void {
-        try self.appendParts(&.{ "ADDSET ", key, " ", member, " ", tag });
-    }
-
-    /// Truncate the WAL to `len` bytes (the valid prefix reported
-    /// by replay). Must run after a torn-tail replay and before
-    /// any new append is accepted: appending after the corrupt
-    /// tail would strand every later record behind it, because
-    /// the next replay stops at the same corrupt line and those
-    /// acknowledged writes would silently vanish. Callers treat
-    /// failure as fatal (fail closed) rather than serve on a WAL
-    /// whose future appends cannot be replayed.
+    /// Truncate the LEGACY file to `len` bytes (the valid
+    /// prefix reported by replay). Kept for the legacy repair
+    /// path; `repair` below is what startup should call.
     pub fn truncate(self: *Wal, len: u64) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        try self.file.truncate(len);
+        try self.legacy_file.truncate(len);
     }
 
-    /// Terminate a final record that replay applied but that has
-    /// no trailing newline (torn exactly at the newline byte):
-    /// without this, the next append would concatenate onto that
-    /// line and corrupt both records for the following replay.
+    /// Terminate a final legacy record that replay applied but
+    /// that has no trailing newline. See `repair`.
     pub fn terminateLastLine(self: *Wal) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        try self.file.writeAll("\n");
-        try self.file.dataSync();
+        try self.legacy_file.writeAll("\n");
+        try self.legacy_file.dataSync();
     }
 
-    /// Replay the whole file, streaming it in 1 MiB chunks so WAL
-    /// size is not capped by a whole-file read. `apply` is called
-    /// for every valid record (payload without checksum). Stops at
-    /// the first corrupt line and reports how many records were
-    /// applied, whether the tail was cut, and `valid_len`: the
-    /// file offset of the first corrupt byte (end of the valid
-    /// prefix), for truncate() above. A full chunk with no
-    /// newline in it is a corrupt tail, not a reason to loop.
+    /// Repair every file replay found torn: truncate each
+    /// corrupt tail to its valid prefix, or restore the final
+    /// newline of a record torn exactly at its newline byte.
+    /// Must run after replay and before any new append is
+    /// accepted: appending after a corrupt tail would strand
+    /// every later record in that file behind it, because the
+    /// next replay stops at the same corrupt line and those
+    /// acknowledged writes would silently vanish. Every file is
+    /// attempted; the first error is returned and callers treat
+    /// it as fatal (fail closed) rather than serve on a WAL
+    /// whose future appends cannot be replayed.
+    pub fn repair(self: *Wal, result: *const ReplayResult) !void {
+        var first_err: ?anyerror = null;
+        const legacy = result.files[0];
+        if (legacy.truncated_tail) {
+            self.legacy_file.truncate(legacy.valid_len) catch |err| {
+                if (first_err == null) first_err = err;
+            };
+        } else if (legacy.exists and !legacy.ends_with_newline) {
+            self.terminateLastLine() catch |err| {
+                if (first_err == null) first_err = err;
+            };
+        }
+        for (&self.stripes, 0..) |*stripe, i| {
+            const file_result = result.files[1 + i];
+            if (file_result.truncated_tail) {
+                stripe.truncate(file_result.valid_len) catch |err| {
+                    if (first_err == null) first_err = err;
+                };
+            } else if (file_result.exists and !file_result.ends_with_newline) {
+                stripe.terminateLastLine() catch |err| {
+                    if (first_err == null) first_err = err;
+                };
+            }
+        }
+        if (first_err) |err| return err;
+    }
+
+    /// Replay the whole log: legacy single file first (strictly
+    /// older — new appends never touch it), then stripes 0..3.
+    /// `apply` is called for every valid record (payload without
+    /// checksum). Each file streams in 1 MiB chunks so WAL size
+    /// is not capped by a whole-file read, and stops at its own
+    /// first corrupt line without affecting the other files.
+    /// Missing files are empty, not an error (fresh data dir,
+    /// or a pre-striping dir with only the legacy file).
     pub fn replay(
+        allocator: std.mem.Allocator,
+        base_path: []const u8,
+        apply: *const fn (ctx: *anyopaque, payload: []const u8) anyerror!void,
+        ctx: *anyopaque,
+    ) !ReplayResult {
+        var result = ReplayResult{};
+        result.files[0] = try replayFile(allocator, base_path, apply, ctx);
+        for (0..stripe_count) |i| {
+            const path = try stripePath(allocator, base_path, i);
+            defer allocator.free(path);
+            result.files[1 + i] = try replayFile(allocator, path, apply, ctx);
+        }
+        for (result.files) |file_result| {
+            result.applied += file_result.applied;
+            if (file_result.truncated_tail) result.truncated_tail = true;
+            if (file_result.exists and !file_result.ends_with_newline)
+                result.ends_with_newline = false;
+        }
+        return result;
+    }
+
+    fn replayFile(
         allocator: std.mem.Allocator,
         path: []const u8,
         apply: *const fn (ctx: *anyopaque, payload: []const u8) anyerror!void,
         ctx: *anyopaque,
-    ) !struct { applied: usize, truncated_tail: bool, valid_len: u64, ends_with_newline: bool } {
+    ) !FileResult {
         const file = sys.File.openRead(path) catch |err| switch (err) {
-            error.FileNotFound => return .{ .applied = 0, .truncated_tail = false, .valid_len = 0, .ends_with_newline = true },
+            error.FileNotFound => return .{},
             else => return err,
         };
         defer file.close();
@@ -615,8 +971,9 @@ pub const Wal = struct {
                 break;
             }
             if (filled == buf.len) {
-                // 1 MiB with no newline: corrupt tail, do not loop.
-                // The corrupt line starts at the buffer front.
+                // 1 MiB with no newline: corrupt tail, do not
+                // loop. The corrupt line starts at the buffer
+                // front.
                 truncated_tail = true;
                 valid_len = base_offset;
                 break;
@@ -629,7 +986,13 @@ pub const Wal = struct {
                 filled += n;
             }
         }
-        return .{ .applied = applied, .truncated_tail = truncated_tail, .valid_len = valid_len, .ends_with_newline = ends_with_newline };
+        return .{
+            .applied = applied,
+            .truncated_tail = truncated_tail,
+            .valid_len = valid_len,
+            .ends_with_newline = ends_with_newline,
+            .exists = true,
+        };
     }
 
     /// Verify and apply one line. Returns false on a corrupt line.
@@ -649,6 +1012,29 @@ pub const Wal = struct {
     }
 };
 
+const testing = std.testing;
+
+const SeenCtx = struct {
+    seen: std.ArrayList([]u8) = .empty,
+    fn apply(ctx: *anyopaque, payload: []const u8) !void {
+        const self: *SeenCtx = @ptrCast(@alignCast(ctx));
+        try self.seen.append(testing.allocator, try testing.allocator.dupe(u8, payload));
+    }
+    fn deinit(self: *SeenCtx) void {
+        for (self.seen.items) |x| testing.allocator.free(x);
+        self.seen.deinit(testing.allocator);
+    }
+};
+
+const CountCtx = struct {
+    count: usize = 0,
+    fn apply(ctx: *anyopaque, payload: []const u8) !void {
+        _ = payload;
+        const self: *CountCtx = @ptrCast(@alignCast(ctx));
+        self.count += 1;
+    }
+};
+
 test "wal: append, kill-simulated reopen, replay" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -665,21 +1051,9 @@ test "wal: append, kill-simulated reopen, replay" {
         try wal.appendIncr("ctr", "node-a", 5);
         try wal.appendAddSet("s", "m1", "node-a:1");
     }
-    // Simulate a crash after the group-commit flush that precedes replies.
-    // (already done). Reopen and replay.
-    const Ctx = struct {
-        seen: std.ArrayList([]u8),
-        fn apply(ctx: *anyopaque, payload: []const u8) !void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            try self.seen.append(testing.allocator, try testing.allocator.dupe(u8, payload));
-        }
-    };
-    var ctx = Ctx{ .seen = .empty };
-    defer {
-        for (ctx.seen.items) |s| alloc.free(s);
-        ctx.seen.deinit(alloc);
-    }
-    const res = try Wal.replay(alloc, path, Ctx.apply, &ctx);
+    var ctx = SeenCtx{};
+    defer ctx.deinit();
+    const res = try Wal.replay(alloc, path, SeenCtx.apply, &ctx);
     try testing.expectEqual(@as(usize, 5), res.applied);
     try testing.expect(!res.truncated_tail);
     try testing.expectEqualStrings("SET k1 v1", ctx.seen.items[0]);
@@ -701,24 +1075,20 @@ test "wal: torn tail is ignored, not replayed" {
         defer wal.close();
         try wal.appendSet("good", "yes");
     }
-    // Append a torn/corrupt tail by hand (as a crash mid-write would).
+    // Append a torn/corrupt tail to stripe 0 by hand (as a crash
+    // mid-write would).
     {
-        const f = try sys.File.openAppend(path);
+        const stripe_path = try Wal.stripePath(alloc, path, 0);
+        defer alloc.free(stripe_path);
+        const f = try sys.File.openAppend(stripe_path);
         defer f.close();
         try f.writeAll("SET torn half-a-checksu\nSET alsobad\n");
     }
-    const Ctx = struct {
-        count: usize = 0,
-        fn apply(ctx: *anyopaque, payload: []const u8) !void {
-            _ = payload;
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.count += 1;
-        }
-    };
-    var ctx = Ctx{};
-    const res = try Wal.replay(alloc, path, Ctx.apply, &ctx);
+    var ctx = CountCtx{};
+    const res = try Wal.replay(alloc, path, CountCtx.apply, &ctx);
     try testing.expectEqual(@as(usize, 1), res.applied);
     try testing.expect(res.truncated_tail);
+    try testing.expect(res.files[1].truncated_tail);
     try testing.expectEqual(@as(usize, 1), ctx.count);
 }
 
@@ -728,6 +1098,8 @@ test "wal: write after torn-tail recovery survives second restart" {
     defer tmp.cleanup();
     const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/wal.log", .{tmp.sub_path});
     defer alloc.free(path);
+    const stripe_path = try Wal.stripePath(alloc, path, 0);
+    defer alloc.free(stripe_path);
 
     {
         var wal = try Wal.open(alloc, path);
@@ -737,76 +1109,165 @@ test "wal: write after torn-tail recovery survives second restart" {
     }
     // Torn tail, plus a valid-looking record stranded behind it.
     {
-        const f = try sys.File.openAppend(path);
+        const f = try sys.File.openAppend(stripe_path);
         defer f.close();
         try f.writeAll("SET torn half-a-checksu\nSET stranded nope\n");
     }
-    const Ctx = struct {
-        seen: std.ArrayList([]u8) = .empty,
-        fn apply(ctx: *anyopaque, payload: []const u8) !void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            try self.seen.append(testing.allocator, try testing.allocator.dupe(u8, payload));
-        }
-        fn deinit(self: *@This()) void {
-            for (self.seen.items) |x| testing.allocator.free(x);
-            self.seen.deinit(testing.allocator);
-        }
-    };
-    var ctx = Ctx{};
+    var ctx = SeenCtx{};
     defer ctx.deinit();
-    const res = try Wal.replay(alloc, path, Ctx.apply, &ctx);
+    const res = try Wal.replay(alloc, path, SeenCtx.apply, &ctx);
     try testing.expectEqual(@as(usize, 1), res.applied);
     try testing.expect(res.truncated_tail);
-    // "SET good yes" + ' ' + 16 hex + '\n' = 30 bytes of valid prefix.
-    try testing.expectEqual(@as(u64, 30), res.valid_len);
+    // "SET good yes" + ' ' + 16 hex + '\n' = 30 bytes of valid
+    // prefix in stripe 0; the legacy file is empty and clean.
+    try testing.expectEqual(@as(u64, 30), res.files[1].valid_len);
+    try testing.expect(!res.files[0].truncated_tail);
 
-    // Recovery exactly as main does it: truncate to the valid
-    // prefix before accepting writes, then append a new record.
+    // Recovery exactly as main does it: repair every torn file
+    // before accepting writes, then append a new record.
     {
         var wal = try Wal.open(alloc, path);
         defer wal.close();
-        try wal.truncate(res.valid_len);
+        try wal.repair(&res);
         try wal.appendSet("after", "recovery");
         try wal.flushForReplies();
     }
     // Second restart: both the pre-crash and post-recovery
     // records replay; the stranded record is gone for good.
-    var ctx2 = Ctx{};
+    var ctx2 = SeenCtx{};
     defer ctx2.deinit();
-    const res2 = try Wal.replay(alloc, path, Ctx.apply, &ctx2);
+    const res2 = try Wal.replay(alloc, path, SeenCtx.apply, &ctx2);
     try testing.expectEqual(@as(usize, 2), res2.applied);
     try testing.expect(!res2.truncated_tail);
     try testing.expectEqualStrings("SET good yes", ctx2.seen.items[0]);
     try testing.expectEqualStrings("SET after recovery", ctx2.seen.items[1]);
 
     // Final record torn exactly at its newline: replay applies
-    // it, terminateLastLine separates it from the next append.
+    // it, repair restores the newline so the next append does
+    // not concatenate onto that line.
     {
-        const f = try sys.File.openAppend(path);
+        const f = try sys.File.openAppend(stripe_path);
         defer f.close();
-        // Remove the trailing newline of the last record: file is
-        // 30 + ("SET after recovery" + 18) = 66 bytes.
+        // Remove the trailing newline of the last record: stripe
+        // 0 is 30 + ("SET after recovery" + 18) = 66 bytes.
         try f.truncate(65);
     }
-    var ctx3 = Ctx{};
+    var ctx3 = SeenCtx{};
     defer ctx3.deinit();
-    const res3 = try Wal.replay(alloc, path, Ctx.apply, &ctx3);
+    const res3 = try Wal.replay(alloc, path, SeenCtx.apply, &ctx3);
     try testing.expectEqual(@as(usize, 2), res3.applied);
     try testing.expect(!res3.truncated_tail);
     try testing.expect(!res3.ends_with_newline);
+    try testing.expect(!res3.files[1].ends_with_newline);
     {
         var wal = try Wal.open(alloc, path);
         defer wal.close();
-        try wal.terminateLastLine();
+        try wal.repair(&res3);
         try wal.appendSet("third", "record");
         try wal.flushForReplies();
     }
-    var ctx4 = Ctx{};
+    var ctx4 = SeenCtx{};
     defer ctx4.deinit();
-    const res4 = try Wal.replay(alloc, path, Ctx.apply, &ctx4);
+    const res4 = try Wal.replay(alloc, path, SeenCtx.apply, &ctx4);
     try testing.expectEqual(@as(usize, 3), res4.applied);
     try testing.expect(!res4.truncated_tail);
     try testing.expectEqualStrings("SET third record", ctx4.seen.items[2]);
+}
+
+test "wal: legacy single-file log replays first, stripes after" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/wal.log", .{tmp.sub_path});
+    defer alloc.free(path);
+
+    // A data dir as the old single-file build left it: records
+    // in wal.log only, byte-identical format, plus a torn tail.
+    {
+        const f = try sys.File.openAppend(path);
+        defer f.close();
+        for ([_][]const u8{ "SET keep legacy", "SET old gone", "DEL old" }) |payload| {
+            const sum = Wal.checksumHex(payload);
+            try f.writeAll(payload);
+            try f.writeAll(" ");
+            try f.writeAll(&sum);
+            try f.writeAll("\n");
+        }
+        try f.writeAll("SET torn half-a-checksu\n");
+    }
+    // New build opens the same dir: legacy tail is repaired,
+    // new writes go to stripes and win over legacy state.
+    {
+        var ctx = SeenCtx{};
+        defer ctx.deinit();
+        const res = try Wal.replay(alloc, path, SeenCtx.apply, &ctx);
+        try testing.expectEqual(@as(usize, 3), res.applied);
+        try testing.expect(res.files[0].truncated_tail);
+        try testing.expectEqual(@as(usize, 3), res.files[0].applied);
+
+        var wal = try Wal.open(alloc, path);
+        defer wal.close();
+        try wal.repair(&res);
+        try wal.appendSetStripe(stripeForHash(0xE000_0000_0000_0000), "keep", "striped");
+        try wal.flushForReplies();
+    }
+    // Restart: legacy replays first, stripe record after it, so
+    // the newer value is the last word on the key; the torn
+    // legacy tail was truncated and strands nothing.
+    var ctx = SeenCtx{};
+    defer ctx.deinit();
+    const res = try Wal.replay(alloc, path, SeenCtx.apply, &ctx);
+    try testing.expectEqual(@as(usize, 4), res.applied);
+    try testing.expect(!res.truncated_tail);
+    try testing.expectEqualStrings("SET keep legacy", ctx.seen.items[0]);
+    try testing.expectEqualStrings("SET keep striped", ctx.seen.items[3]);
+}
+
+test "wal: torn stripe does not strand other stripes" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/wal.log", .{tmp.sub_path});
+    defer alloc.free(path);
+
+    {
+        var wal = try Wal.open(alloc, path);
+        defer wal.close();
+        for (0..stripe_count) |i| {
+            var key_buf: [16]u8 = undefined;
+            const key = try std.fmt.bufPrint(&key_buf, "k{d}", .{i});
+            try wal.appendSetStripe(i, key, "v");
+        }
+        try wal.flushForReplies();
+    }
+    // Corrupt stripe 3's tail only.
+    {
+        const stripe_path = try Wal.stripePath(alloc, path, 3);
+        defer alloc.free(stripe_path);
+        const f = try sys.File.openAppend(stripe_path);
+        defer f.close();
+        try f.writeAll("SET torn half-a-checksu\n");
+    }
+    var ctx = CountCtx{};
+    const res = try Wal.replay(alloc, path, CountCtx.apply, &ctx);
+    try testing.expectEqual(@as(usize, stripe_count), res.applied);
+    try testing.expect(res.truncated_tail);
+    try testing.expect(res.files[1 + 3].truncated_tail);
+    for (0..stripe_count) |i| {
+        if (i != 3) try testing.expect(!res.files[1 + i].truncated_tail);
+    }
+    // Repair + append to the torn stripe; everything replays.
+    {
+        var wal = try Wal.open(alloc, path);
+        defer wal.close();
+        try wal.repair(&res);
+        try wal.appendSetStripe(3, "k3", "v2");
+        try wal.flushForReplies();
+    }
+    var ctx2 = CountCtx{};
+    const res2 = try Wal.replay(alloc, path, CountCtx.apply, &ctx2);
+    try testing.expectEqual(@as(usize, stripe_count + 1), res2.applied);
+    try testing.expect(!res2.truncated_tail);
 }
 
 test "wal: streaming replay crosses chunk boundary, no size cap" {
@@ -816,8 +1277,9 @@ test "wal: streaming replay crosses chunk boundary, no size cap" {
     const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/wal.log", .{tmp.sub_path});
     defer alloc.free(path);
 
-    // >1 MiB of records so replay must stream multiple chunks and
-    // carry a partial line across the boundary.
+    // >1 MiB of records in one stripe so replay must stream
+    // multiple chunks and carry a partial line across the
+    // boundary.
     const records = 40_000;
     {
         var wal = try Wal.open(alloc, path);
@@ -850,8 +1312,6 @@ test "wal: streaming replay crosses chunk boundary, no size cap" {
     );
 }
 
-const testing = std.testing;
-
 test "wal: append does not write until flush" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -861,25 +1321,17 @@ test "wal: append does not write until flush" {
 
     var wal = try Wal.open(alloc, path);
     defer wal.close();
-    try wal.appendSet("k", "v");
-    const Ctx = struct {
-        count: usize = 0,
-        fn apply(ctx: *anyopaque, payload: []const u8) !void {
-            _ = payload;
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.count += 1;
-        }
-    };
-    var ctx = Ctx{};
-    // Buffered only: nothing in the file yet.
-    var res = try Wal.replay(alloc, path, Ctx.apply, &ctx);
+    try wal.appendSetStripe(2, "k", "v");
+    var ctx = CountCtx{};
+    // Buffered only: nothing in any file yet.
+    var res = try Wal.replay(alloc, path, CountCtx.apply, &ctx);
     try testing.expectEqual(@as(usize, 0), res.applied);
     try wal.flushForReplies();
-    res = try Wal.replay(alloc, path, Ctx.apply, &ctx);
+    res = try Wal.replay(alloc, path, CountCtx.apply, &ctx);
     try testing.expectEqual(@as(usize, 1), res.applied);
 }
 
-test "wal: concurrent appenders and flushers keep every record" {
+test "wal: concurrent appenders and flushers keep every record, per-key order" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -887,16 +1339,23 @@ test "wal: concurrent appenders and flushers keep every record" {
     defer alloc.free(path);
 
     var wal = try Wal.open(alloc, path);
-    const workers = 4;
+    const workers = 8;
     const per_worker = 500;
     const Worker = struct {
         fn run(w: *Wal, id: usize) void {
+            // One key per worker, routed to its stripe the way
+            // kv routes by key hash (id in the top bits). Values
+            // are the sequence number, so replay must observe
+            // them strictly increasing per key.
+            const stripe = stripeForHash(@as(u64, id) << 61);
             var key_buf: [32]u8 = undefined;
+            const key = std.fmt.bufPrint(&key_buf, "k{d}", .{id}) catch unreachable;
+            var val_buf: [32]u8 = undefined;
             for (0..per_worker) |i| {
-                const key = std.fmt.bufPrint(&key_buf, "k{d}:{d}", .{ id, i }) catch unreachable;
-                w.appendSet(key, "v") catch unreachable;
+                const val = std.fmt.bufPrint(&val_buf, "{d}", .{i}) catch unreachable;
+                w.appendSetStripe(stripe, key, val) catch unreachable;
                 // Flush like a reactor releasing replies; helpers
-                // and waiters interleave here.
+                // and waiters interleave here, across stripes.
                 if (i % 16 == 0) w.flushForReplies() catch unreachable;
             }
         }
@@ -911,16 +1370,25 @@ test "wal: concurrent appenders and flushers keep every record" {
 
     const Ctx = struct {
         count: usize = 0,
+        last: [workers]i64 = @splat(-1),
         fn apply(ctx: *anyopaque, payload: []const u8) !void {
-            _ = payload;
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.count += 1;
+            var it = std.mem.splitScalar(u8, payload, ' ');
+            _ = it.next(); // SET
+            const key = it.next().?;
+            const id = try std.fmt.parseInt(usize, key[1..], 10);
+            const val = try std.fmt.parseInt(i64, it.next().?, 10);
+            // Per-key order: strictly the next sequence number.
+            try testing.expectEqual(self.last[id] + 1, val);
+            self.last[id] = val;
         }
     };
     var ctx = Ctx{};
     const res = try Wal.replay(alloc, path, Ctx.apply, &ctx);
     try testing.expectEqual(@as(usize, workers * per_worker), res.applied);
     try testing.expect(!res.truncated_tail);
+    for (ctx.last) |last| try testing.expectEqual(@as(i64, per_worker - 1), last);
 }
 
 test "wal: scalar checksum matches simd.hashBytes, formatI64 round-trips" {
@@ -933,5 +1401,11 @@ test "wal: scalar checksum matches simd.hashBytes, formatI64 round-trips" {
     for ([_]i64{ 0, 1, 9, 10, 99, 100, 101, 12345, -1, -99, -100, -123456789, std.math.maxInt(i64), std.math.minInt(i64) }) |v| {
         const text = Wal.formatI64(&num_buf, v);
         try testing.expectEqual(v, try std.fmt.parseInt(i64, text, 10));
+    }
+    // Stripe derivation: top 2 bits, shard group (top 8 bits
+    // >> 6) agrees for every shard index.
+    for (0..256) |shard| {
+        const hash = @as(u64, shard) << 56;
+        try testing.expectEqual(shard >> 6, stripeForHash(hash));
     }
 }

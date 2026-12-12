@@ -693,7 +693,7 @@ fn multiMain() void {
 // ------------------------------------------------------------------
 
 const vm_port: u16 = 5577;
-const vm_data = "/tmp/vm-smoke-data";
+const vm_data = ".smoke-data/vm";
 
 const VmStarted = struct { srv: *Server, client: Client };
 
@@ -709,7 +709,7 @@ fn vmStartServerAdmin(admin: bool) VmStarted {
     const srv = startServer(.{
         .port = vm_port,
         .data_dir = vm_data,
-        .base = "/tmp",
+        .base = ".smoke-data",
         .logname = "vm-smoke",
         .wipe = false,
         .node = false,

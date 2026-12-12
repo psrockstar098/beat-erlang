@@ -1227,7 +1227,15 @@ pub const EpollServer = struct {
         if (self.wrote_wal or self.multi_reactor or
             external_seq != self.seen_external_seq)
         {
-            try self.store.flushWalForReplies();
+            // A flush failure (e.g. error.NoSpaceLeft on a full
+            // data dir) must be named as a WAL failure, not
+            // surface as an opaque reactor error, and the
+            // replies produced above must never be sent: return
+            // the error before sendDirty, the reactor exits.
+            self.store.flushWalForReplies() catch |err| {
+                std.debug.print("wal: flush failed: {}; exiting\n", .{err});
+                return err;
+            };
             self.seen_external_seq = external_seq;
         }
         self.wrote_wal = false;

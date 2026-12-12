@@ -83,6 +83,16 @@ fn checked(ret: usize) !usize {
         .BADF => error.InvalidFd,
         .MFILE => error.ProcessFdQuotaExceeded,
         .NFILE => error.SystemFdQuotaExceeded,
+        // File-write failures must surface by name, never as
+        // error.Unexpected: a WAL append hitting ENOSPC on a full
+        // data dir used to exit as the opaque
+        // "epoll: reactor failed: error.Unexpected", hiding the
+        // one fact the operator needed (the disk is full).
+        .NOSPC => error.NoSpaceLeft,
+        .FBIG => error.FileTooBig,
+        .IO => error.InputOutput,
+        .DQUOT => error.DiskQuota,
+        .ROFS => error.ReadOnlyFileSystem,
         else => posix.unexpectedErrno(err),
     };
 }
@@ -390,14 +400,22 @@ pub const File = struct {
         _ = linux.close(self.fd);
     }
 
+    /// Write all of `bytes`, looping over short writes and
+    /// retrying EINTR (a signal must not fail a WAL flush).
+    /// Other errnos map to named errors via `checked`
+    /// (NoSpaceLeft, FileTooBig, InputOutput, DiskQuota,
+    /// InvalidFd, ...). Bytes written before an error stay
+    /// written; the caller decides what a partial batch means
+    /// (wal.zig retains it for retry / exits before acking).
     pub fn writeAll(self: File, bytes: []const u8) !void {
         var off: usize = 0;
         while (off < bytes.len) {
-            const ret = linux.write(self.fd, bytes[off..].ptr, bytes.len - off);
-            const err = linux.errno(ret);
-            if (err != .SUCCESS) return posix.unexpectedErrno(err);
-            if (ret == 0) return error.WriteFailed;
-            off += ret;
+            const n = checked(linux.write(self.fd, bytes[off..].ptr, bytes.len - off)) catch |err| {
+                if (err == error.Interrupted) continue;
+                return err;
+            };
+            if (n == 0) return error.WriteFailed;
+            off += n;
         }
     }
 
@@ -415,30 +433,48 @@ pub const File = struct {
     }
 
     pub fn sync(self: File) !void {
-        const ret = linux.fsync(self.fd);
-        const err = linux.errno(ret);
-        if (err != .SUCCESS) return posix.unexpectedErrno(err);
+        while (true) {
+            _ = checked(linux.fsync(self.fd)) catch |err| {
+                if (err == error.Interrupted) continue;
+                return err;
+            };
+            return;
+        }
     }
 
     /// fdatasync: flush data plus metadata required to read it back
     /// (including file size), without unrelated timestamp metadata.
     pub fn dataSync(self: File) !void {
-        const ret = linux.fdatasync(self.fd);
-        const err = linux.errno(ret);
-        if (err != .SUCCESS) return posix.unexpectedErrno(err);
+        while (true) {
+            _ = checked(linux.fdatasync(self.fd)) catch |err| {
+                if (err == error.Interrupted) continue;
+                return err;
+            };
+            return;
+        }
     }
 
     pub fn seekEnd(self: File) !void {
-        _ = linux.lseek(self.fd, 0, 2); // SEEK_END
+        while (true) {
+            _ = checked(linux.lseek(self.fd, 0, 2)) catch |err| { // SEEK_END
+                if (err == error.Interrupted) continue;
+                return err;
+            };
+            return;
+        }
     }
 
     /// ftruncate to `len` bytes and fsync, so the truncation
     /// itself is durable before new appends land after it
     /// (WAL torn-tail recovery).
     pub fn truncate(self: File, len: u64) !void {
-        const ret = linux.ftruncate(self.fd, @intCast(len));
-        const err = linux.errno(ret);
-        if (err != .SUCCESS) return posix.unexpectedErrno(err);
+        while (true) {
+            _ = checked(linux.ftruncate(self.fd, @intCast(len))) catch |err| {
+                if (err == error.Interrupted) continue;
+                return err;
+            };
+            break;
+        }
         try self.sync();
         try self.seekEnd();
     }
@@ -499,4 +535,23 @@ test "sys.mutex: heavy contention does not lose a wake" {
     }
     for (&threads) |t| t.join();
     try testing.expectEqual(@as(i64, 8 * 2000), counter);
+}
+
+test "sys.file: ENOSPC and EBADF surface by name, not Unexpected" {
+    const testing = std.testing;
+    // /dev/full: every write fails ENOSPC. This is the exact
+    // failure that used to exit the server as
+    // "epoll: reactor failed: error.Unexpected" when the WAL
+    // data dir filled up.
+    const full = try File.openAppend("/dev/full");
+    defer full.close();
+    try testing.expectError(error.NoSpaceLeft, full.writeAll("SET k v\n"));
+
+    // Bad fd: named InvalidFd from every File operation.
+    const bad = File{ .fd = -1 };
+    try testing.expectError(error.InvalidFd, bad.writeAll("x"));
+    try testing.expectError(error.InvalidFd, bad.sync());
+    try testing.expectError(error.InvalidFd, bad.dataSync());
+    try testing.expectError(error.InvalidFd, bad.truncate(0));
+    try testing.expectError(error.InvalidFd, bad.seekEnd());
 }
