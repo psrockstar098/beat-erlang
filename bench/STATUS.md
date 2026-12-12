@@ -58,7 +58,18 @@ commands sent, measure untouched), connect timeouts recorded
 but replaced with fresh attempts (bounded: +10% attempts cap,
 120 s no-progress stop, 600 s level cap; client errors and
 server death still stop immediately), fd headroom
-target+8192 -> target+65536. Results pending the next run.
+target+8192 -> target+65536.
+
+Third run (48976335568, commit `85a7720`, partial again):
+zig-single and zig-multi both held EVERY level 1k..350k with
+0 connect/measure errors (350k: single 43,455 ops/s, 115.9 MB,
+315 B/conn; multi 79,522 ops/s, 150.4 MB, 376 B/conn). But
+350k connect still took 548.3 s / 554.9 s (~273 connects/s,
+0 timeouts), so the cap killed the run during zig-vm; vm and
+Erlang still have no full-ramp result. Suspect: 5000-SYN burst
+overflows loopback txqueuelen 1000 (would not tune up),
+dropped SYNs pace completion at window/retransmit-latency.
+Fix: sliding window 5000 -> 500. Results pending the next run.
 
 ## 2026-12-12 — VM multi-worker + WAL stripes/shards (run 48964552112, commit `fa08479`)
 

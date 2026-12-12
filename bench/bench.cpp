@@ -1556,7 +1556,14 @@ struct RampClient {
       // a level that reaches target after retries is fully held
       // with its connect errors shown in the level row. Same for
       // every impl; levels <= 200k keep the historical batches.
-      const long kWindow = 5000;
+      // Window 500, not 5000: loopback txqueuelen is 1000 and
+      // would not tune up (STATUS iteration 2); a 5000-SYN burst
+      // overflows it, most SYNs drop, and completion paces at
+      // window/retransmit-latency (~273/s measured, 548-555 s
+      // for the 350k level with 0 errors, run 48976335568).
+      // 500 in flight fits the queue; refill-on-completion
+      // keeps the SYN rate at the completion rate.
+      const long kWindow = 500;
       const double kConnectDeadlineS = 60.0;
       const long kAttemptsCap =
           (target - held_before) +
