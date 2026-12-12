@@ -105,7 +105,22 @@ pub const Wal = struct {
     pending_records: std.atomic.Value(usize) = .init(0),
     /// Bumped (with a futex wake) whenever a batch write finishes
     /// or fails, so waiting flushers re-check the written seq.
+    /// The wake syscall is skipped when no flusher is waiting
+    /// (the common single-reactor case): `flush_waiters` is only
+    /// touched under `mutex`, and a waiter registers there before
+    /// sleeping, so a flusher that checks it under the mutex after
+    /// updating written_seq can never miss a sleeper — a flusher
+    /// arriving later re-checks written_seq under the mutex first.
     flush_gen: std.atomic.Value(u32) = .init(0),
+    flush_waiters: usize = 0,
+    /// Plain mirrors of appended_seq / pending_records /
+    /// written_seq, only touched under `mutex`. Appends and flush
+    /// completions already hold the mutex, so publishing the new
+    /// value is a plain atomic store; the old fetchAdd RMWs were
+    /// pure contention on a cacheline every reactor touches.
+    appended_count: u64 = 0,
+    pending_count: usize = 0,
+    written_count: u64 = 0,
     sync_state: *SyncState,
     sync_thread: ?std.Thread = null,
     // Inline-fallback bookkeeping (no sync thread only).
@@ -170,8 +185,43 @@ pub const Wal = struct {
         break :blk table;
     };
 
+    /// Checksum over a record payload. This is simd.hashBytes'
+    /// 4-lane FNV-1a computed with scalar lanes: byte-identical
+    /// output (on-disk format unchanged, proven by the test below
+    /// against simd.hashBytes), but for record-sized payloads
+    /// (~15-40 B) the vector version's lane setup + tail-mask
+    /// construction cost several times the arithmetic itself
+    /// (microbench pass 6: ~30-47 ns vector vs ~6-7 ns scalar).
+    fn checksum(payload: []const u8) u64 {
+        var s0: u64 = 0xcbf29ce484222325;
+        var s1: u64 = 0xcbf29ce484222325;
+        var s2: u64 = 0xcbf29ce484222325;
+        var s3: u64 = 0xcbf29ce484222325;
+        var i: usize = 0;
+        while (i + 4 <= payload.len) : (i += 4) {
+            s0 = (s0 ^ payload[i]) *% 0x100000001b3;
+            s1 = (s1 ^ payload[i + 1]) *% 0x100000001b3;
+            s2 = (s2 ^ payload[i + 2]) *% 0x100000001b3;
+            s3 = (s3 ^ payload[i + 3]) *% 0x100000001b3;
+        }
+        switch (payload.len - i) {
+            3 => {
+                s0 = (s0 ^ payload[i]) *% 0x100000001b3;
+                s1 = (s1 ^ payload[i + 1]) *% 0x100000001b3;
+                s2 = (s2 ^ payload[i + 2]) *% 0x100000001b3;
+            },
+            2 => {
+                s0 = (s0 ^ payload[i]) *% 0x100000001b3;
+                s1 = (s1 ^ payload[i + 1]) *% 0x100000001b3;
+            },
+            1 => s0 = (s0 ^ payload[i]) *% 0x100000001b3,
+            else => {},
+        }
+        return s0 ^ s1 ^ s2 ^ s3;
+    }
+
     fn checksumHex(payload: []const u8) [16]u8 {
-        const h = simd.hashBytes(payload);
+        const h = checksum(payload);
         var out: [16]u8 = undefined;
         inline for (0..8) |i| {
             const byte: u8 = @truncate(h >> (56 - 8 * i));
@@ -183,15 +233,36 @@ pub const Wal = struct {
 
     /// Format a signed decimal into `buf`, returning the slice used.
     /// Manual formatting keeps std.fmt off the mutation hot path.
+    /// Two-digit table for formatI64: one division per digit pair
+    /// instead of per digit (INCR formats three numbers per op:
+    /// mirror value, WAL absolute value, reply).
+    const digit_pairs: [100][2]u8 = blk: {
+        var table: [100][2]u8 = undefined;
+        for (0..100) |i| {
+            table[i] = .{ '0' + @as(u8, @intCast(i / 10)), '0' + @as(u8, @intCast(i % 10)) };
+        }
+        break :blk table;
+    };
+
     pub fn formatI64(buf: []u8, value: i64) []u8 {
         var tmp: [20]u8 = undefined;
         var n: u64 = if (value < 0) @as(u64, @intCast(-(value + 1))) + 1 else @intCast(value);
         var i: usize = tmp.len;
-        while (true) {
+        while (n >= 100) {
+            const pair = digit_pairs[@intCast(n % 100)];
+            n /= 100;
+            i -= 2;
+            tmp[i] = pair[0];
+            tmp[i + 1] = pair[1];
+        }
+        if (n >= 10) {
+            const pair = digit_pairs[@intCast(n)];
+            i -= 2;
+            tmp[i] = pair[0];
+            tmp[i + 1] = pair[1];
+        } else {
             i -= 1;
-            tmp[i] = @intCast('0' + n % 10);
-            n /= 10;
-            if (n == 0) break;
+            tmp[i] = @intCast('0' + n);
         }
         var len: usize = 0;
         if (value < 0) {
@@ -224,14 +295,24 @@ pub const Wal = struct {
             payload_len + 18, // ' ' + 16 hex + '\n'
         );
         const start = self.pending.items.len;
-        for (parts) |part| self.pending.appendSliceAssumeCapacity(part);
-        const sum = checksumHex(self.pending.items[start..]);
-        self.pending.appendAssumeCapacity(' ');
-        self.pending.appendSliceAssumeCapacity(&sum);
-        self.pending.appendAssumeCapacity('\n');
+        // Write straight into the reserved capacity and publish
+        // the new length once, instead of an appendSlice (length
+        // load/store + bounds slice) per part.
+        var dest = self.pending.items.ptr + start;
+        for (parts) |part| {
+            @memcpy(dest[0..part.len], part);
+            dest += part.len;
+        }
+        const sum = checksumHex(self.pending.items.ptr[start..][0..payload_len]);
+        dest[0] = ' ';
+        @memcpy(dest[1..17], &sum);
+        dest[17] = '\n';
+        self.pending.items.len = start + payload_len + 18;
         self.pending_buf_records += 1;
-        _ = self.appended_seq.fetchAdd(1, .release);
-        _ = self.pending_records.fetchAdd(1, .acq_rel);
+        self.appended_count += 1;
+        self.appended_seq.store(self.appended_count, .release);
+        self.pending_count += 1;
+        self.pending_records.store(self.pending_count, .release);
     }
 
     /// Buffer one already-formatted record payload (without checksum).
@@ -269,8 +350,13 @@ pub const Wal = struct {
         const target = self.appended_seq.load(.acquire);
         if (self.sync_state.written_seq.load(.acquire) >= target) return;
         var seen_err_gen: ?u64 = null;
+        var registered_waiter = false;
         while (true) {
             self.mutex.lock();
+            if (registered_waiter) {
+                self.flush_waiters -= 1;
+                registered_waiter = false;
+            }
             if (seen_err_gen == null) seen_err_gen = self.flush_err_gen;
             if (self.sync_state.written_seq.load(.monotonic) >= target) {
                 self.mutex.unlock();
@@ -290,6 +376,8 @@ pub const Wal = struct {
                 // wake in between is not lost (futex WAIT on a
                 // changed value returns immediately).
                 const gen = self.flush_gen.load(.acquire);
+                self.flush_waiters += 1;
+                registered_waiter = true;
                 self.mutex.unlock();
                 _ = std.os.linux.futex_4arg(
                     @ptrCast(&self.flush_gen),
@@ -324,19 +412,21 @@ pub const Wal = struct {
             self.mutex.lock();
             self.flushing = false;
             if (write_result) |_| {
-                _ = self.sync_state.written_seq.fetchAdd(batch_records, .release);
-                _ = self.pending_records.fetchSub(batch_records, .acq_rel);
+                self.written_count += batch_records;
+                self.sync_state.written_seq.store(self.written_count, .release);
+                self.pending_count -= batch_records;
+                self.pending_records.store(self.pending_count, .release);
                 self.spare.clearRetainingCapacity();
                 self.spare_records = 0;
                 self.flush_err = null;
             } else |err| {
                 self.flush_err = err;
-                self.flush_err_seq =
-                    self.sync_state.written_seq.load(.monotonic) + batch_records;
+                self.flush_err_seq = self.written_count + batch_records;
                 self.flush_err_gen += 1;
             }
+            const need_wake = self.flush_waiters > 0;
             self.mutex.unlock();
-            self.wakeFlushWaiters();
+            if (need_wake) self.wakeFlushWaiters();
             if (write_result) |_| {} else |err| return err;
             // Loop: our target may need a further batch (records
             // appended while we wrote, if they were in target).
@@ -831,4 +921,17 @@ test "wal: concurrent appenders and flushers keep every record" {
     const res = try Wal.replay(alloc, path, Ctx.apply, &ctx);
     try testing.expectEqual(@as(usize, workers * per_worker), res.applied);
     try testing.expect(!res.truncated_tail);
+}
+
+test "wal: scalar checksum matches simd.hashBytes, formatI64 round-trips" {
+    var buf: [128]u8 = undefined;
+    for (0..buf.len) |i| buf[i] = @truncate(i * 37 + 11);
+    for (0..buf.len + 1) |len| {
+        try testing.expectEqual(simd.hashBytes(buf[0..len]), Wal.checksum(buf[0..len]));
+    }
+    var num_buf: [32]u8 = undefined;
+    for ([_]i64{ 0, 1, 9, 10, 99, 100, 101, 12345, -1, -99, -100, -123456789, std.math.maxInt(i64), std.math.minInt(i64) }) |v| {
+        const text = Wal.formatI64(&num_buf, v);
+        try testing.expectEqual(v, try std.fmt.parseInt(i64, text, 10));
+    }
 }

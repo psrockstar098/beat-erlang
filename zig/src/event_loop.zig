@@ -78,11 +78,18 @@ const Store = kv_mod.Store;
 // often enough to keep p99 down at 20k-100k connections, while one
 // round still sweeps thousands of connections. The per-connection
 // cap of 32 is the fairness guard.
-const max_events = 4096;
-const max_accepts_per_round = 4096;
-const max_conn_visits_per_round = 4096;
+// Pass 6: rounds doubled (4096 -> 8192 visits/events/accepts,
+// 16384 -> 32768 commands). At 100k-500k held connections the
+// per-round fixed costs (epoll_wait, WAL flush barrier, slab
+// clear, accept gate) are paid per sweep; a bigger round halves
+// them per operation and lets one sweep cover more of the held
+// set before replies go out. Per-connection fairness cap (32)
+// is unchanged, so one pipelining client still cannot monopolize.
+const max_events = 8192;
+const max_accepts_per_round = 8192;
+const max_conn_visits_per_round = 8192;
 const max_commands_per_conn_round = 32;
-const max_commands_per_round = 16384;
+const max_commands_per_round = 32768;
 const max_send_per_conn_round = 64 * 1024;
 const max_line_len = 8192;
 /// Backpressure thresholds: pause reads once 64 KiB of replies are
@@ -94,17 +101,22 @@ const read_resume_bytes = 16 * 1024;
 /// Reply slab retained-capacity caps (see reply_slab below): a
 /// freak round must not pin its peak slab for the process life.
 const max_slab_retained_bytes = 512 * 1024;
-const max_slab_retained_segs = 4096;
+const max_slab_retained_segs = 8192; // one seg per visited conn
 const scratch_len = 32 * 1024;
 /// Idle connections hold no heap I/O buffers: drained in/out buffers
 /// go back to this bounded pool and are re-obtained on next use, so
 /// RSS scales with active connections, not held ones. Oversized
 /// buffers (backpressure) are freed instead of pooled.
-const max_pooled_bufs = 4096;
+const max_pooled_bufs = 1024;
 const max_pooled_buf_bytes = 16 * 1024;
 /// Total pooled capacity retained per reactor. Count x per-buffer
 /// caps alone allowed 4096 x 128 KiB = 512 MiB idle retained.
-const max_pooled_bytes = 2 * 1024 * 1024;
+// Pass 6: 2 MiB -> 512 KiB per reactor. The pool only serves
+// partial-line leftovers and WouldBlock spills (complete lines
+// and replies never touch it), so 1024 buffers / 512 KiB is far
+// beyond steady-state need; the old cap let idle retained pool
+// memory reach ~40 B/conn at 200k held across 4 reactors.
+const max_pooled_bytes = 512 * 1024;
 
 const chunk_slots = 4096;
 const no_buf: u32 = std.math.maxInt(u32);
@@ -177,9 +189,15 @@ fn isSlabIdx(idx: u32) bool {
 }
 
 /// One connection's contiguous replies in the per-round slab.
+/// u32 fields (8 bytes, was 16): a round's slab is bounded by
+/// max_commands_per_round replies of at most ~max_line_len each
+/// on the raw path (<= ~256 MiB), far under 4 GiB; replyTarget
+/// refuses to start a segment past the u32 range instead of
+/// truncating. Halving the segment halves the cache footprint
+/// of the sendDirty sweep (8192 segs = 64 KiB, was 128 KiB).
 const ReplySeg = struct {
-    start: usize,
-    len: usize,
+    start: u32,
+    len: u32,
 };
 
 /// One cross-core request: a full protocol line for the owner
@@ -485,6 +503,31 @@ pub const EpollServer = struct {
         // TCP_NODELAY on the listen socket is inherited by accepted
         // sockets on Linux: one setsockopt here instead of per accept.
         sys.setTcpNoDelay(listen_fd);
+        // Pass 6: small SO_RCVBUF/SO_SNDBUF on the listen socket are
+        // likewise inherited by every accepted socket (verified on
+        // Linux: kernel doubles the value, so 16 KiB here = 32 KiB
+        // effective, and setting them disables autotuning). Replies
+        // and requests are tiny and pipeline depth is bounded, so
+        // autotuned buffers (defaults: 128 KiB rcv / up to 2.5 MiB
+        // snd caps) only waste kernel memory and feed tcp_mem
+        // pressure at 500k sockets (1M with the client side) on
+        // hosts where bench/tune.sh sysctls were not applied. One
+        // setsockopt pair at startup, zero per-accept cost. 32 KiB
+        // effective still holds a max-size line/reply (8 KiB) plus
+        // a full 32-command pipeline of replies without WouldBlock
+        // in the common case. Best-effort: failure keeps defaults.
+        posix.setsockopt(
+            listen_fd,
+            posix.SOL.SOCKET,
+            posix.SO.RCVBUF,
+            &std.mem.toBytes(@as(c_int, 16 * 1024)),
+        ) catch {};
+        posix.setsockopt(
+            listen_fd,
+            posix.SOL.SOCKET,
+            posix.SO.SNDBUF,
+            &std.mem.toBytes(@as(c_int, 16 * 1024)),
+        ) catch {};
         const addr = sys.ipv4Any(port);
         try sys.bind(listen_fd, @ptrCast(&addr), @sizeOf(sys.SockaddrIn));
         try sys.listen(listen_fd, 65535);
@@ -765,8 +808,11 @@ pub const EpollServer = struct {
                 return &self.bufs.items[slot.out_idx].?;
             }
         }
+        if (self.reply_slab.items.len > std.math.maxInt(u32)) {
+            return error.ReplySlabTooLarge;
+        }
         try self.reply_segs.append(self.allocator, .{
-            .start = self.reply_slab.items.len,
+            .start = @intCast(self.reply_slab.items.len),
             .len = 0,
         });
         slot.out_idx = slab_bit |
@@ -779,7 +825,7 @@ pub const EpollServer = struct {
         const slot = self.slotPtr(id);
         if (!isSlabIdx(slot.out_idx)) return;
         const seg = &self.reply_segs.items[slot.out_idx & slab_idx_mask];
-        seg.len = self.reply_slab.items.len - seg.start;
+        seg.len = @intCast(self.reply_slab.items.len - seg.start);
     }
 
     /// Append reply bytes via replyTarget. Returns false if the
@@ -1413,6 +1459,20 @@ pub const EpollServer = struct {
         };
     }
 
+    /// markDirty for callers that just appended a reply (execLine):
+    /// pendingOut is known non-zero (or, for an empty executor
+    /// reply, sendDirty's drained path handles the zero case
+    /// identically), so skip the segment lookup per command.
+    fn markDirtyAssumePending(self: *EpollServer, id: u32) void {
+        const slot = self.slotPtr(id);
+        if (slot.fd < 0 or slot.flags.dirty) return;
+        slot.flags.dirty = true;
+        self.dirty.append(self.allocator, makeRef(id, slot.gen)) catch {
+            slot.flags.dirty = false;
+            self.markDead(id);
+        };
+    }
+
     fn updateInterest(self: *EpollServer, id: u32) void {
         const slot = self.slotPtr(id);
         if (slot.fd < 0) return;
@@ -1494,7 +1554,7 @@ pub const EpollServer = struct {
                     return .dead;
                 };
                 self.finalizeReply(id);
-                self.markDirty(id);
+                self.markDirtyAssumePending(id);
                 return .ok;
             };
             self.finalizeReply(id);
@@ -1507,7 +1567,7 @@ pub const EpollServer = struct {
                 self.markDead(id);
                 return .dead;
             }
-            self.markDirty(id);
+            self.markDirtyAssumePending(id);
             return if (outcome == .quit) .quit else .ok;
         }
         // Parse once: routing and execution share the tokenize,
@@ -1562,11 +1622,11 @@ pub const EpollServer = struct {
                 return .dead;
             };
             self.finalizeReply(id);
-            self.markDirty(id);
+            self.markDirtyAssumePending(id);
             return .ok;
         };
         self.finalizeReply(id);
-        self.markDirty(id);
+        self.markDirtyAssumePending(id);
         return if (result == .quit) .quit else .ok;
     }
 
@@ -1806,6 +1866,18 @@ pub const EpollServer = struct {
             }
             const ref = self.ready[self.ready_head & (self.ready.len - 1)];
             self.ready_head += 1;
+            if (self.ready_head < self.ready_tail) {
+                const next_id = refId(
+                    self.ready[self.ready_head & (self.ready.len - 1)],
+                );
+                if (next_id < self.slot_count) {
+                    @prefetch(self.slotPtr(next_id), .{
+                        .rw = .write,
+                        .locality = 3,
+                        .cache = .data,
+                    });
+                }
+            }
             // Stale references (slot closed/recycled since queueing)
             // are skipped; the queued flag belongs to the current
             // incarnation and must not be cleared for them.
@@ -1847,18 +1919,35 @@ pub const EpollServer = struct {
     fn sendDirty(self: *EpollServer) void {
         var i: usize = 0;
         while (i < self.dirty.items.len) : (i += 1) {
+            // Prefetch the next connection's slot while this one's
+            // send syscall runs: dirty order is accept/process
+            // order, effectively random across slot chunks.
+            if (i + 1 < self.dirty.items.len) {
+                const next_id = refId(self.dirty.items[i + 1]);
+                if (next_id < self.slot_count) {
+                    @prefetch(self.slotPtr(next_id), .{
+                        .rw = .write,
+                        .locality = 3,
+                        .cache = .data,
+                    });
+                }
+            }
             const id = self.validRef(self.dirty.items[i]) orelse continue;
             const slot = self.slotPtr(id);
             slot.flags.dirty = false;
 
+            // Resolve the pending slice once; the send loop then
+            // walks it by offset instead of recomputing
+            // pendingOut/pendingSlice (segment + slab lookups)
+            // per send and again after the loop.
+            const data = self.pendingSlice(slot);
             var sent_total: usize = 0;
-            while (self.pendingOut(slot) > 0 and
+            while (sent_total < data.len and
                 sent_total < max_send_per_conn_round)
             {
-                const pending = self.pendingSlice(slot);
-                const chunk = pending[0..@min(
-                    pending.len,
-                    max_send_per_conn_round - sent_total,
+                const chunk = data[sent_total..@min(
+                    data.len,
+                    max_send_per_conn_round,
                 )];
                 const sent = sys.send(slot.fd, chunk, sys.MSG.NOSIGNAL) catch |err| {
                     if (err == error.WouldBlock) break;
@@ -1870,8 +1959,14 @@ pub const EpollServer = struct {
                 sent_total += sent;
             }
             if (slot.fd < 0) continue;
+            const pending = data.len - sent_total;
 
-            if (self.pendingOut(slot) == 0) {
+            // Fast path: fully drained, still registered read-only,
+            // nothing pausing/closing: want_read/want_write already
+            // equal the registered interest, so updateInterest
+            // would only recompute pendingOut and return. Skip it.
+            var interest_stale = true;
+            if (pending == 0) {
                 slot.out_off = 0;
                 if (slot.flags.close_after_send and inFlight(slot) == 0) {
                     self.markDead(id);
@@ -1885,6 +1980,15 @@ pub const EpollServer = struct {
                     self.releaseBuf(slot.out_idx);
                 }
                 slot.out_idx = no_buf;
+                if (slot.flags.interest_read and
+                    !slot.flags.interest_write and
+                    !slot.flags.read_paused and
+                    !slot.flags.close_after_send and
+                    !slot.flags.peer_eof and
+                    !slot.flags.window_blocked)
+                {
+                    interest_stale = false;
+                }
             } else if (isSlabIdx(slot.out_idx)) {
                 // Partial send / WouldBlock / send cap: only the
                 // unsent remainder spills to a pooled buffer, so
@@ -1901,13 +2005,12 @@ pub const EpollServer = struct {
                 slot.out_off = 0;
             }
 
-            if (slot.flags.read_paused and
-                self.pendingOut(slot) < read_resume_bytes)
-            {
+            if (slot.flags.read_paused and pending < read_resume_bytes) {
                 slot.flags.read_paused = false;
                 self.queueReady(id);
+                interest_stale = true;
             }
-            self.updateInterest(id);
+            if (interest_stale) self.updateInterest(id);
         }
         self.dirty.clearRetainingCapacity();
         // Every slab segment has been sent, spilled, or orphaned
