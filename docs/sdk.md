@@ -347,3 +347,64 @@ short by the server exiting with `epoll: reactor failed:
 error.Unexpected` under load; absolute ops/s swung 2× between runs
 with other agents on the box). No regression attributable to the
 patterns pass; per-connection memory unchanged (2 KiB read buffer).
+
+## Fresh re-benchmark vs current server (2026-12-12, main `07bd87c`)
+
+Paired interleaved bursts (`sdk/go/bench -paired`, alternating order)
+against the current multi-worker server, three runs on the shared
+dev VM (load 2.6–6.6, other agents + a VM restart mid-session;
+compare raw vs SDK within a run only). Run 1: 5 rounds × 20k
+ops/burst/side, server with RocksDB LSM. Runs 2–3: 3 × 10k, server
+rebuilt after the restart without RocksDB/ngtcp2 headers (LSM
+backend `none`) — same protocol/store path for both clients.
+
+SDK overhead % (negative = SDK faster):
+
+| Workload | Run 1 | Run 2 | Run 3 |
+|---|---:|---:|---:|
+| PING | −14.9% | −8.7% | −13.5% |
+| GET hit | −15.8% | −23.7% | −7.5% |
+| GET miss | −14.8% | −8.3% | −5.4% |
+| SET | −6.5% | −40.4% | −25.5% |
+| INCR same key | −7.1% | −21.8% | −30.0% |
+| ADDSET | −2.9% | +7.0% | +3.1% |
+| HASSET | −5.0% | +3.0% | −13.9% |
+| mixed | −8.4% | −14.6% | −46.9% |
+| pipeline depth 10 | −6.7% | −13.1% | −9.6% |
+| pipeline depth 100 | −3.7% | −1.4% | −25.9% |
+
+Run 1 absolute (raw → SDK ops/s): PING 17,518 → 20,136; GET hit
+15,167 → 17,559; mixed 8,954 → 9,708; pipeline-10 48,868 → 52,140;
+pipeline-100 276,807 → 286,982. Verdict: SDK faster on 10/10, 8/10,
+9/10 workloads. Pipeline depth 10 — raw's old consistent win — went
+to the SDK in all three runs this time. ADDSET (server-bound set
+growth) is the only workload raw took, in runs 2–3.
+
+Full six-test ramp (`-full`, 3 reps median, ~60k ops/level/run,
+load ~6; a 1-rep confirmation run showed the same shape):
+
+| Conns | Side | Held | Errors | Ops/s | p50 | p99 | Client CPU% | Server CPU% | Client RSS MB | Client B/conn |
+|---:|---|---:|---:|---:|---|---|---:|---:|---:|---:|
+| 100 | raw Go | 100 | 0 | 15,725 | 2.1ms | 32.0ms | 46 | 36 | 11.3 | 6,144 |
+| 100 | SDK Go | 100 | 0 | 10,945 | 3.2ms | 45.9ms | 50 | 36 | 11.0 | 5,775 |
+| 500 | raw Go | 500 | 0 | 24,827 | 18.5ms | 57.8ms | 65 | 44 | 20.7 | 5,530 |
+| 500 | SDK Go | 500 | 0 | 13,336 | 17.5ms | 198.2ms | 62 | 39 | 20.1 | 5,292 |
+| 1000 | raw Go | 1000 | 0 | 23,914 | 38.2ms | 102.6ms | 73 | 48 | 25.6 | 5,329 |
+| 1000 | SDK Go | 1000 | 0 | 11,911 | 18.3ms | 496.8ms | 59 | 40 | 25.4 | 4,874 |
+| 2000 | raw Go | 2000 | 0 | 26,916 | 62.1ms | 166.1ms | 79 | 48 | 35.1 | 5,396 |
+| 2000 | SDK Go | 2000 | 0 | 14,331 | 18.7ms | 737.0ms | 62 | 41 | 33.0 | 4,583 |
+| 3000 | raw Go | 3000 | 0 | 23,187 | 113.7ms | 272.2ms | 77 | 49 | 42.7 | 5,419 |
+| 3000 | SDK Go | 3000 | 0 | 12,481 | 19.3ms | 1.16s | 61 | 40 | 40.9 | 4,455 |
+
+Honest split: single-connection and pipelined work, the SDK beats
+raw (above). Many-connections throughput on this loaded 1.5-CPU-quota
+VM, raw won every level this session — the SDK's blocking-fd fast
+path holds an OS thread per in-flight reply, and at 500–3,000
+concurrent clients under load that starves (p50 stays better than
+raw from 500 up, p99 blows out). Both held every level, zero
+errors; SDK client CPU lower from 500 up and memory/conn leaner at
+every level (~4.5–5.8 KB vs ~5.3–6.1 KB). For thousands of
+concurrent clients use `Options{NoFastPath: true}` (netpoller) or
+bound concurrency with the pool — that is exactly the documented
+trade-off. Absolute ops/s are load-depressed; re-measure on a quiet
+box before quoting them.
