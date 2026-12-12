@@ -169,9 +169,15 @@ fn eql(a: []const u8, b: []const u8) bool {
 }
 
 fn unknown(reply: *Reply, cmd: []const u8) void {
-    reply.add("-ERR unknown command '");
-    reply.add(cmd);
-    reply.add("'\n");
+    // Never reflect raw client bytes: echo only a short printable
+    // token, else a generic error (same rule as the raw path).
+    if (cmd.len <= 64 and validToken(cmd)) {
+        reply.add("-ERR unknown command '");
+        reply.add(cmd);
+        reply.add("'\n");
+    } else {
+        reply.add("-ERR unknown command\n");
+    }
 }
 
 /// Dispatch by command length first: at most 5 eql checks in the

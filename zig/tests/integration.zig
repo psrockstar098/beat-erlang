@@ -414,6 +414,22 @@ fn smokeMain() void {
     c.close();
     stopServer(srv, .TERM);
 
+    // --- 5b. Partial TLS flags fail closed (no plaintext fallback) ---
+    {
+        const partial_cmd = std.fmt.allocPrint(
+            gpa,
+            "timeout 5 {s} --port 5559 --data-dir {s}/partial --tls-cert whatever.crt; echo exit:$?",
+            .{ bin_path, base },
+        ) catch fail("OOM");
+        defer gpa.free(partial_cmd);
+        const partial = runCapture(&.{ "sh", "-c", partial_cmd }, null) catch fail("partial-tls spawn failed");
+        defer gpa.free(partial.stdout);
+        defer gpa.free(partial.stderr);
+        // Must exit non-zero on its own (not via timeout's 124,
+        // which would mean it started serving plaintext).
+        check(std.mem.indexOf(u8, partial.stdout, "exit:2") != null, "partial --tls-cert only: exits 2, no plaintext serving");
+    }
+
     // --- 6. mTLS: cert client works, no-cert client cannot use it ---
     const certs = base ++ "/certs";
     std.Io.Dir.cwd().deleteTree(io, certs) catch {};
@@ -679,7 +695,17 @@ fn multiMain() void {
 const vm_port: u16 = 5577;
 const vm_data = "/tmp/vm-smoke-data";
 
-fn vmStartServer() struct { srv: *Server, client: Client } {
+const VmStarted = struct { srv: *Server, client: Client };
+
+fn vmStartServer() VmStarted {
+    return vmStartServerAdmin(true);
+}
+
+fn vmStartServerAdmin(admin: bool) VmStarted {
+    const extra: []const []const u8 = if (admin)
+        &.{ "--vm", "--vm-admin", "--vm-actors", "8", "--vm-fuel", "200000" }
+    else
+        &.{ "--vm", "--vm-actors", "8", "--vm-fuel", "200000" };
     const srv = startServer(.{
         .port = vm_port,
         .data_dir = vm_data,
@@ -687,7 +713,7 @@ fn vmStartServer() struct { srv: *Server, client: Client } {
         .logname = "vm-smoke",
         .wipe = false,
         .node = false,
-        .extra = &.{ "--vm", "--vm-actors", "8", "--vm-fuel", "200000" },
+        .extra = extra,
     });
     // startServer already proved PING; hand back a fresh connection
     //.
@@ -703,6 +729,19 @@ fn vmCmd(c: *Client, name: []const u8, line: []const u8, want: []const u8) void 
 
 fn vmMain() void {
     std.Io.Dir.cwd().deleteTree(io, vm_data) catch {};
+    // Admin commands are disabled by default (no --vm-admin):
+    // HOTSWAP and SPAWN must be refused, normal commands fine.
+    {
+        var no_admin = vmStartServerAdmin(false);
+        vmCmd(&no_admin.client, "PING without --vm-admin", "PING", "+PONG");
+        vmCmd(&no_admin.client, "HOTSWAP disabled by default", "HOTSWAP", "-ERR admin disabled");
+        vmCmd(&no_admin.client, "SPAWN disabled by default", "SPAWN", "-ERR admin disabled");
+        vmCmd(&no_admin.client, "VERSION still v1", "VERSION", "+VM1");
+        no_admin.client.close();
+        signalServer(no_admin.srv, .KILL);
+        waitServer(no_admin.srv);
+        std.Io.Dir.cwd().deleteTree(io, vm_data) catch {};
+    }
     var started = vmStartServer();
     var proc = started.srv;
     var c = started.client;

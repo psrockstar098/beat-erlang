@@ -51,6 +51,10 @@ two_node_replication() ->
             %% (HASSET is read-only, so polling it is safe).
             ?assertEqual(<<"+OK">>, cmd(B, <<"ADDSET backset mem2">>)),
             ?assertEqual(<<":1">>, poll_hasset(A, <<"backset">>, <<"mem2">>, 5000)),
+            %% Unauthenticated gossip from an unknown sender must
+            %% not write state or trigger a dump (strict mode:
+            %% both nodes configured each other as peers).
+            ok = unauthenticated_gossip_rejected(A),
             ok = gen_tcp:close(A),
             ok = gen_tcp:close(B)
         after
@@ -115,3 +119,43 @@ poll_hasset_loop(Sock, Key, Member, Deadline) ->
                 false -> Reply
             end
     end.
+
+%% Attack the gossip TCP port of node A as an unknown sender:
+%% a kv_op write, a join and a state_req claiming an unknown
+%% identity/port. None may take effect: no key written, and no
+%% members/state dump sent to the claimed gossip port (we listen
+%% there and require silence). Malformed terms (novel atom --
+%% binary_to_term [safe] must reject it -- and a schema-invalid
+%% op claiming the real peer's identity) must not crash node A.
+unauthenticated_gossip_rejected(A) ->
+    ClaimPort = 19998,
+    {ok, Listen} = gen_tcp:listen(ClaimPort, [binary, {packet, 4},
+                                              {active, false},
+                                              {reuseaddr, true}]),
+    {ok, G} = gen_tcp:connect("127.0.0.1", ?PORT_A + 1000,
+                              [binary, {packet, 4}, {active, false}], 5000),
+    Send = fun(Term) -> ok = gen_tcp:send(G, term_to_binary(Term)) end,
+    Send({kv_op, <<"evil-node">>, ClaimPort, {set, <<"evilkey">>, <<"pwned">>}}),
+    Send({join, <<"evil-node">>, ClaimPort - 1000, ClaimPort}),
+    Send({state_req, <<"evil-node">>, ClaimPort}),
+    %% Novel atom: rejected by binary_to_term(..., [safe]) in the
+    %% server VM (this atom exists only in the test VM).
+    Novel = list_to_atom("zz_novel_atom_" ++
+                         integer_to_list(erlang:unique_integer([positive]))),
+    Send({Novel, <<"x">>}),
+    %% Schema-invalid op even claiming peer B's gossip port:
+    %% non-printable key must be dropped by op validation.
+    Send({kv_op, <<"evil-node">>, ?PORT_B + 1000,
+          {set, <<1, 2, 3>>, <<"pwned">>}}),
+    Send({state, <<"evil-node">>, ClaimPort,
+          [{set, <<"evilkey2">>, <<"pwned">>}]}),
+    %% No dump may arrive at the claimed port.
+    ?assertEqual({error, timeout}, gen_tcp:accept(Listen, 700)),
+    ok = gen_tcp:close(G),
+    ok = gen_tcp:close(Listen),
+    timer:sleep(300),
+    ?assertEqual(<<"$-1">>, cmd(A, <<"GET evilkey">>)),
+    ?assertEqual(<<"$-1">>, cmd(A, <<"GET evilkey2">>)),
+    ?assertEqual(<<"+PONG">>, cmd(A, <<"PING">>)),
+    ?assertEqual(<<"$replval">>, cmd(A, <<"GET replkey">>)),
+    ok.

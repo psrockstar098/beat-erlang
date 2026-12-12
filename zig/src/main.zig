@@ -17,7 +17,7 @@
 //!   beat-zig --port <n> --data-dir <path> [--peers host:port,...]
 //!            [--node <name>] [--tls-cert <f> --tls-key <f> --tls-ca <f>]
 //!            [--quic] [--uring] [--no-uring] [--epoll] [--threaded] [--snapshot-secs <n>]
-//!            [--workers <n|auto>]
+//!            [--workers <n|auto>] [--vm [--vm-admin]]
 //!
 //! Workers: --workers 1 is the single-core epoll path (the
 //! documented, measured default). --workers N (2..16) runs N
@@ -93,6 +93,11 @@ const Config = struct {
     workers: usize = 0,
     /// VM Zig mode: actors are WASM instances on zwasm.
     vm: bool = false,
+    /// VM admin commands (HOTSWAP, client SPAWN, guest spawn
+    /// import). Default off: any client that can reach the port
+    /// could otherwise hot-swap the guest module or spawn actors
+    /// up to the pool cap. Only meaningful with --vm.
+    vm_admin: bool = false,
     vm_actors: usize = vm_mod.default_actors,
     vm_fuel: u64 = vm_mod.default_fuel,
     vm_module: ?[]const u8 = null,
@@ -106,7 +111,7 @@ fn usage() void {
         \\               [--node <name>] [--tls-cert <f> --tls-key <f> --tls-ca <f>]
         \\               [--quic] [--uring] [--no-uring] [--epoll] [--threaded] [--snapshot-secs <n>]
         \\               [--workers <n|auto>]  (1 = single-core, 0/auto = CPU count)
-        \\               [--vm [--vm-actors <n>] [--vm-fuel <n>] [--vm-module <file.wasm>]]
+        \\               [--vm [--vm-admin] [--vm-actors <n>] [--vm-fuel <n>] [--vm-module <file.wasm>]]
         \\
     , .{});
 }
@@ -156,6 +161,8 @@ fn parseArgs(allocator: std.mem.Allocator, args: *std.process.Args.Iterator) !Co
             }
         } else if (std.mem.eql(u8, arg, "--vm")) {
             cfg.vm = true;
+        } else if (std.mem.eql(u8, arg, "--vm-admin")) {
+            cfg.vm_admin = true;
         } else if (std.mem.eql(u8, arg, "--vm-actors")) {
             const v = args.next() orelse return error.MissingValue;
             cfg.vm_actors = std.fmt.parseInt(usize, v, 10) catch return error.BadVmActors;
@@ -179,6 +186,20 @@ fn parseArgs(allocator: std.mem.Allocator, args: *std.process.Args.Iterator) !Co
         }
     }
     cfg.peers = try peers.toOwnedSlice(allocator);
+    // Fail closed on partial TLS flags: any --tls-* without all
+    // three is an operator error, never a silent plaintext
+    // fallback (the old selection logic served plaintext when
+    // e.g. only --tls-cert was given).
+    const tls_flags = @as(usize, @intFromBool(cfg.tls_cert != null)) +
+        @as(usize, @intFromBool(cfg.tls_key != null)) +
+        @as(usize, @intFromBool(cfg.tls_ca != null));
+    if (tls_flags != 0 and tls_flags != 3) {
+        std.debug.print(
+            "beat-zig: --tls-cert, --tls-key and --tls-ca must be given together (got {d} of 3); refusing to serve plaintext\n",
+            .{tls_flags},
+        );
+        return error.PartialTlsConfig;
+    }
     return cfg;
 }
 
@@ -316,8 +337,24 @@ pub fn main(init: std.process.Init) !void {
         const res = try wal_mod.Wal.replay(allocator, wal_path, Ctx.apply, &ctx);
         std.debug.print("beat-zig: WAL replay: {d} records applied{s}\n", .{
             res.applied,
-            if (res.truncated_tail) " (torn tail ignored)" else "",
+            if (res.truncated_tail) " (torn tail truncated)" else "",
         });
+        // Repair the tail BEFORE gossip/serving accept writes:
+        // appending after a corrupt tail strands every later
+        // record behind it at the next replay (acknowledged
+        // writes silently lost). Fail closed if the repair
+        // fails rather than serve on an unreplayable WAL.
+        if (res.truncated_tail) {
+            wal.truncate(res.valid_len) catch |err| {
+                std.debug.print("beat-zig: WAL torn-tail truncation to {d} bytes failed: {}\n", .{ res.valid_len, err });
+                return err;
+            };
+        } else if (!res.ends_with_newline) {
+            wal.terminateLastLine() catch |err| {
+                std.debug.print("beat-zig: WAL last-line termination failed: {}\n", .{err});
+                return err;
+            };
+        }
     }
 
     // Supervision. The work-stealing scheduler stays in the library
@@ -415,6 +452,7 @@ pub fn main(init: std.process.Init) !void {
         var vm = vm_mod.Vm.init(allocator, &store, .{
             .actors = cfg.vm_actors,
             .fuel = cfg.vm_fuel,
+            .admin = cfg.vm_admin,
             .module_bytes = module_bytes,
             .module_path = cfg.vm_module,
         }) catch |err| {

@@ -179,29 +179,80 @@ frame(Term) ->
     [<<(byte_size(Bin)):32/unsigned, (erlang:crc32(Bin)):32/unsigned>>, Bin].
 
 %% Replay one shard WAL, applying each intact record with Fun.
-%% Stops silently at a torn/corrupt tail (SIGKILL mid-write):
-%% every complete record before it is intact, the partial last
-%% record was never acknowledged (its reply never left, because
-%% the write precedes the reply).
+%% Stops at a torn/corrupt tail (SIGKILL mid-write): every
+%% complete record before it is intact, the partial last record
+%% was never acknowledged (its reply never left, because the
+%% write precedes the reply). The tail is then TRUNCATED to the
+%% last good offset before the shard opens the file for append --
+%% otherwise new records would land behind unreachable garbage
+%% and be lost on the next replay.
 replay_file(Path, Fun) ->
     case file:read_file(Path) of
-        {ok, Bin} -> replay_records(Bin, Fun);
+        {ok, Bin} ->
+            Good = replay_records(Bin, Fun, 0),
+            case Good < byte_size(Bin) of
+                true -> truncate_wal(Path, Good);
+                false -> ok
+            end;
         {error, enoent} -> ok;
         {error, Reason} -> error({wal_replay_failed, Path, Reason})
     end.
 
-replay_records(<<Len:32/unsigned, Crc:32/unsigned, Rest/binary>>, Fun)
+%% Returns the offset just past the last intact record.
+replay_records(<<Len:32/unsigned, Crc:32/unsigned, Rest/binary>>, Fun, Offset)
   when Len =< ?MAX_RECORD_BYTES, byte_size(Rest) >= Len ->
     <<Bin:Len/binary, Tail/binary>> = Rest,
     case erlang:crc32(Bin) =:= Crc of
         true ->
-            Fun(binary_to_term(Bin)),
-            replay_records(Tail, Fun);
+            %% [safe]: WAL bytes must not mint atoms or smuggle
+            %% funs/pids/refs. Every atom in a legit record
+            %% already exists in the loaded beat_kv module.
+            case (catch binary_to_term(Bin, [safe])) of
+                {'EXIT', _} ->
+                    Offset;
+                Term ->
+                    case valid_wal_term(Term) of
+                        true ->
+                            Fun(Term),
+                            replay_records(Tail, Fun, Offset + 8 + Len);
+                        false ->
+                            Offset
+                    end
+            end;
         false ->
-            ok
+            Offset
     end;
-replay_records(_TornTail, _Fun) ->
-    ok.
+replay_records(_TornTail, _Fun, Offset) ->
+    Offset.
+
+%% Remote ops plus the legacy local {incr, Key, Node, Delta}
+%% record (no longer written; replayed for old data dirs).
+valid_wal_term({incr, Key, NodeId, Delta}) ->
+    beat_kv:valid_token(Key) andalso beat_kv:valid_node_id(NodeId)
+        andalso is_integer(Delta) andalso Delta >= 0
+        andalso Delta =< 9223372036854775807;
+valid_wal_term(Term) ->
+    beat_kv:valid_op(Term).
+
+truncate_wal(Path, Offset) ->
+    case file:open(Path, [read, write, raw, binary]) of
+        {ok, Fd} ->
+            Result = case file:position(Fd, {bof, Offset}) of
+                         {ok, Offset} ->
+                             case file:truncate(Fd) of
+                                 ok -> file:sync(Fd);
+                                 {error, R1} -> {error, R1}
+                             end;
+                         {error, R2} -> {error, R2}
+                     end,
+            ok = file:close(Fd),
+            case Result of
+                ok -> ok;
+                {error, Reason} -> error({wal_truncate_failed, Path, Reason})
+            end;
+        {error, Reason} ->
+            error({wal_truncate_failed, Path, Reason})
+    end.
 
 %% ------------------------------------------------------------------
 %% Mutation computation against overlay + ETS

@@ -411,6 +411,17 @@ pub const File = struct {
     pub fn seekEnd(self: File) !void {
         _ = linux.lseek(self.fd, 0, 2); // SEEK_END
     }
+
+    /// ftruncate to `len` bytes and fsync, so the truncation
+    /// itself is durable before new appends land after it
+    /// (WAL torn-tail recovery).
+    pub fn truncate(self: File, len: u64) !void {
+        const ret = linux.ftruncate(self.fd, @intCast(len));
+        const err = linux.errno(ret);
+        if (err != .SUCCESS) return posix.unexpectedErrno(err);
+        try self.sync();
+        try self.seekEnd();
+    }
 };
 
 /// rename(2). Paths are duplicated to NUL-terminated strings first.

@@ -41,7 +41,8 @@
 -compile({no_auto_import, [get/1]}).
 
 -export([start_link/1, get/1, set/2, del/1, incr/1, addset/2, hasset/2,
-         apply_remote/1, snapshot/0, dump/0, get_node_id/0, node_id/1]).
+         apply_remote/1, snapshot/0, dump/0, get_node_id/0, node_id/1,
+         valid_op/1, valid_token/1, valid_node_id/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -define(TABLE, beat_kv_store).
@@ -84,7 +85,118 @@ addset(Key, Member) -> shard_call(Key, {addset, Key, Member}).
 
 %% Apply an op received from a peer: WAL-log it, but do NOT
 %% re-broadcast (gossip is a full mesh from the origin).
-apply_remote(Op) -> shard_call(element(2, Op), {apply_remote, Op}).
+%% Schema-validated here as well as in beat_gossip (cheap, and a
+%% malformed op must never crash a shard or this coordinator).
+apply_remote(Op) ->
+    case valid_op(Op) of
+        true -> shard_call(element(2, Op), {apply_remote, Op});
+        false -> {error, invalid_op}
+    end.
+
+%% ------------------------------------------------------------------
+%% Remote-op schema validation
+%%
+%% The only ops a peer may apply. Keys/values/members obey the
+%% client protocol's token rule (printable ASCII, 1-256 bytes);
+%% CRDT payloads are bounded so one datagram/frame cannot force
+%% unbounded ETS/WAL growth. The legacy {incr, Key, Node, Delta}
+%% delta op is NOT accepted from the network: it is not
+%% idempotent under re-delivery (counters travel as full maps).
+%% ------------------------------------------------------------------
+
+-define(MAX_I64, 9223372036854775807).
+-define(MAX_COUNTER_ENTRIES, 1024).
+-define(MAX_ORSET_MEMBERS, 4096).
+-define(MAX_TAGS_PER_MEMBER, 1024).
+-define(MAX_ORSET_TAGS, 16384).
+
+valid_op({set, Key, Value}) ->
+    valid_token(Key) andalso valid_token(Value);
+valid_op({del, Key}) ->
+    valid_token(Key);
+valid_op({counter, Key, Map}) ->
+    valid_token(Key) andalso valid_counter(Map);
+valid_op({addset, Key, Member, Tag}) ->
+    valid_token(Key) andalso valid_token(Member) andalso valid_tag(Tag);
+valid_op({orset, Key, Adds, Removes}) ->
+    valid_token(Key) andalso valid_orset(Adds, Removes);
+valid_op(_Other) ->
+    false.
+
+valid_token(T) when is_binary(T), byte_size(T) >= 1, byte_size(T) =< 256 ->
+    valid_bytes(T);
+valid_token(_T) ->
+    false.
+
+%% Node ids are "node-<hex>" locally; accept any printable token.
+valid_node_id(Id) -> valid_token(Id).
+
+valid_bytes(<<>>) -> true;
+valid_bytes(<<B, Rest/binary>>) when B >= 32, B =< 126 ->
+    valid_bytes(Rest);
+valid_bytes(_Bin) -> false.
+
+valid_counter(Map) when is_map(Map), map_size(Map) =< ?MAX_COUNTER_ENTRIES ->
+    maps:fold(fun(NodeId, V, Acc) ->
+                      Acc andalso valid_node_id(NodeId)
+                          andalso is_integer(V) andalso V >= 0
+                          andalso V =< ?MAX_I64
+              end, true, Map);
+valid_counter(_Map) ->
+    false.
+
+valid_orset(Adds, Removes)
+  when is_map(Adds), is_map(Removes),
+       map_size(Adds) =< ?MAX_ORSET_MEMBERS,
+       map_size(Removes) =< ?MAX_ORSET_TAGS ->
+    case maps:fold(fun valid_adds_entry/3, {true, 0}, Adds) of
+        {true, AddTags} ->
+            AddTags + map_size(Removes) =< ?MAX_ORSET_TAGS andalso
+                maps:fold(fun(Tag, V, Acc) ->
+                                  Acc andalso V =:= true andalso valid_tag(Tag)
+                          end, true, Removes);
+        {false, _} ->
+            false
+    end;
+valid_orset(_Adds, _Removes) ->
+    false.
+
+valid_adds_entry(Member, Tags, {Ok, Count}) ->
+    case Ok andalso valid_token(Member) of
+        false -> {false, Count};
+        true ->
+            case valid_tag_list(Tags, ?MAX_TAGS_PER_MEMBER) of
+                {true, N} -> {true, Count + N};
+                false -> {false, Count}
+            end
+    end.
+
+%% Proper-list check with a bound (binary_to_term can produce
+%% improper lists; lists:foreach/2 on one would crash the caller).
+valid_tag_list([], _Left) -> {true, 0};
+valid_tag_list([Tag | Rest], Left) when Left > 0 ->
+    case valid_tag(Tag) of
+        true ->
+            case valid_tag_list(Rest, Left - 1) of
+                {true, N} -> {true, N + 1};
+                false -> false
+            end;
+        false -> false
+    end;
+valid_tag_list(_Other, _Left) -> false.
+
+%% Tag = {NodeId, {WallClockMs, Unique}} (current) or the legacy
+%% {NodeId, UniqueInteger} form.
+valid_tag({NodeId, {Ms, Unique}}) ->
+    valid_node_id(NodeId) andalso valid_i64_nonneg(Ms)
+        andalso valid_i64_nonneg(Unique);
+valid_tag({NodeId, Unique}) ->
+    valid_node_id(NodeId) andalso valid_i64_nonneg(Unique);
+valid_tag(_Tag) ->
+    false.
+
+valid_i64_nonneg(V) ->
+    is_integer(V) andalso V >= 0 andalso V =< ?MAX_I64.
 
 snapshot() -> gen_server:call(?MODULE, snapshot, infinity).
 
@@ -244,14 +356,48 @@ lookup_orset(Key) ->
 load_snapshot(SnapFile) ->
     case file:read_file(SnapFile) of
         {ok, Bin} ->
-            #{kv := Kv, counters := Counters, orsets := OrSets} = binary_to_term(Bin),
-            lists:foreach(fun({K, V}) -> ets:insert(?TABLE, {{kv, K}, V}) end, Kv),
-            lists:foreach(fun({K, M}) -> ets:insert(?TABLE, {{counter, K}, M}) end, Counters),
-            lists:foreach(fun({K, S}) -> ets:insert(?TABLE, {{orset, K}, S}) end, OrSets),
-            ok;
+            %% [safe]: a snapshot file must not mint atoms or
+            %% smuggle funs/pids/refs into the VM. Every atom in a
+            %% legit snapshot (kv/counters/orsets/true) already
+            %% exists in this loaded module.
+            case (catch binary_to_term(Bin, [safe])) of
+                #{kv := Kv, counters := Counters, orsets := OrSets} = Snap
+                  when map_size(Snap) =:= 3 ->
+                    case valid_snapshot(Kv, Counters, OrSets) of
+                        true ->
+                            lists:foreach(fun({K, V}) -> ets:insert(?TABLE, {{kv, K}, V}) end, Kv),
+                            lists:foreach(fun({K, M}) -> ets:insert(?TABLE, {{counter, K}, M}) end, Counters),
+                            lists:foreach(fun({K, S}) -> ets:insert(?TABLE, {{orset, K}, S}) end, OrSets),
+                            ok;
+                        false ->
+                            error({snapshot_load_failed, invalid_snapshot})
+                    end;
+                _ ->
+                    error({snapshot_load_failed, invalid_snapshot})
+            end;
         {error, enoent} -> ok;
         {error, Reason} -> error({snapshot_load_failed, Reason})
     end.
+
+valid_snapshot(Kv, Counters, OrSets) ->
+    valid_entries(Kv, fun({K, V}) -> valid_token(K) andalso valid_token(V);
+                         (_) -> false
+                      end)
+        andalso valid_entries(Counters,
+                              fun({K, M}) -> valid_token(K) andalso valid_counter(M);
+                                 (_) -> false
+                              end)
+        andalso valid_entries(OrSets,
+                              fun({K, {A, R}}) -> valid_token(K) andalso valid_orset(A, R);
+                                 (_) -> false
+                              end).
+
+%% Proper-list check (no size cap: a snapshot legitimately holds
+%% every key) applying Pred to each entry.
+valid_entries([], _Pred) -> true;
+valid_entries([Entry | Rest], Pred) ->
+    Pred(Entry) andalso valid_entries(Rest, Pred);
+valid_entries(_Other, _Pred) -> false.
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").
 
@@ -352,8 +498,65 @@ remote_apply_test() ->
     {ok, _} = start_link(Dir),
     ?assertEqual(ok, apply_remote({set, <<"rk">>, <<"rv">>})),
     ?assertEqual({ok, <<"rv">>}, get(<<"rk">>)),
-    ?assertEqual(ok, apply_remote({incr, <<"rc">>, <<"other-node">>, 5})),
+    ?assertEqual(ok, apply_remote({counter, <<"rc">>, #{<<"other-node">> => 5}})),
     ?assertEqual(6, incr(<<"rc">>)),
+    %% Malformed / legacy-delta ops are dropped, never crash.
+    ?assertEqual({error, invalid_op},
+                 apply_remote({incr, <<"rc">>, <<"other-node">>, 5})),
+    ?assertEqual({error, invalid_op}, apply_remote({set, <<1, 2>>, <<"v">>})),
+    ?assertEqual({error, invalid_op}, apply_remote(not_an_op)),
+    ?assertEqual({ok, <<"rv">>}, get(<<"rk">>)),
+    ok = gen_server:stop(?MODULE),
+    _ = os:cmd("rm -rf " ++ Dir).
+
+valid_op_test() ->
+    ?assert(valid_op({set, <<"k">>, <<"v">>})),
+    ?assert(valid_op({del, <<"k">>})),
+    ?assert(valid_op({counter, <<"c">>, #{<<"node-1">> => 3}})),
+    ?assert(valid_op({addset, <<"s">>, <<"m">>, {<<"node-1">>, {100, 2}}})),
+    ?assert(valid_op({orset, <<"s">>,
+                      #{<<"m">> => [{<<"node-1">>, {100, 2}}]},
+                      #{{<<"node-1">>, {100, 2}} => true}})),
+    ?assertNot(valid_op({set, <<"k">>, binary:copy(<<"x">>, 257)})),
+    ?assertNot(valid_op({set, <<>>, <<"v">>})),
+    ?assertNot(valid_op({set, <<"k">>, <<0>>})),
+    ?assertNot(valid_op({counter, <<"c">>, #{<<"n">> => -1}})),
+    ?assertNot(valid_op({counter, <<"c">>, #{<<"n">> => 9223372036854775808}})),
+    ?assertNot(valid_op({counter, <<"c">>, #{<<"n">> => 1.5}})),
+    ?assertNot(valid_op({orset, <<"s">>, #{<<"m">> => improper_tail}, #{}})),
+    ?assertNot(valid_op({orset, <<"s">>, #{}, #{{<<"n">>, 1} => false}})),
+    ?assertNot(valid_op({addset, <<"s">>, <<"m">>, {<<"n">>, {-1, 2}}})),
+    ?assertNot(valid_op({unknown, <<"k">>})),
+    ?assertNot(valid_op([set, <<"k">>, <<"v">>])).
+
+%% A torn WAL tail (SIGKILL mid-write) must be truncated at
+%% replay: records appended after it on the next run have to
+%% survive the run after that, not sit behind unreachable garbage.
+wal_torn_tail_truncate_test() ->
+    Dir = tmpdir("wal-torn"),
+    {ok, _} = start_link(Dir),
+    ?assertEqual(ok, set(<<"before">>, <<"1">>)),
+    ok = gen_server:stop(?MODULE),
+    %% Append a partial/garbage record to every shard WAL.
+    {ok, Files} = file:list_dir(Dir),
+    lists:foreach(
+      fun(F) ->
+              case filename:extension(F) of
+                  ".log" ->
+                      Path = filename:join(Dir, F),
+                      {ok, Fd} = file:open(Path, [append, raw, binary]),
+                      ok = file:write(Fd, <<1000:32, 42:32, "partial">>),
+                      ok = file:close(Fd);
+                  _ -> ok
+              end
+      end, Files),
+    {ok, _} = start_link(Dir),
+    ?assertEqual({ok, <<"1">>}, get(<<"before">>)),
+    ?assertEqual(ok, set(<<"after">>, <<"2">>)),
+    ok = gen_server:stop(?MODULE),
+    {ok, _} = start_link(Dir),
+    ?assertEqual({ok, <<"1">>}, get(<<"before">>)),
+    ?assertEqual({ok, <<"2">>}, get(<<"after">>)),
     ok = gen_server:stop(?MODULE),
     _ = os:cmd("rm -rf " ++ Dir).
 -endif.

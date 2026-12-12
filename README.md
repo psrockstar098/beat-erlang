@@ -124,6 +124,10 @@ and harness kill-test/failover.
   Zig has none), and hot code upgrades. Zig WAL group commit is SIGKILL-safe
   with a ~2 ms power-loss window.
 - Language bindings (C/C++/Go/Rust) come after the library beats Erlang.
+- Security: the plaintext client port has no auth (trusted network
+  only; mTLS is the authenticated mode), gossip accepts only
+  configured peers, VM HOTSWAP/SPAWN need `--vm-admin`. Threat
+  model, fixed criticals, and accepted risks: `docs/security.md`.
 
 ## Layout
 
@@ -134,6 +138,7 @@ bench/         C++ harness + results/ (README.md = how to run/read)
 docs/concurrency.md    how 200k concurrent connections are achieved
 docs/system-design.md  spec, components, data flow, durability, limits
 docs/vm.md             VM variant detail
+docs/security.md       threat model, fixed criticals, accepted risks
 sdk/c, sdk/go          client SDKs (docs/sdk.md = design)
 ```
 
