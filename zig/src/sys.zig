@@ -295,6 +295,21 @@ pub fn dupeZ(allocator: std.mem.Allocator, text: []const u8) ![:0]u8 {
 /// no syscall. A wake that lands before the waiter actually sleeps
 /// is not lost: the waiter either sees state 0 and acquires, or its
 /// futex WAIT on value 2 returns EAGAIN because the state changed.
+///
+/// ORDERING: the waiter registration and the unlock check form a
+/// store-load pair on both sides (locker: store waiters, load
+/// state; unlocker: store state, load waiters). With monotonic/
+/// release ordering a weakly-ordered target (ARM) can make both
+/// loads read the stale value — locker sees state still locked,
+/// unlocker sees waiters still 0 and skips the wake — and the
+/// waiter sleeps forever. The slow path and unlock therefore use
+/// seq_cst for that pair, which puts both sides in one total
+/// order: either the unlocker's waiters load sees the registration
+/// (and wakes), or the locker's state cmpxchg sees the unlock
+/// (and acquires / futex-waits on a changed value). The fast-path
+/// acquire cmpxchg stays cheap: it only succeeds when the lock is
+/// free, and any waiter it jumps ahead of is still registered, so
+/// this thread's own unlock will wake it.
 pub const Mutex = struct {
     state: std.atomic.Value(u32) = .init(0),
     waiters: std.atomic.Value(u32) = .init(0),
@@ -305,24 +320,29 @@ pub const Mutex = struct {
         // Slow path: register as a waiter first so unlock knows a
         // wake is needed, then sleep on the futex until the state
         // changes. The futex checks the value, so a wake that
-        // arrives before we sleep is not lost.
-        _ = self.waiters.fetchAdd(1, .monotonic);
+        // arrives before we sleep is not lost. seq_cst here pairs
+        // with unlock's seq_cst swap+load (see ORDERING above);
+        // contention is already the slow path, so the fence is
+        // not on any hot path.
+        _ = self.waiters.fetchAdd(1, .seq_cst);
         while (true) {
-            if (self.state.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) {
+            if (self.state.cmpxchgStrong(0, 1, .seq_cst, .seq_cst) == null) {
                 _ = self.waiters.fetchSub(1, .monotonic);
                 return;
             }
-            _ = self.state.cmpxchgStrong(1, 2, .monotonic, .monotonic);
+            _ = self.state.cmpxchgStrong(1, 2, .seq_cst, .seq_cst);
             _ = linux.futex_4arg(@ptrCast(&self.state), .{ .cmd = .WAIT, .private = true }, 2, null);
         }
     }
 
     pub fn unlock(self: *Mutex) void {
-        _ = self.state.swap(0, .release);
+        _ = self.state.swap(0, .seq_cst);
         // Wake only when a slow-path locker is registered. See the
-        // note above: the waiter count, not the previous state, is
-        // what makes skipping the syscall safe.
-        if (self.waiters.load(.monotonic) != 0) {
+        // notes above: the waiter count, not the previous state,
+        // is what makes skipping the syscall safe, and seq_cst on
+        // both the swap and this load is what makes the count
+        // trustworthy on weakly-ordered targets.
+        if (self.waiters.load(.seq_cst) != 0) {
             _ = linux.futex_3arg(@ptrCast(&self.state), .{ .cmd = .WAKE, .private = true }, 1);
         }
     }

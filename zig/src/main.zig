@@ -88,6 +88,7 @@ const Config = struct {
     no_uring: bool = false,
     threaded: bool = false,
     epoll: bool = false,
+    /// Snapshot interval; 0 disables periodic snapshots.
     snapshot_secs: u64 = 300,
     /// 0 = auto (CPU count, capped); 1 = single-core; N = N reactors.
     workers: usize = 0,
@@ -176,6 +177,13 @@ fn parseArgs(allocator: std.mem.Allocator, args: *std.process.Args.Iterator) !Co
         } else if (std.mem.eql(u8, arg, "--snapshot-secs")) {
             const v = args.next() orelse return error.MissingValue;
             cfg.snapshot_secs = std.fmt.parseInt(u64, v, 10) catch return error.BadSnapshotSecs;
+            // 0 = disabled (handled at loop spawn). Reject values
+            // whose secs -> ns conversion would overflow u64: the
+            // old unchecked multiply panicked in Debug and wrapped
+            // to a near-zero interval in ReleaseFast, turning a
+            // huge interval into a snapshot busy-loop.
+            if (cfg.snapshot_secs > std.math.maxInt(u64) / std.time.ns_per_s)
+                return error.BadSnapshotSecs;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             usage();
             std.process.exit(0);
@@ -277,24 +285,28 @@ pub fn main(init: std.process.Init) !void {
     defer if (lsm_opened) |l| l.close();
 
     const cpu_count = std.Thread.getCpuCount() catch 1;
-    // VM mode is a single host thread (zwasm is single-threaded
-    // per process): one store shard, --workers does not apply.
-    const workers = if (cfg.vm)
-        1
-    else if (cfg.workers == 0)
+    const workers = if (cfg.workers == 0)
         @min(cpu_count, max_workers)
     else
         cfg.workers;
-    if (cfg.vm and cfg.workers > 1) {
-        std.debug.print("beat-zig: --vm is single-host-thread; --workers {d} ignored\n", .{cfg.workers});
-    }
-    std.debug.print("beat-zig: workers {d} ({s}, {d} CPUs)\n", .{
+    // VM mode runs one reactor per worker too (serveVm resolves
+    // --workers, else CPU count capped at vm max_workers, else
+    // BEAT_VM_WORKERS), but the store used to get ONE shard for
+    // it — every mixed VM write serialized on that shard's mutex
+    // no matter how many VM workers ran. Give VM mode a fixed
+    // 256 shards (power of two, far above the 32-worker cap, so
+    // the env override is covered too). Non-VM shard count stays
+    // == workers here; decoupling that is the perf lane's change,
+    // reconcile shard_count in one place when it lands.
+    const shard_count: usize = if (cfg.vm) 256 else workers;
+    std.debug.print("beat-zig: workers {d} ({s}, {d} CPUs), store shards {d}\n", .{
         workers,
-        if (workers == 1) "single-core" else "multi-core",
+        if (cfg.vm) "vm" else if (workers == 1) "single-core" else "multi-core",
         cpu_count,
+        shard_count,
     });
 
-    var store = try Store.initShards(allocator, cfg.node, &wal, lsm_opened, workers);
+    var store = try Store.initShards(allocator, cfg.node, &wal, lsm_opened, shard_count);
     defer store.deinit();
 
     // Recovery order: snapshot, then LSM warm-up, then WAL replay
@@ -315,9 +327,14 @@ pub fn main(init: std.process.Init) !void {
             store: *Store,
             fn visit(ctx: *anyopaque, key: []const u8, value: []const u8) !void {
                 const self: *@This() = @ptrCast(@alignCast(ctx));
-                var buf: [kv_mod.max_token_len * 2 + 8]u8 = undefined;
-                const payload = try std.fmt.bufPrint(&buf, "SET {s} {s}", .{ key, value });
-                try self.store.applyPayload(payload);
+                // Direct put, not a re-serialized "SET k v"
+                // payload: the fixed 520B buffer overflowed
+                // (NoSpaceLeft) on any LSM entry whose key+value
+                // exceeded it — reachable via unvalidated load
+                // paths — and the error aborted the whole warm-up,
+                // silently dropping every later entry. Direct
+                // also skips applyPayload's redundant LSM re-put.
+                try self.store.putValueDirect(key, value);
             }
         };
         var ctx = Ctx{ .store = &store };
@@ -374,7 +391,7 @@ pub fn main(init: std.process.Init) !void {
         }
         if (gossip) |g| {
             store.setReplicator(gossip_mod.replicateCallback, g);
-            std.debug.print("beat-zig: gossip on UDP {d} with {d} peer(s)\n", .{ cfg.port + gossip_mod.gossip_port_offset, cfg.peers.len });
+            std.debug.print("beat-zig: gossip on UDP {d} with {d} peer(s)\n", .{ g.gossip_port, cfg.peers.len });
         }
     }
     defer if (gossip) |g| g.stop();
@@ -383,12 +400,25 @@ pub fn main(init: std.process.Init) !void {
     // between saves, canceled at shutdown. (The work-stealing
     // scheduler remains in the library and its tests; background
     // timers are what Io.async/Future is for.)
+    // Skipped entirely when disabled (--snapshot-secs 0: the old
+    // loop slept 0ns and snapshotted in a busy-loop) or when the
+    // SHA-256 digest is unavailable (no OpenSSL: every save would
+    // fail after serializing the whole store, matching the load
+    // skip above). WAL replay covers recovery either way.
+    const snapshots_enabled = cfg.snapshot_secs > 0 and tls_mod.available;
+    if (cfg.snapshot_secs == 0) {
+        std.debug.print("beat-zig: periodic snapshots disabled (--snapshot-secs 0)\n", .{});
+    } else if (!tls_mod.available) {
+        std.debug.print("beat-zig: periodic snapshots skipped (no OpenSSL for digest); WAL replay only\n", .{});
+    }
     const snap_job = try allocator.create(SnapshotJob);
     defer allocator.destroy(snap_job);
     snap_job.* = .{ .store = &store, .path = snap_path };
-    var snap_future = std.Io.async(io, struct {
+    var snap_future: ?std.Io.Future(void) = if (!snapshots_enabled) null else std.Io.async(io, struct {
         fn run(job: *SnapshotJob, secs: u64, task_io: std.Io) void {
             while (true) {
+                // secs was range-checked in parseArgs, so this
+                // multiply cannot overflow u64.
                 std.Io.sleep(
                     task_io,
                     .fromNanoseconds(@intCast(secs * std.time.ns_per_s)),
@@ -420,7 +450,9 @@ pub fn main(init: std.process.Init) !void {
             }
         }
     }.run, .{ snap_job, cfg.snapshot_secs, io });
-    defer _ = snap_future.cancel(io);
+    defer if (snap_future) |*f| {
+        _ = f.cancel(io);
+    };
 
     // QUIC: best effort, never fatal, never takes over from TCP.
     if (cfg.quic) {
@@ -452,6 +484,9 @@ pub fn main(init: std.process.Init) !void {
         var vm = vm_mod.Vm.init(allocator, &store, .{
             .actors = cfg.vm_actors,
             .fuel = cfg.vm_fuel,
+            // --workers applies to VM reactors too (0 = auto CPU
+            // count, BEAT_VM_WORKERS still overrides in serveVm).
+            .workers = cfg.workers,
             .admin = cfg.vm_admin,
             .module_bytes = module_bytes,
             .module_path = cfg.vm_module,

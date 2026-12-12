@@ -13,29 +13,6 @@
 const std = @import("std");
 const testing = std.testing;
 
-/// OOM-safe get-or-insert for owned-string-key maps: reserve
-/// capacity and duplicate the key before inserting, so a failed
-/// allocation never leaves an uninitialized slot in the map.
-/// (Same helper as kv.getOrPutOwned; duplicated here because kv
-/// imports crdt, not the other way around.)
-fn getOrPutOwned(
-    comptime V: type,
-    map: *std.StringHashMap(V),
-    allocator: std.mem.Allocator,
-    key: []const u8,
-    init_value: V,
-) !*V {
-    if (map.getPtr(key)) |existing| return existing;
-    try map.ensureUnusedCapacity(1);
-    const owned_key = try allocator.dupe(u8, key);
-    errdefer allocator.free(owned_key);
-    const gop = map.getOrPutAssumeCapacity(owned_key);
-    std.debug.assert(!gop.found_existing);
-    gop.key_ptr.* = owned_key;
-    gop.value_ptr.* = init_value;
-    return gop.value_ptr;
-}
-
 /// 16-byte small string: up to 15 bytes inline, longer heap-owned.
 /// Members, tags and node ids are short; inlining them removes a
 /// heap allocation (and its slab rounding) per string.

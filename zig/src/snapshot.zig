@@ -65,6 +65,12 @@ pub fn save(store: *Store, path: []const u8) !void {
 }
 
 fn saveWithCap(store: *Store, path: []const u8, cap: usize) !void {
+    // The digest needs OpenSSL. Fail before materializing the
+    // whole body: without this, a no-TLS build serialized the
+    // entire store every snapshot interval only to error at
+    // sha256. (main.zig also skips the snapshot loop entirely
+    // when TLS is unavailable; this guards direct callers.)
+    if (!@import("build_options").have_tls) return error.Sha256Unavailable;
     const allocator = store.allocator;
     var body_aw: std.Io.Writer.Allocating = .init(allocator);
     defer body_aw.deinit();

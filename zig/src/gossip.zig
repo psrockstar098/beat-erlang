@@ -41,7 +41,7 @@
 //! TCP FALLBACK (this VM blocks UDP): the sandbox this code was built on
 //! returns EPERM for *every* UDP sendto — even to 127.0.0.1, even to the
 //! socket's own port (verified 2026-12-11).
-//! So `sendTo` tries UDP first and, on failure, opens a short TCP
+//! So `sendToAddr` tries UDP first and, on failure, opens a short TCP
 //! connection to the peer's gossip port carrying the same datagram
 //! (newline-framed). A TCP listener runs on the same gossip port number
 //! (UDP and TCP can share a port number). On a normal host UDP works and
@@ -68,11 +68,6 @@ pub const Peer = struct {
     status: PeerStatus = .alive,
     last_ack_ms: i64 = 0,
     last_seen_ms: i64 = 0,
-    /// Recent liveness outcomes as a compact bit stack: 1 for every
-    /// message heard from the peer, 0 for every tick it stayed silent
-    /// past the suspect timeout. One bit per sample (std.BitStack)
-    /// instead of a byte/bool history array.
-    ack_history: std.BitStack,
 };
 
 pub const Gossip = struct {
@@ -85,7 +80,7 @@ pub const Gossip = struct {
     /// Peer table in struct-of-arrays layout (std.MultiArrayList):
     /// the failure-detection tick scans only the last_seen/status
     /// columns, and replication scans only status/addr, without
-    /// pulling host strings and ack histories into cache.
+    /// pulling host strings into cache.
     peers: std.MultiArrayList(Peer),
     /// std.Io handle (Threaded in main) for Batch/Group fan-out.
     /// Null in unit tests that do not provide one: sequential sends.
@@ -121,7 +116,11 @@ pub const Gossip = struct {
         peer_specs: []const []const u8,
         io: ?std.Io,
     ) !*Gossip {
-        const gossip_port = tcp_port + gossip_port_offset;
+        // Checked: tcp_port > 64535 would wrap the u16 (panic in
+        // Debug, silently wrong port in ReleaseFast) and gossip
+        // would bind/advertise a port no peer computes.
+        const gossip_port = std.math.add(u16, tcp_port, gossip_port_offset) catch
+            return error.GossipPortOverflow;
         const sock = try sys.socket(posix.AF.INET, posix.SOCK.DGRAM, 0);
         // Disarmed once stop() owns teardown (it closes the sock);
         // leaving it armed would double-close on spawn failure.
@@ -144,15 +143,13 @@ pub const Gossip = struct {
         var cleanup_armed = true;
         errdefer if (cleanup_armed) {
             for (self.peers.items(.host)) |host| self.allocator.free(host);
-            for (self.peers.items(.ack_history)) |*history| history.deinit();
             self.peers.deinit(self.allocator);
             allocator.destroy(self);
         };
         for (peer_specs) |spec| {
-            var peer = try parsePeer(allocator, spec);
+            const peer = try parsePeer(allocator, spec);
             self.peers.append(self.allocator, peer) catch |err| {
                 allocator.free(peer.host);
-                peer.ack_history.deinit();
                 return err;
             };
         }
@@ -248,7 +245,6 @@ pub const Gossip = struct {
         sys.close(self.sock);
         self.tcp_fds.deinit(self.allocator);
         for (self.peers.items(.host)) |host| self.allocator.free(host);
-        for (self.peers.items(.ack_history)) |*history| history.deinit();
         self.peers.deinit(self.allocator);
         self.allocator.destroy(self);
     }
@@ -257,6 +253,11 @@ pub const Gossip = struct {
         const colon = std.mem.lastIndexOfScalar(u8, spec, ':') orelse return error.BadPeerSpec;
         const host = spec[0..colon];
         const tcp_port = std.fmt.parseInt(u16, spec[colon + 1 ..], 10) catch return error.BadPeerSpec;
+        // Same checked offset as start(): a peer spec above 64535
+        // has no representable gossip port; reject the spec
+        // instead of wrapping to a wrong peer address.
+        const gossip_port = std.math.add(u16, tcp_port, gossip_port_offset) catch
+            return error.BadPeerSpec;
         const ip = resolveIpv4(host) orelse return error.BadPeerHost;
         const now = sys.milliNow();
         return .{
@@ -264,19 +265,13 @@ pub const Gossip = struct {
             .tcp_port = tcp_port,
             .addr = .{
                 .family = posix.AF.INET,
-                .port = std.mem.nativeToBig(u16, tcp_port + gossip_port_offset),
+                .port = std.mem.nativeToBig(u16, gossip_port),
                 .addr = ip,
                 .zero = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
             },
             .last_ack_ms = now,
             .last_seen_ms = now,
-            .ack_history = std.BitStack.init(allocator),
         };
-    }
-
-    /// Send one datagram to a peer (best effort; UDP may drop it).
-    fn sendTo(self: *Gossip, peer: *const Peer, data: []const u8) void {
-        self.sendToAddr(&peer.addr, data);
     }
 
     /// Send one datagram to an address: UDP first, TCP fallback when
@@ -323,19 +318,29 @@ pub const Gossip = struct {
         _ = posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
     }
 
+    /// Open a TCP connection to a peer gossip port, registered so
+    /// stop() can shutdown() a connect/send blocked on a dead
+    /// peer. Caller owns the fd and must unregisterFd + close it
+    /// (unregister first, so stop() never shutdown()s a reused fd).
+    fn connectTcp(self: *Gossip, addr: *const sys.SockaddrIn) ?sys.fd_t {
+        const fd = sys.socket(posix.AF.INET, posix.SOCK.STREAM, 0) catch return null;
+        self.registerFd(fd);
+        setTcpTimeouts(fd);
+        sys.connect(fd, @ptrCast(addr), @sizeOf(sys.SockaddrIn)) catch {
+            self.unregisterFd(fd);
+            sys.close(fd);
+            return null;
+        };
+        return fd;
+    }
+
     /// One short TCP connection carrying a single gossip datagram.
     fn sendTcp(self: *Gossip, addr: *const sys.SockaddrIn, data: []const u8) void {
-        const fd = sys.socket(posix.AF.INET, posix.SOCK.STREAM, 0) catch return;
-        // Registered so stop() can shutdown() a connect/send
-        // blocked on a dead peer; unregistered before close so
-        // stop() never shutdown()s a reused fd.
-        self.registerFd(fd);
+        const fd = self.connectTcp(addr) orelse return;
         defer {
             self.unregisterFd(fd);
             sys.close(fd);
         }
-        setTcpTimeouts(fd);
-        sys.connect(fd, @ptrCast(addr), @sizeOf(sys.SockaddrIn)) catch return;
         // sendAll, not a single send: a short write silently
         // truncated the datagram, and flags=0 meant a peer that
         // closed early raised SIGPIPE and killed the whole server
@@ -354,7 +359,12 @@ pub const Gossip = struct {
     /// UDP-then-TCP path, so replication semantics do not change.
     pub fn replicate(self: *Gossip, op_payload: []const u8) void {
         var buf: [2048]u8 = undefined;
-        const msg = std.fmt.bufPrint(&buf, "OP {s} {d} {s}", .{ self.node_id, self.gossip_port, op_payload }) catch return;
+        const msg = std.fmt.bufPrint(&buf, "OP {s} {d} {s}", .{ self.node_id, self.gossip_port, op_payload }) catch {
+            // Legitimate payloads are <= ~800B (256B tokens), so
+            // this means a producer bug; never drop silently.
+            std.debug.print("gossip: replicate payload of {d}B exceeds {d}B buffer; op not replicated\n", .{ op_payload.len, buf.len });
+            return;
+        };
         // Snapshot the (live) peer addresses under the lock, then send
         // outside it: the TCP fallback does a blocking connect, and a
         // dead remote peer must not stall the store while holding it.
@@ -609,7 +619,6 @@ pub const Gossip = struct {
                 if (self.peers.items(.status)[i] != .alive) {
                     self.peers.items(.status)[i] = .alive;
                 }
-                pushAckSample(&self.peers.items(.ack_history)[i], 1);
                 break;
             }
         }
@@ -659,11 +668,45 @@ pub const Gossip = struct {
 
     /// Anti-entropy: send the whole local state to `to` as OP messages.
     /// Messages are collected under each shard's mutex and sent
-    /// after unlocking: sendToAddr can block on a TCP connect
-    /// (fallback), and holding the shard lock across it stalls the
-    /// owning reactor and snapshot save.
+    /// after unlocking: sending can block on TCP, and holding the
+    /// shard lock across it stalls the owning reactor and snapshot
+    /// save. Collection is one shard at a time, so memory is
+    /// O(one shard's messages), never the whole store.
+    ///
+    /// Transport: when UDP is known-blocked, the whole sync rides
+    /// ONE TCP connection (newline-framed, exactly what
+    /// tcpConnLoop reads) instead of a fresh connect per key —
+    /// the old per-key connect made full-state sync O(keys)
+    /// handshakes on UDP-blocked hosts. When UDP works, one
+    /// datagram per message as before; if a send discovers UDP
+    /// just broke, the rest of the sync switches to the batched
+    /// TCP connection.
+    ///
+    /// Oversize entries: the receiving side rejects payloads over
+    /// 1024B (Store.validateReplicatedPayload; legitimate tokens
+    /// are <=256B, so a valid entry never comes close). Entries
+    /// past that — only reachable via unvalidated load paths
+    /// (snapshot/WAL/LSM) — used to vanish silently at a 2048B
+    /// format buffer. They are now counted and logged once per
+    /// sync; sending them would only get them rejected (and an
+    /// overlong line would kill the batched TCP connection).
     fn sendFullState(self: *Gossip, to: *const sys.SockaddrIn) void {
         const store = self.store;
+        // Longest payload the peer will accept (see above).
+        const max_payload = 1024;
+        var skipped_oversize: usize = 0;
+        var tcp_fd: ?sys.fd_t = null;
+        defer if (tcp_fd) |fd| {
+            self.unregisterFd(fd);
+            sys.close(fd);
+        };
+        if (self.udp_blocked.load(.acquire)) {
+            tcp_fd = self.connectTcp(to);
+            if (tcp_fd == null) {
+                std.debug.print("gossip: full-state sync: TCP connect failed; state not sent\n", .{});
+                return;
+            }
+        }
         // One shard at a time; anti-entropy is eventually
         // consistent, so no cross-shard atomicity needed.
         for (store.shards) |*shard| {
@@ -675,37 +718,76 @@ pub const Gossip = struct {
             {
                 shard.mutex.lock();
                 defer shard.mutex.unlock();
-                var buf: [2048]u8 = undefined;
                 var vit = shard.values.iterator();
                 while (vit.next()) |e| {
                     // Skip counter mirrors: counters are sent as INCR below.
                     if (shard.counters.contains(e.key_ptr.*)) continue;
-                    const msg = std.fmt.bufPrint(&buf, "OP {s} {d} SET {s} {s}", .{ self.node_id, self.gossip_port, e.key_ptr.*, e.value_ptr.slice() }) catch continue;
-                    const owned = self.allocator.dupe(u8, msg) catch continue;
-                    msgs.append(self.allocator, owned) catch self.allocator.free(owned);
+                    const payload_len = "SET ".len + e.key_ptr.len + 1 + e.value_ptr.slice().len;
+                    if (payload_len > max_payload) {
+                        skipped_oversize += 1;
+                        continue;
+                    }
+                    const msg = std.fmt.allocPrint(self.allocator, "OP {s} {d} SET {s} {s}", .{ self.node_id, self.gossip_port, e.key_ptr.*, e.value_ptr.slice() }) catch continue;
+                    msgs.append(self.allocator, msg) catch self.allocator.free(msg);
                 }
                 var cit = shard.counters.iterator();
                 while (cit.next()) |e| {
                     var entry_index: usize = 0;
                     while (e.value_ptr.entryAt(entry_index)) |entry| : (entry_index += 1) {
-                        const msg = std.fmt.bufPrint(&buf, "OP {s} {d} INCR {s} {s} {d}", .{ self.node_id, self.gossip_port, e.key_ptr.*, entry.node, entry.value }) catch continue;
-                        const owned = self.allocator.dupe(u8, msg) catch continue;
-                        msgs.append(self.allocator, owned) catch self.allocator.free(owned);
+                        // 20 = max digits of an i64 value.
+                        const payload_len = "INCR ".len + e.key_ptr.len + 1 + entry.node.len + 1 + 20;
+                        if (payload_len > max_payload) {
+                            skipped_oversize += 1;
+                            continue;
+                        }
+                        const msg = std.fmt.allocPrint(self.allocator, "OP {s} {d} INCR {s} {s} {d}", .{ self.node_id, self.gossip_port, e.key_ptr.*, entry.node, entry.value }) catch continue;
+                        msgs.append(self.allocator, msg) catch self.allocator.free(msg);
                     }
                 }
                 var sit = shard.sets.iterator();
                 while (sit.next()) |e| {
                     for (e.value_ptr.adds.items) |*pair| {
-                        {
-                            const msg = std.fmt.bufPrint(&buf, "OP {s} {d} ADDSET {s} {s} {s}", .{ self.node_id, self.gossip_port, e.key_ptr.*, pair.member.slice(), pair.tag.slice() }) catch continue;
-                            const owned = self.allocator.dupe(u8, msg) catch continue;
-                            msgs.append(self.allocator, owned) catch self.allocator.free(owned);
+                        const payload_len = "ADDSET ".len + e.key_ptr.len + 1 + pair.member.slice().len + 1 + pair.tag.slice().len;
+                        if (payload_len > max_payload) {
+                            skipped_oversize += 1;
+                            continue;
                         }
+                        const msg = std.fmt.allocPrint(self.allocator, "OP {s} {d} ADDSET {s} {s} {s}", .{ self.node_id, self.gossip_port, e.key_ptr.*, pair.member.slice(), pair.tag.slice() }) catch continue;
+                        msgs.append(self.allocator, msg) catch self.allocator.free(msg);
                     }
                 }
             }
-            for (msgs.items) |msg| self.sendToAddr(to, msg);
+            // UDP broke mid-sync (first sendToAddr fell back and
+            // set the flag): batch the remaining shards over one
+            // TCP connection instead of one connect per key.
+            if (tcp_fd == null and self.udp_blocked.load(.acquire)) {
+                tcp_fd = self.connectTcp(to);
+            }
+            for (msgs.items) |msg| {
+                if (tcp_fd) |fd| {
+                    sys.sendAll(fd, msg) catch |err| {
+                        std.debug.print("gossip: full-state sync: TCP send failed ({}); sync aborted\n", .{err});
+                        if (skipped_oversize > 0) logSkippedOversize(skipped_oversize);
+                        return;
+                    };
+                    sys.sendAll(fd, "\n") catch |err| {
+                        std.debug.print("gossip: full-state sync: TCP send failed ({}); sync aborted\n", .{err});
+                        if (skipped_oversize > 0) logSkippedOversize(skipped_oversize);
+                        return;
+                    };
+                } else {
+                    self.sendToAddr(to, msg);
+                }
+            }
         }
+        if (skipped_oversize > 0) logSkippedOversize(skipped_oversize);
+    }
+
+    fn logSkippedOversize(count: usize) void {
+        std.debug.print(
+            "gossip: full-state sync skipped {d} oversize entr{s} (payload > 1024B; peer would reject)\n",
+            .{ count, if (count == 1) "y" else "ies" },
+        );
     }
 
     fn tickLoop(self: *Gossip) void {
@@ -714,6 +796,13 @@ pub const Gossip = struct {
         var tick: usize = 0;
         while (self.running.load(.acquire)) {
             sys.sleepNs(1 * std.time.ns_per_s);
+            // Re-check after the sleep: stop() may have started
+            // while we slept. Proceeding would ping/SYNC (and
+            // register fresh outbound TCP fds) after stop()'s
+            // shutdown sweep, so its join of this thread could
+            // hang on a connect to a dead peer — the sweep that
+            // would wake it already ran.
+            if (!self.running.load(.acquire)) break;
             tick += 1;
             const now = sys.milliNow();
             self.mutex.lock();
@@ -722,10 +811,8 @@ pub const Gossip = struct {
                 const silent = now - self.peers.items(.last_seen_ms)[i];
                 if (silent > dead_timeout_ms) {
                     self.peers.items(.status)[i] = .dead;
-                    pushAckSample(&self.peers.items(.ack_history)[i], 0);
                 } else if (silent > suspect_timeout_ms) {
                     self.peers.items(.status)[i] = .suspect;
-                    pushAckSample(&self.peers.items(.ack_history)[i], 0);
                 }
             }
             // Pick the ping / sync targets under the lock, send after
@@ -746,6 +833,10 @@ pub const Gossip = struct {
                 }
             }
             self.mutex.unlock();
+            // Same re-check before sending: failure detection
+            // above is harmless during stop(), new outbound
+            // connections are not (see the post-sleep check).
+            if (!self.running.load(.acquire)) break;
             if (ping_addr) |addr| {
                 var msg_buf: [256]u8 = undefined;
                 const seq = self.seq.fetchAdd(1, .monotonic);
@@ -776,16 +867,6 @@ fn sendSyncTask(self: *Gossip, addr: sys.SockaddrIn) void {
     if (std.fmt.bufPrint(&msg_buf, "SYNC_REQ {s} {d}", .{ self.node_id, self.gossip_port })) |msg| {
         self.sendToAddr(&addr, msg);
     } else |_| {}
-}
-
-/// Record one liveness sample, keeping at most the last ~128 bits.
-fn pushAckSample(history: *std.BitStack, sample: u1) void {
-    if (history.bit_len >= 128) {
-        const allocator = history.bytes.allocator;
-        history.deinit();
-        history.* = std.BitStack.init(allocator);
-    }
-    history.push(sample) catch {};
 }
 
 fn resolveIpv4(host: []const u8) ?u32 {
@@ -870,7 +951,6 @@ test "gossip: old-format OP with irregular spacing applies" {
     defer gossip.tcp_fds.deinit(alloc);
     defer {
         for (gossip.peers.items(.host)) |host| alloc.free(host);
-        for (gossip.peers.items(.ack_history)) |*h| h.deinit();
         gossip.peers.deinit(alloc);
     }
     // The sender (127.0.0.1, gossip port 16558) is a configured
@@ -880,7 +960,6 @@ test "gossip: old-format OP with irregular spacing applies" {
         .host = try alloc.dupe(u8, "127.0.0.1"),
         .tcp_port = 15558,
         .addr = sys.ipv4Loopback(16558),
-        .ack_history = std.BitStack.init(alloc),
     });
     const from = sys.ipv4Loopback(16558);
     gossip.handleMessage("OP  SET k-double v1", &from, false);
@@ -917,7 +996,6 @@ test "gossip: OP/SYNC_REQ/PING from a non-peer are dropped" {
     defer gossip.tcp_fds.deinit(alloc);
     defer {
         for (gossip.peers.items(.host)) |host| alloc.free(host);
-        for (gossip.peers.items(.ack_history)) |*h| h.deinit();
         gossip.peers.deinit(alloc);
     }
     // One configured peer: 127.0.0.1 gossip port 16568.
@@ -925,7 +1003,6 @@ test "gossip: OP/SYNC_REQ/PING from a non-peer are dropped" {
         .host = try alloc.dupe(u8, "127.0.0.1"),
         .tcp_port = 15568,
         .addr = sys.ipv4Loopback(16568),
-        .ack_history = std.BitStack.init(alloc),
     });
 
     // Non-peer: neither its source address nor its advertised
@@ -1032,4 +1109,110 @@ test "gossip: sendTcp delivers a large payload whole" {
     try std.testing.expectEqual(payload.len + 1, ctx.received.items.len);
     try std.testing.expectEqualSlices(u8, payload, ctx.received.items[0..payload.len]);
     try std.testing.expectEqual(@as(u8, '\n'), ctx.received.items[payload.len]);
+}
+
+test "gossip: tcp_port + 1000 overflow is an error, not a wrap" {
+    const alloc = std.testing.allocator;
+    var store = kv_mod.Store.init(alloc, "node-a", null, null);
+    defer store.deinit();
+    // 65000 + 1000 does not fit u16: start and peer parsing must
+    // reject it instead of wrapping to a wrong gossip port.
+    try std.testing.expectError(
+        error.GossipPortOverflow,
+        Gossip.start(alloc, "node-a", &store, 65000, &.{}, null),
+    );
+    try std.testing.expectError(
+        error.BadPeerSpec,
+        Gossip.parsePeer(alloc, "127.0.0.1:65000"),
+    );
+    // Boundary: 64535 + 1000 = 65535 is representable.
+    const peer = try Gossip.parsePeer(alloc, "127.0.0.1:64535");
+    defer alloc.free(peer.host);
+    try std.testing.expectEqual(
+        @as(u16, 65535),
+        std.mem.bigToNative(u16, peer.addr.port),
+    );
+}
+
+test "gossip: full-state sync batches one TCP connection, skips oversize" {
+    // Regression: sendFullState silently dropped entries whose
+    // formatted message exceeded 2048B and, on UDP-blocked hosts,
+    // opened one TCP connection per key. Now the whole sync is
+    // one connection and oversize entries (payload > 1024B, which
+    // the peer's validator rejects) are skipped + logged.
+    const alloc = std.testing.allocator;
+    var store = kv_mod.Store.init(alloc, "node-a", null, null);
+    defer store.deinit();
+    try store.set("sync-k1", "v1");
+    try store.set("sync-k2", "v2");
+    _ = try store.incr("sync-ctr");
+    const tag = try store.addSet("sync-set", "m1");
+    alloc.free(tag);
+    // Oversize value, only reachable via an unvalidated load path.
+    const big: [2000]u8 = @splat('v');
+    try store.putValueDirect("sync-big", &big);
+
+    var gossip = Gossip{
+        .allocator = alloc,
+        .node_id = "node-a",
+        .store = &store,
+        .gossip_port = 16570,
+        .sock = -1,
+        .peers = .empty,
+    };
+    defer gossip.tcp_fds.deinit(alloc);
+    defer gossip.peers.deinit(alloc);
+    gossip.udp_blocked.store(true, .release);
+
+    const listener = try sys.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    defer sys.close(listener);
+    _ = posix.setsockopt(listener, posix.SOL.SOCKET, posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1))) catch {};
+    const addr = sys.ipv4Loopback(16571);
+    try sys.bind(listener, @ptrCast(&addr), @sizeOf(sys.SockaddrIn));
+    try sys.listen(listener, 1);
+
+    const RecvCtx = struct {
+        listener: sys.fd_t,
+        alloc: std.mem.Allocator,
+        received: std.ArrayList(u8) = .empty,
+        failed: bool = false,
+        fn run(ctx: *@This()) void {
+            var from: sys.SockaddrIn = undefined;
+            var from_len: posix.socklen_t = @sizeOf(sys.SockaddrIn);
+            const fd = sys.accept(ctx.listener, @ptrCast(&from), &from_len) catch {
+                ctx.failed = true;
+                return;
+            };
+            defer sys.close(fd);
+            var buf: [8192]u8 = undefined;
+            while (true) {
+                const n = sys.recv(fd, &buf, 0) catch {
+                    ctx.failed = true;
+                    return;
+                };
+                if (n == 0) break;
+                ctx.received.appendSlice(ctx.alloc, buf[0..n]) catch {
+                    ctx.failed = true;
+                    return;
+                };
+            }
+        }
+    };
+    var ctx = RecvCtx{ .listener = listener, .alloc = alloc };
+    defer ctx.received.deinit(alloc);
+    const t = try std.Thread.spawn(.{}, RecvCtx.run, .{&ctx});
+
+    gossip.sendFullState(&addr);
+    t.join();
+
+    try std.testing.expect(!ctx.failed);
+    const text = ctx.received.items;
+    // All four legitimate entries on the single connection...
+    try std.testing.expect(std.mem.indexOf(u8, text, "OP node-a 16570 SET sync-k1 v1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "OP node-a 16570 SET sync-k2 v2\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "OP node-a 16570 INCR sync-ctr node-a 1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "OP node-a 16570 ADDSET sync-set m1 ") != null);
+    // ...and the oversize entry nowhere (not truncated, not sent).
+    try std.testing.expect(std.mem.indexOf(u8, text, "sync-big") == null);
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, text, "\n"));
 }

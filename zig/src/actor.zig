@@ -57,7 +57,19 @@ pub const Actor = struct {
     name: []const u8,
     allocator: std.mem.Allocator,
     mailbox: lockfree.MpmcQueue(Message),
+    /// Written by spawn() after the thread starts, before
+    /// `started` is release-stored; read by join() only after an
+    /// acquire-load of `started`, so the handle read never races
+    /// the write.
     thread: ?std.Thread = null,
+    /// False from registration until spawn() has stored the
+    /// thread handle. The actor is visible in the supervisor
+    /// registry during that window; runLoop waits for this flag
+    /// (so it cannot exit — and notify links / restart — before
+    /// spawn() returns) and join() waits for it (so it cannot
+    /// observe thread == null, return early, and let a caller
+    /// deinit under the running thread).
+    started: std.atomic.Value(bool) = .init(false),
     handler: Handler,
     handler_ctx: *anyopaque,
     on_idle: ?IdleFn = null,
@@ -111,10 +123,23 @@ pub const Actor = struct {
         if (supervisor) |sup| try sup.register(actor);
         errdefer if (supervisor) |sup| sup.unregister(actor);
         actor.thread = try std.Thread.spawn(.{}, runLoop, .{actor});
+        // Release-store after the handle write: join()'s
+        // acquire-load of `started` orders its handle read after
+        // this, and runLoop's gate opens only now.
+        actor.started.store(true, .release);
         return actor;
     }
 
     fn runLoop(self: *Actor) void {
+        // Gate on spawn() finishing (see `started`): exiting
+        // before the handle is stored would let onActorExit /
+        // restart race the spawner. The window is one store, so
+        // a short sleep-poll is fine and cannot deadlock — spawn
+        // stores the flag unconditionally after Thread.spawn
+        // succeeds, and on spawn failure this thread never ran.
+        while (!self.started.load(.acquire)) {
+            sys.sleepNs(100 * std.time.ns_per_us);
+        }
         var reason: ExitReason = .normal;
         loop: while (true) {
             const msg = self.mailbox.tryPop() orelse {
@@ -176,6 +201,14 @@ pub const Actor = struct {
     }
 
     pub fn join(self: *Actor) void {
+        // Wait out the registration window (see `started`): a
+        // join() from another thread that found this actor in the
+        // registry before spawn() stored the handle must not
+        // return early. After the acquire-load succeeds, the
+        // handle write happens-before the read below.
+        while (!self.started.load(.acquire)) {
+            sys.sleepNs(100 * std.time.ns_per_us);
+        }
         if (self.thread) |t| t.join();
     }
 
