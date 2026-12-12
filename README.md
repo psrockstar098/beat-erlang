@@ -99,7 +99,7 @@ cd zig && zig build -j2
 cd apps/erlang && make && make test
 bash run.sh --port 5556 --data-dir /tmp/beat-erl
 
-# Benchmark: all four, 50k/100k/200k
+# Benchmark: all four, 1k/5k/10k/30k/50k/80k/100k/150k/200k/350k
 bash bench/run.sh compare
 ```
 

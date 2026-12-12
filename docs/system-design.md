@@ -159,7 +159,7 @@ zig/src/        Zig implementation (event_loop, kv, wal, vm, gossip, …)
 apps/erlang/    Erlang/OTP implementation
 bench/          C++ harness (bench.cpp), run.sh, tune.sh, results/
 docs/           concurrency.md, system-design.md, vm.md
-.github/        CI: build, unit tests, 50k/100k/200k ramp, 500k attempt
+.github/        CI: build, unit tests, 1k..350k ramp, 500k attempt
 ```
 
 ## Build, run, bench
@@ -176,7 +176,7 @@ cd zig && zig build -j2
 cd apps/erlang && make && make test
 bash run.sh --port 5556 --data-dir /tmp/beat-erl
 
-# Benchmark: all four, 50k/100k/200k, six tests
+# Benchmark: all four, 1k..350k ramp, six tests
 # (scalability, concurrency, load, performance, CPU, memory)
 bash bench/run.sh compare
 ```

@@ -4,6 +4,28 @@ Newest first. Bad runs stay listed; that is the point. Compare numbers
 within one run only — CI runner variance is 20–40% between runs.
 Full JSON/markdown per run: `bench/results/` and CI artifacts.
 
+## 2026-12-12 — full ramp 1k..350k wired (results pending)
+
+Dominic's order: headline ramp is now 1k/5k/10k/30k/50k/80k/
+100k/150k/200k/350k, all four impls, identical parameters
+(measure 2 s/level below 50k, 5 s at 50k+, recorded per level
+as `measure_duration_s`). No 300k/400k level: 350k sits below
+the ~400k-held connect cliff, so held-at-350k is a measured
+result, not a wall attempt. The workflow still hardcodes
+50k/100k/200k (gh token lacks workflow scope); `bench/run.sh`
+rewrites that argument to the full ramp, runs the compare FIRST
+on a fresh kernel (the old 500k-attempt-first order burned
+750 s and polluted the compare's connects), then the 500k
+attempts while the script budget (2100 s; compare capped at
+1500 s) allows. Results JSON/markdown are rewritten after every
+impl (`complete: false` until the last lands), so an OOM/timeout
+kill mid-impl cannot erase finished impls' numbers; a killed
+compare exits 0 so the artifact uploads (upload step has no
+`if: always()` — workflow fix still wanted), while a finished
+compare with a skipped/errored impl still exits nonzero. No
+350k number is claimed until a run artifact shows held/errors
+per impl.
+
 ## 2026-12-12 — VM multi-worker + WAL stripes/shards (run 48964552112, commit `fa08479`)
 
 All four held 50k/100k/200k, 0 errors. Compare within run only

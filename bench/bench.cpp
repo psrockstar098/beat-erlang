@@ -23,7 +23,13 @@
 // What changed: the client is epoll-based with multiple threads
 // (--client-threads, default CPU count), so it stops being the limit.
 // Client and server CPU seconds are reported per level as evidence.
-// Headline ramp starts at 50k connections (50000,100000,200000);
+// Headline ramp (Dominic, 2026-12-12): 1k/5k/10k/30k/50k/80k/
+// 100k/150k/200k/350k. 350k sits below the ~400k-held connect
+// cliff measured on the CI runner, so a held 350k level is a
+// measured result, not a wall attempt. Measure window: 2 s at
+// levels below 50k, --duration (5 s in CI) at 50k and above —
+// identical for every impl, recorded per level as
+// measure_duration_s, so 10 levels x 4 impls fit the CI budget;
 // one source IP caps ~28k ephemeral ports per destination, so the
 // client auto-binds across 127/8 loopback aliases above 20k
 // connections (--source-ips / --source-ip-base to override), which
@@ -1927,6 +1933,11 @@ Json run_ramp(Server& server, const std::vector<long>& levels,
   Json ceiling;
 
   for (long target : levels) {
+    // Shorter measure below 50k (see header): low levels connect
+    // fast and saturate quickly; the full window is spent where
+    // the ceiling actually is. Same schedule for every impl.
+    double level_duration =
+        target < 50000 ? std::min(duration, 2.0) : duration;
     server.reset_max_rss();
     server.poll_rss();
     Json rss_before = server.current_rss_mb();
@@ -1949,9 +1960,10 @@ Json run_ramp(Server& server, const std::vector<long>& levels,
         partitions[i % threads].push_back(client.conns[i].get());
       std::vector<MeasureStats> per_thread(threads);
       double started = now_s();
-      shared.deadline = started + duration;
+      shared.deadline = started + level_duration;
       shared.drain_deadline =
-          shared.deadline + std::min(2.0, std::max(0.25, duration));
+          shared.deadline +
+          std::min(2.0, std::max(0.25, level_duration));
       std::vector<std::thread> workers;
       for (int t = 0; t < threads; ++t)
         workers.emplace_back(measure_worker, partitions[t],
@@ -2065,6 +2077,7 @@ Json run_ramp(Server& server, const std::vector<long>& levels,
 
     Json level = Json::object();
     level.set("target_connections", Json(target));
+    level.set("measure_duration_s", Json(level_duration));
     for (const auto& kv : connect.obj) level.set(kv.first, kv.second);
     double elapsed = measure.get("_elapsed")->as_double();
     double ops_sec = measure.get("_ops_sec_raw")->as_double();
@@ -2724,8 +2737,11 @@ std::vector<std::string> ramp_md_lines(
     level_list += std::to_string(levels[i]);
   }
   std::vector<std::string> lines = {
-      "Ramp levels: " + level_list + "; " + fmt_py(duration) +
-          "s measured per level; workload: " + workload +
+      "Ramp levels: " + level_list + "; measured " +
+          fmt_py(std::min(duration, 2.0)) +
+          "s per level below 50k, " + fmt_py(duration) +
+          "s per level at 50k and above (same schedule for every "
+          "impl); workload: " + workload +
           ". Connections are cumulative: connections opened for one "
           "level stay open for the next. Both impls use identical "
           "parameters and run sequentially.",
@@ -2917,6 +2933,76 @@ int compare_main(const BenchConfig& cfg, const RunOptions& base) {
       {"erlang", "erlang", erlang_port, "", false, false, 2},
   };
   std::vector<std::pair<std::string, Json>> results;
+
+  // Results are rewritten after EVERY impl, not only at the end:
+  // at 350k an impl can OOM or hang on the shared CI box, and if
+  // the harness is killed mid-impl the impls that already finished
+  // must still be on disk for the artifact upload. "complete" is
+  // false until the last impl lands; a partial file says so.
+  auto write_results = [&](bool complete) {
+    Json payload = Json::object();
+    payload.set("timestamp", Json(stamp));
+    payload.set("harness", Json("cpp"));
+    payload.set("pipeline", Json(base.client.pipeline));
+    payload.set("client_threads", Json(base.client.threads()));
+    payload.set("mode", Json(base.ramp.empty() ? "load" : "ramp"));
+    payload.set("connections",
+                base.ramp.empty() ? Json(base.connections) : Json());
+    if (base.ramp.empty()) {
+      payload.set("ramp_levels", Json());
+    } else {
+      Json levels = Json::array();
+      for (long l : base.ramp) levels.arr.push_back(Json(l));
+      payload.set("ramp_levels", levels);
+    }
+    payload.set("duration_s", Json(base.duration));
+    payload.set("duration_per_level_s",
+                base.ramp.empty() ? Json() : Json(base.duration));
+    payload.set("duration_per_level_below_50k_s",
+                base.ramp.empty()
+                    ? Json()
+                    : Json(std::min(base.duration, 2.0)));
+    payload.set("workload", Json(base.workload));
+    payload.set("complete", Json(complete));
+    Json results_json = Json::object();
+    for (const auto& [label, result] : results)
+      results_json.set(label, result);
+    payload.set("results", results_json);
+
+    std::string json_path = results_dir + "/" + stamp + ".json";
+    {
+      std::ofstream f(json_path);
+      f << payload.dump(2) << "\n";
+    }
+    std::vector<std::string> lines = {
+        "# beat-erlang comparison — " + stamp, "",
+        "Harness: C++ (bench/bench.cpp), pipeline " +
+            std::to_string(base.client.pipeline) + ", client threads " +
+            std::to_string(base.client.threads()) + ".",
+        "",
+    };
+    if (!complete) {
+      lines.push_back(
+          "PARTIAL — run still in progress or was killed before "
+          "finishing; impls below are final, missing impls have no "
+          "result. Do not quote as a complete comparison.");
+      lines.push_back("");
+    }
+    std::vector<std::string> body =
+        base.ramp.empty()
+            ? load_md_lines(results, base.connections, base.duration,
+                            base.workload)
+            : ramp_md_lines(results, base.ramp, base.duration,
+                            base.workload);
+    lines.insert(lines.end(), body.begin(), body.end());
+    std::string md_path = results_dir + "/" + stamp + ".md";
+    {
+      std::ofstream f(md_path);
+      for (const std::string& line : lines) f << line << "\n";
+    }
+    return std::make_pair(json_path, md_path);
+  };
+
   for (const Entry& e : entries) {
     // Bench data lives on /tmp (tmpfs): fsync is ~0.0 ms there vs
     // ~12.7 ms median on this VM's workspace disk.
@@ -2985,58 +3071,21 @@ int compare_main(const BenchConfig& cfg, const RunOptions& base) {
                   fmt_json(result.get("errors")).c_str());
     }
     std::fflush(stdout);
+    // Persist finished impls before starting the next one (see
+    // write_results above): a kill during a later impl must not
+    // erase the results already measured.
+    write_results(false);
   }
 
-  Json payload = Json::object();
-  payload.set("timestamp", Json(stamp));
-  payload.set("harness", Json("cpp"));
-  payload.set("pipeline", Json(base.client.pipeline));
-  payload.set("client_threads", Json(base.client.threads()));
-  payload.set("mode", Json(base.ramp.empty() ? "load" : "ramp"));
-  payload.set("connections",
-              base.ramp.empty() ? Json(base.connections) : Json());
-  if (base.ramp.empty()) {
-    payload.set("ramp_levels", Json());
-  } else {
-    Json levels = Json::array();
-    for (long l : base.ramp) levels.arr.push_back(Json(l));
-    payload.set("ramp_levels", levels);
-  }
-  payload.set("duration_s", Json(base.duration));
-  payload.set("duration_per_level_s",
-              base.ramp.empty() ? Json() : Json(base.duration));
-  payload.set("workload", Json(base.workload));
-  Json results_json = Json::object();
-  for (const auto& [label, result] : results)
-    results_json.set(label, result);
-  payload.set("results", results_json);
-
-  std::string json_path = results_dir + "/" + stamp + ".json";
+  auto [json_path, md_path] = write_results(true);
   {
-    std::ofstream f(json_path);
-    f << payload.dump(2) << "\n";
+    std::ifstream f(md_path);
+    std::string line;
+    std::printf("\n");
+    while (std::getline(f, line)) std::printf("%s\n", line.c_str());
   }
-  std::vector<std::string> lines = {
-      "# beat-erlang comparison — " + stamp, "",
-      "Harness: C++ (bench/bench.cpp), pipeline " +
-          std::to_string(base.client.pipeline) + ", client threads " +
-          std::to_string(base.client.threads()) + ".",
-      "",
-  };
-  std::vector<std::string> body =
-      base.ramp.empty()
-          ? load_md_lines(results, base.connections, base.duration,
-                          base.workload)
-          : ramp_md_lines(results, base.ramp, base.duration, base.workload);
-  lines.insert(lines.end(), body.begin(), body.end());
-  std::string md_path = results_dir + "/" + stamp + ".md";
-  {
-    std::ofstream f(md_path);
-    for (const std::string& line : lines) f << line << "\n";
-  }
-  std::printf("\n");
-  for (const std::string& line : lines) std::printf("%s\n", line.c_str());
-  std::printf("\nWrote %s\nWrote %s\n", json_path.c_str(), md_path.c_str());
+  std::printf("\nWrote %s\nWrote %s\n", json_path.c_str(),
+              md_path.c_str());
 
   // A skipped/errored implementation is not a successful comparison.
   for (const auto& [_, result] : results) {
@@ -3330,11 +3379,12 @@ int main(int argc, char** argv) {
   }
 
   if (subcommand == "compare") {
-    // Headline ramp starts at 50k connections (Dominic's order: no
-    // more 1k-connection benchmarks). Explicit --ramp/--connections
-    // still work for local harness checks.
+    // Headline ramp: 1k..350k (Dominic, 2026-12-12; supersedes
+    // the earlier 50k-minimum rule for this test). Explicit
+    // --ramp/--connections still work for local harness checks.
     if (!args.has("ramp") && !args.has("connections"))
-      o.ramp = {50000, 100000, 200000};
+      o.ramp = {1000,  5000,  10000, 30000, 50000,
+                  80000, 100000, 150000, 200000, 350000};
     if (!args.has("duration")) o.duration = 5;
     long max_target = o.connections;
     for (long level : o.ramp) max_target = std::max(max_target, level);
