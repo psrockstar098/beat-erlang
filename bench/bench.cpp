@@ -1538,142 +1538,210 @@ struct RampClient {
     int ep = ::epoll_create1(0);
 
     if (target > 200000) {
-      // Sliding-window connect, no batch barrier. Measured
-      // 2026-12-12: cumulative ramp connects in ~1.6 s up to
-      // 200k held, then the 350k level took 786.8 s with 0
-      // errors under batch barriers (run 48969891844) and
-      // 585-814 s sliding with stop-on-first-timeout (run
-      // 48972877041: held 331942/345274/292551, aborted by
-      // 14-513 connect timeouts while tens of thousands short).
-      // Dropped SYNs at this socket count are kernel noise, not
-      // a server ceiling: timeouts/refusals are recorded as
-      // connect errors AND replaced with fresh attempts, bounded
-      // by an attempts cap (+10%), a 120 s no-progress stop, and
-      // a 600 s level cap — so a genuinely refusing server still
-      // terminates with held/errors/limiting factor recorded.
-      // Client-side errors (fd limit) and server death stop
-      // issuing immediately, as in the batch path. Held is held:
-      // a level that reaches target after retries is fully held
-      // with its connect errors shown in the level row. Same for
-      // every impl; levels <= 200k keep the historical batches.
-      // Window 500, not 5000: loopback txqueuelen is 1000 and
-      // would not tune up (STATUS iteration 2); a 5000-SYN burst
-      // overflows it, most SYNs drop, and completion paces at
-      // window/retransmit-latency (~273/s measured, 548-555 s
-      // for the 350k level with 0 errors, run 48976335568).
-      // 500 in flight fits the queue; refill-on-completion
-      // keeps the SYN rate at the completion rate.
-      const long kWindow = 500;
+      // Parallel sliding-window connect, no batch barrier.
+      // Measured 2026-12-12 across runs 48969891844 /
+      // 48972877041 / 48976335568 / 48979832299: cumulative ramp
+      // connects in ~2 s per level up to 200k held, then the
+      // 350k level completes at only ~250 connects/s however it
+      // is issued single-threaded (batch barrier 786.8 s,
+      // window 5000 548-814 s, window 500 hit the 600 s level
+      // cap at 346500-348500 held, 0 errors) — while a fresh
+      // connect-only attempt reached 400k held in ~15 s. The
+      // single connect thread is the suspect bottleneck (socket/
+      // bind/connect/epoll syscalls against 200k+ existing
+      // sockets), so issuing is parallelised across the client
+      // threads, same count as measure. If the server accept
+      // path is the real limit this changes nothing and the
+      // level cap still records held/errors exactly.
+      //
+      // Semantics: 500 in flight per thread, 60 s per-connect
+      // deadline; timeouts/refusals recorded as connect errors
+      // AND replaced (bounded: +10% attempts cap, 120 s
+      // no-progress stop, 600 s level cap); client-side errors
+      // and server death stop issuing. A level reaching target
+      // after retries is fully held with its connect errors
+      // shown. Same for every impl; levels <= 200k keep the
+      // historical single-thread batches.
+      const long kWindowPerThread = 500;
       const double kConnectDeadlineS = 60.0;
       const long kAttemptsCap =
           (target - held_before) +
           std::max(1000L, (target - held_before) / 10);
-      std::map<int, double> pending;  // fd -> deadline
-      bool stop_issuing = false;
-      double last_progress_at = started;
-      while (held() < target) {
+      const int nthreads = std::max(1, opts.threads());
+      std::atomic<long> slots_claimed{held_before};
+      std::atomic<long> held_count{held_before};
+      std::atomic<long> attempted_total{0};
+      std::atomic<long> added_total{0};
+      std::atomic<bool> stop_all{false};
+      std::atomic<bool> server_dead{false};
+      std::atomic<double> last_progress_at{started};
+      std::mutex shared_mu;
+      ErrorCounts shared_errors;
+
+      auto record_error = [&](const std::string& side,
+                              const std::string& cat) {
+        std::lock_guard<std::mutex> lock(shared_mu);
+        shared_errors.add(side, cat);
+        if (side == "client") stop_all = true;
+      };
+      auto accept_fd = [&](int fd) {
+        set_nodelay(fd);
+        auto conn = std::make_unique<Conn>();
+        conn->fd = fd;
+        {
+          std::lock_guard<std::mutex> lock(shared_mu);
+          conn->worker_id = next_worker_id++;
+          conns.push_back(std::move(conn));
+        }
+        held_count += 1;
+        added_total += 1;
+        last_progress_at = now_s();
+      };
+
+      auto worker = [&]() {
+        int ep = ::epoll_create1(0);
+        std::map<int, double> pending;  // fd -> deadline
+        while (!stop_all.load()) {
+          // Refill window.
+          while (!stop_all.load() &&
+                 (long)pending.size() < kWindowPerThread &&
+                 held_count.load() < target) {
+            if (attempted_total.load() >= kAttemptsCap) {
+              stop_all = true;
+              break;
+            }
+            long claim = slots_claimed.fetch_add(1);
+            if (claim >= target) {
+              slots_claimed -= 1;
+              break;
+            }
+            attempted_total += 1;
+            long attempt_idx;
+            {
+              std::lock_guard<std::mutex> lock(shared_mu);
+              attempt_idx = attempt_index++;
+            }
+            int err = 0;
+            int fd = make_client_socket(opts, attempt_idx, err);
+            if (fd < 0) {
+              slots_claimed -= 1;
+              auto [side, cat] = classify_error(
+                  err, "connect", !server_dead.load());
+              record_error(side, cat);
+              break;
+            }
+            sockaddr_in addr = server_addr(opts.port);
+            int r = ::connect(fd, (sockaddr*)&addr, sizeof(addr));
+            if (r == 0) {
+              accept_fd(fd);
+            } else if (errno == EINPROGRESS || errno == EALREADY ||
+                       errno == EWOULDBLOCK) {
+              pending[fd] = now_s() + kConnectDeadlineS;
+              epoll_event ev{};
+              ev.events = EPOLLOUT;
+              ev.data.fd = fd;
+              ::epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev);
+            } else {
+              auto [side, cat] = classify_error(
+                  errno, "connect", !server_dead.load());
+              ::close(fd);
+              slots_claimed -= 1;
+              record_error(side, cat);
+            }
+          }
+          if (held_count.load() >= target) break;
+          if (pending.empty()) {
+            if (stop_all.load()) break;
+            // All slots claimed by other threads; wait briefly.
+            sleep_s(0.05);
+            continue;
+          }
+          std::vector<epoll_event> events(1024);
+          int n = ::epoll_wait(ep, events.data(),
+                               (int)events.size(), 100);
+          for (int i = 0; i < n; ++i) {
+            int fd = events[i].data.fd;
+            if (!pending.count(fd)) continue;
+            pending.erase(fd);
+            ::epoll_ctl(ep, EPOLL_CTL_DEL, fd, nullptr);
+            int err = 0;
+            socklen_t len = sizeof(err);
+            ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len);
+            if (err == 0) {
+              accept_fd(fd);
+            } else {
+              auto [side, cat] = classify_error(
+                  err, "connect", !server_dead.load());
+              ::close(fd);
+              slots_claimed -= 1;
+              record_error(side, cat);
+            }
+          }
+          double now = now_s();
+          for (auto it = pending.begin(); it != pending.end();) {
+            if (now < it->second) {
+              ++it;
+              continue;
+            }
+            auto [side, cat] = classify_error(
+                0, "connect", !server_dead.load(),
+                /*timeout=*/!server_dead.load());
+            ::epoll_ctl(ep, EPOLL_CTL_DEL, it->first, nullptr);
+            ::close(it->first);
+            it = pending.erase(it);
+            slots_claimed -= 1;
+            record_error(side, cat);
+          }
+        }
+        for (auto& kv : pending) ::close(kv.first);
+        ::close(ep);
+      };
+
+      std::vector<std::thread> workers;
+      for (int t = 0; t < nthreads; ++t) workers.emplace_back(worker);
+      // Monitor: server death, RSS, progress, caps. Server::
+      // alive()/poll_rss() are not thread-safe, so only this
+      // thread calls them.
+      while (held_count.load() < target && !stop_all.load()) {
         if (!server.alive()) {
-          long remaining = target - held();
-          errors.add("server", "server_process_exited", remaining);
-          not_attempted += remaining;
-          for (auto& kv : pending) ::close(kv.first);
-          pending.clear();
+          server_dead = true;
+          stop_all = true;
           break;
         }
-        while (!stop_issuing && (long)pending.size() < kWindow &&
-               held() + (long)pending.size() < target) {
-          ++attempted;
-          int err = 0;
-          int fd = make_client_socket(opts, attempt_index++, err);
-          if (fd < 0) {
-            auto [side, cat] =
-                classify_error(err, "connect", server.alive());
-            errors.add(side, cat);
-            if (side == "client") stop_issuing = true;
-            break;
-          }
-          sockaddr_in addr = server_addr(opts.port);
-          int r = ::connect(fd, (sockaddr*)&addr, sizeof(addr));
-          if (r == 0) {
-            accept_connected(fd);
-            ++added;
-            last_progress_at = now_s();
-          } else if (errno == EINPROGRESS || errno == EALREADY ||
-                     errno == EWOULDBLOCK) {
-            pending[fd] = now_s() + kConnectDeadlineS;
-            epoll_event ev{};
-            ev.events = EPOLLOUT;
-            ev.data.fd = fd;
-            ::epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev);
-          } else {
-            auto [side, cat] =
-                classify_error(errno, "connect", server.alive());
-            errors.add(side, cat);
-            ::close(fd);
-            if (side == "client") stop_issuing = true;
-          }
-        }
-        if (attempted >= kAttemptsCap) stop_issuing = true;
-        if (pending.empty()) break;
         double now = now_s();
         if (now - last_rss_poll >= 0.25) {
           server.poll_rss();
           last_rss_poll = now;
         }
-        std::vector<epoll_event> events(1024);
-        int n = ::epoll_wait(ep, events.data(), (int)events.size(),
-                             250);
-        for (int i = 0; i < n; ++i) {
-          int fd = events[i].data.fd;
-          if (!pending.count(fd)) continue;
-          pending.erase(fd);
-          ::epoll_ctl(ep, EPOLL_CTL_DEL, fd, nullptr);
-          int err = 0;
-          socklen_t len = sizeof(err);
-          ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len);
-          if (err == 0) {
-            accept_connected(fd);
-            ++added;
-            last_progress_at = now_s();
-          } else {
-            auto [side, cat] =
-                classify_error(err, "connect", server.alive());
-            errors.add(side, cat);
-            ::close(fd);
-            if (side == "client") stop_issuing = true;
-          }
-        }
-        // Expire connects past their individual deadline.
-        now = now_s();
-        for (auto it = pending.begin(); it != pending.end();) {
-          if (now < it->second) {
-            ++it;
-            continue;
-          }
-          auto [side, cat] = classify_error(
-              0, "connect", server.alive(),
-              /*timeout=*/server.alive());
-          errors.add(side, cat);
-          ::epoll_ctl(ep, EPOLL_CTL_DEL, it->first, nullptr);
-          ::close(it->first);
-          it = pending.erase(it);
-          // Timeout recorded above; a replacement attempt is
-          // issued by the refill loop (bounded by attempts cap).
-        }
-        if (held() / 25000 > last_progress_mark) {
-          last_progress_mark = held() / 25000;
+        if (held_count.load() / 25000 > last_progress_mark) {
+          last_progress_mark = held_count.load() / 25000;
           std::fprintf(stderr,
                        "connect progress: held %ld / %ld at %.1fs\n",
-                       held(), target, now_s() - started);
+                       held_count.load(), target, now - started);
           std::fflush(stderr);
         }
-        if (now_s() - last_progress_at > 120.0 ||
-            now_s() - started > 600.0)
-          stop_issuing = true;
-        if (stop_issuing && pending.empty()) break;
+        if (now - last_progress_at.load() > 120.0 ||
+            now - started > 600.0)
+          stop_all = true;
+        sleep_s(0.05);
       }
-      if (held() < target && errors.total)
+      for (auto& w : workers) w.join();
+
+      attempted = attempted_total.load();
+      added = added_total.load();
+      errors = shared_errors;
+      if (server_dead.load() && held() < target) {
+        long remaining = target - held();
+        errors.add("server", "server_process_exited", remaining);
+        not_attempted += remaining;
+      } else if (held() < target) {
         not_attempted += target - held();
+        if (errors.total == 0) {
+          // Level/no-progress cap hit with no connect errors:
+          // say so instead of limiting_factor "none".
+          errors.add("ambiguous", "connect_level_cap", 1);
+        }
+      }
       ::close(ep);
       server.poll_rss();
       Json j = Json::object();
@@ -1684,6 +1752,7 @@ struct RampClient {
       j.set("not_attempted", Json(not_attempted));
       j.set("connect_errors", errors.as_dict());
       j.set("connect_s", Json(round_to(now_s() - started, 3)));
+      j.set("connect_threads", Json(nthreads));
       return j;
     }
 

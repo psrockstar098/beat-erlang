@@ -69,7 +69,19 @@ zig-single and zig-multi both held EVERY level 1k..350k with
 Erlang still have no full-ramp result. Suspect: 5000-SYN burst
 overflows loopback txqueuelen 1000 (would not tune up),
 dropped SYNs pace completion at window/retransmit-latency.
-Fix: sliding window 5000 -> 500. Results pending the next run.
+Fix: sliding window 5000 -> 500.
+
+Fourth run (48979832299, commit `fd3a3ed`, partial): window
+500 was worse — single held 348,500 and multi 346,500 at the
+350k target, 0 errors, both stopped by the 600 s level cap at
+~250 connects/s; cap killed the run during zig-vm again.
+Connect completion rate is ~250/s above 200k held however it
+is issued single-threaded, vs ~26k/s fresh connect-only. Fix:
+parallel connect issuing across the client threads (500 in
+flight each, slot-claim accounting, monitor thread owns
+server alive/RSS checks), plus a connect_level_cap error
+marker so a capped level no longer reports limiting factor
+"none". Results pending the next run.
 
 ## 2026-12-12 — VM multi-worker + WAL stripes/shards (run 48964552112, commit `fa08479`)
 
