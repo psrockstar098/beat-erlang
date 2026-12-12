@@ -15,25 +15,25 @@ protocol (`PING`, `SET`/`GET`/`DEL`, `INCR`, `ADDSET`/`HASSET`, `CRASH`,
 `QUIT`) and have supervision, WAL + snapshots, and gossip replication.
 Numbers are published as measured, including where Zig loses.
 
-## Latest results — CI ramp, 2026-12-11
+## Latest results — CI ramp, 2026-12-12
 
-Run [48862388992](https://github.com/psrockstar098/beat-erlang/actions/runs/48862388992),
-commit `a5b9e44` (pass-5 optimization). This runner was slower than the
-previous one for everyone — compare within this run only. C++ harness, mixed workload, pipeline 1, 5 s per level,
+Run [48908593365](https://github.com/psrockstar098/beat-erlang/actions/runs/48908593365),
+commit `1b06139` (pass-6 optimization + security fixes). Runner
+variance is large — compare within this run only. C++ harness, mixed workload, pipeline 1, 5 s per level,
 connections cumulative, same parameters for all, 4 vCPU runner shared by
 client and server. CPU 100% = one core. Full data: `bench/results/`.
 
 | Target | Zig single | Zig multi | Zig VM | Erlang |
 |---:|---|---|---|---|
-| 50k | 61,093 ops/s, held 50k | 95,947 ops/s, held 50k | 42,095 ops/s, held 50k | 69,484 ops/s, held 50k |
-| 100k | 63,352 ops/s, held 100k | 95,964 ops/s, held 100k | 46,282 ops/s, held 100k | 69,459 ops/s, held 100k |
-| 200k | 58,686 ops/s, held 200k | 93,509 ops/s, held 200k | 42,649 ops/s, held 200k | 45,393 ops/s, held 200k |
+| 50k | 92,960 ops/s, held 50k | 137,460 ops/s, held 50k | 41,716 ops/s, held 50k | 84,466 ops/s, held 50k |
+| 100k | 94,624 ops/s, held 100k | 135,292 ops/s, held 100k | 47,916 ops/s, held 100k | 81,654 ops/s, held 100k |
+| 200k | 94,983 ops/s, held 200k | 134,207 ops/s, held 200k | 41,352 ops/s, held 200k | 75,672 ops/s, held 200k |
 
 | Target | Single RSS / CPU / B-per-conn | Multi RSS / CPU / B-per-conn | VM RSS / CPU / B-per-conn | Erlang RSS / CPU / B-per-conn |
 |---:|---|---|---|---|
-| 50k | 35.9 MB / 81% / 635 | 42.5 MB / 147% / 751 | 45.0 MB / 88% / 621 | 829.7 MB / 201% / 15,395 |
-| 100k | 65.2 MB / 93% / 549 | 77.2 MB / 150% / 742 | 54.9 MB / 98% / 381 | 1,482.8 MB / 217% / 14,550 |
-| 200k | 79.2 MB / 95% / 386 | 102.7 MB / 156% / 486 | 85.7 MB / 97% / 369 | 1,782.3 MB / 218% / 7,760 |
+| 50k | 44.3 MB / 79% / 734 | 43.8 MB / 147% / 782 | 45.3 MB / 88% / 619 | 932.0 MB / 215% / 17,555 |
+| 100k | 74.3 MB / 88% / 719 | 78.9 MB / 149% / 758 | 55.3 MB / 99% / 381 | 1,568.6 MB / 234% / 15,485 |
+| 200k | 111.9 MB / 99% / 474 | 137.6 MB / 157% / 687 | 82.6 MB / 96% / 338 | 1,892.4 MB / 234% / 8,902 |
 
 **All four held every level, 0 errors everywhere.** Erlang now genuinely
 holds 50k/100k/200k — earlier runs stuck at ~489 held were a connect-path
@@ -49,23 +49,22 @@ The six tests, same run as above:
    50k, then 100k, then 200k held, 0 errors. Nobody fell.
 2. **Concurrency** — many connections at the same time. All four held the
    full 200,000. (Erlang was stuck at 489 before its fix.)
-3. **Load** — work done per second. At 200k: Zig multi 93,509 ops/s,
-   Zig single 58,686, Erlang 45,393, Zig VM 42,649. (50k/100k in the
+3. **Load** — work done per second. At 200k: Zig multi 134,207 ops/s,
+   Zig single 94,983, Erlang 75,672, Zig VM 41,352. (50k/100k in the
    table above — multi leads at every level.)
 4. **Performance** — how fast replies come back. p99 means the slowest 1%
-   of replies. At 200k: multi ~2.1 s, single ~3.2 s, VM ~4.4 s,
-   Erlang ~5.9 s. Multi answers fastest under load. (At pipeline 1 most
+   of replies. At 200k: multi ~1.7 s, single ~2.4 s, VM ~4.7 s,
+   Erlang ~5.5 s. Multi answers fastest under load. (At pipeline 1 most
    of this wait is queueing: held ÷ ops/s.)
-5. **CPU** at 200k (100% = one core): single 95% and VM 97% — one core
-   nearly full. Multi 156% spread over cores, Erlang 218% — most CPU,
+5. **CPU** at 200k (100% = one core): single 99% and VM 96% — one core
+   nearly full. Multi 157% spread over cores, Erlang 234% — most CPU,
    fewer ops.
-6. **Memory** at 200k: single 79.2 MB (lightest — was 960 MB before pass 5 made epoll
-   the default single path), VM 85.7 MB, multi 102.7 MB,
-   Erlang 1,782.3 MB (heaviest, ~17× multi).
+6. **Memory** at 200k: VM 82.6 MB (lightest), single 111.9 MB,
+   multi 137.6 MB, Erlang 1,892.4 MB (heaviest, ~14× multi).
 
-Verdict: Zig multi wins load, speed, and memory — ~2.1× Erlang's
-throughput at 200k at ~1/17 the memory. Even single-core Zig beats Erlang
-on both. VM is slowest but lean per connection (369 B) and buys
+Verdict: Zig multi wins load, speed, and memory — ~1.8× Erlang's
+throughput at 200k at ~1/14 the memory. Even single-core Zig beats Erlang
+on both. VM is slowest but leanest per connection (338 B) and buys
 isolation/fairness/hot-swap. Erlang holds everything now, just heavy
 and slower. Runner variance is large (20–40% between runs) — compare
 within one run only. History, including bad runs: `bench/STATUS.md`.
@@ -124,10 +123,14 @@ and harness kill-test/failover.
   Zig has none), and hot code upgrades. Zig WAL group commit is SIGKILL-safe
   with a ~2 ms power-loss window.
 - Language bindings (C/C++/Go/Rust) come after the library beats Erlang.
-- Security: the plaintext client port has no auth (trusted network
+- Security: hard-tested both sides 2026-12-12. Before fixes Erlang
+  was less safe (unauthenticated gossip + unsafe deserialization =
+  remote atom exhaustion); criticals fixed both sides, now roughly
+  tied — Zig slightly ahead on attack surface, Erlang on fault
+  isolation. Plaintext client port has no auth (trusted network
   only; mTLS is the authenticated mode), gossip accepts only
-  configured peers, VM HOTSWAP/SPAWN need `--vm-admin`. Threat
-  model, fixed criticals, and accepted risks: `docs/security.md`.
+  configured peers, VM HOTSWAP/SPAWN need `--vm-admin`. Detail:
+  `docs/security.md` + `docs/security-erlang.md`.
 
 ## Layout
 

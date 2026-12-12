@@ -4,6 +4,17 @@ Newest first. Bad runs stay listed; that is the point. Compare numbers
 within one run only — CI runner variance is 20–40% between runs.
 Full JSON/markdown per run: `bench/results/` and CI artifacts.
 
+## 2026-12-12 — pass 6 + security (run 48908593365, commit `1b06139`)
+
+All four held 50k/100k/200k, 0 errors. Compare within run only
+(runner variance 20-40%). At 200k: zig-multi 134,207 ops/s,
+137.6 MB, 157% CPU, p99 1.72 s; zig-single 94,983, 111.9 MB,
+99%, p99 2.39 s; zig-vm 41,352, 82.6 MB, 96%, p99 4.70 s;
+Erlang 75,672, 1,892.4 MB, 234%, p99 5.47 s. Multi ~1.8x Erlang
+at ~1/14 memory. 50k/100k in root README. 500k attempt in same
+run again held 450k during connect, timed out before 500k —
+450k held proven, no measured 500k ops number.
+
 ## 2026-12-11 — pass 5 (run 48862388992, commit `a5b9e44`)
 
 All four held 50k/100k/200k, 0 errors. Runner slower than run

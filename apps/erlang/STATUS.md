@@ -1,6 +1,6 @@
 # Erlang reference — status
 
-Updated 2026-12-11. The OTP implementation the Zig variants are measured
+Updated 2026-12-12. The OTP implementation the Zig variants are measured
 against. Plain `erlc` + Make, no rebar3.
 
 ## State
@@ -23,13 +23,13 @@ against. Plain `erlc` + Make, no rebar3.
 
 ## Benchmark state
 
-CI run 48862388992 (2026-12-11, commit `a5b9e44`): Erlang held
-50k/100k/200k, **0 errors** — 69,484 / 69,459 / 45,393 ops/s, RSS
-829.7 MB / 1,482.8 MB / 1,782.3 MB (7,760 B/conn at 200k, p99 5.9 s,
-CPU 218%). Runner slower than the previous run for everyone.
+CI run 48908593365 (2026-12-12, commit `1b06139`): Erlang held
+50k/100k/200k, **0 errors** — 84,466 / 81,654 / 75,672 ops/s, RSS
+932.0 MB / 1,568.6 MB / 1,892.4 MB (8,902 B/conn at 200k, p99 5.5 s,
+CPU 234%). Compare within run only — runner variance is large.
 Earlier runs stuck at ~489 held were our connect-path bug, now fixed.
-Zig multi at 200k: 93,509 ops/s in 102.7 MB — ~2.1× the throughput at
-~1/17 the memory.
+Zig multi at 200k: 134,207 ops/s in 137.6 MB — ~1.8× the throughput at
+~1/14 the memory.
 
 Known genuine cost: process + socket per connection vs Zig's 32-byte
 slot. Erlang wins on isolation, preemptive fairness, hot upgrades.

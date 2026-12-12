@@ -1,6 +1,6 @@
 # Zig side — status
 
-Updated 2026-12-11. Everything here was actually run; nothing claimed from
+Updated 2026-12-12. Everything here was actually run; nothing claimed from
 code-reading alone.
 
 ## State
@@ -22,18 +22,18 @@ code-reading alone.
 | VM actors | `--vm` | WASM actors on zwasm; see `docs/vm.md` |
 | Actor-per-connection | `--threaded` | Threaded runtime; not the scale path |
 
-## Latest CI numbers (run 48862388992, commit `a5b9e44`, pass 5)
+## Latest CI numbers (run 48908593365, commit `1b06139`, pass 6 + security)
 
-Runner slower than the previous run for everyone — compare within run.
+Compare within run only — runner variance is large.
 
 | Target | Single | Multi | VM |
 |---:|---|---|---|
-| 50k | 61,093 ops/s, 0 err, 35.9 MB | 95,947 ops/s, 0 err, 42.5 MB | 42,095 ops/s, 0 err, 45.0 MB |
-| 100k | 63,352 ops/s, 0 err, 65.2 MB | 95,964 ops/s, 0 err, 77.2 MB | 46,282 ops/s, 0 err, 54.9 MB |
-| 200k | 58,686 ops/s, 0 err, 79.2 MB | 93,509 ops/s, 0 err, 102.7 MB | 42,649 ops/s, 0 err, 85.7 MB |
+| 50k | 92,960 ops/s, 0 err, 44.3 MB | 137,460 ops/s, 0 err, 43.8 MB | 41,716 ops/s, 0 err, 45.3 MB |
+| 100k | 94,624 ops/s, 0 err, 74.3 MB | 135,292 ops/s, 0 err, 78.9 MB | 47,916 ops/s, 0 err, 55.3 MB |
+| 200k | 94,983 ops/s, 0 err, 111.9 MB | 134,207 ops/s, 0 err, 137.6 MB | 41,352 ops/s, 0 err, 82.6 MB |
 
-All held, 0 errors. Single memory collapsed 960→79 MB at 200k (386 B/conn)
-— pass 5 made epoll the default single path. Multi 486 B/conn, VM 369 B/conn. Full table and Erlang row: root `README.md`.
+All held, 0 errors. At 200k: single 474 B/conn, multi 687 B/conn,
+VM 338 B/conn (leanest). Full table and Erlang row: root `README.md`.
 
 ## What's real, what's not
 
