@@ -4,7 +4,7 @@ Newest first. Bad runs stay listed; that is the point. Compare numbers
 within one run only — CI runner variance is 20–40% between runs.
 Full JSON/markdown per run: `bench/results/` and CI artifacts.
 
-## 2026-12-12 — full ramp first run (48969891844): single held 350k, compare timed out mid-multi
+## 2026-12-12 — full ramp 1k..350k: all four held every level (run 48983438623)
 
 Dominic's order: headline ramp is now 1k/5k/10k/30k/50k/80k/
 100k/150k/200k/350k, all four impls, identical parameters
@@ -81,7 +81,23 @@ parallel connect issuing across the client threads (500 in
 flight each, slot-claim accounting, monitor thread owns
 server alive/RSS checks), plus a connect_level_cap error
 marker so a capped level no longer reports limiting factor
-"none". Results pending the next run.
+"none".
+
+Fifth run (48983438623, commit `4a247f6`): COMPLETE
+(`complete: true`, compare rc=0, 1062 s). Parallel connect
+fixed it — 350k connect 179-194 s per impl. All four impls
+held EVERY level 1k/5k/10k/30k/50k/80k/100k/150k/200k/350k,
+0 connect errors, 0 measure errors, limiting factor none.
+At 350k: zig-multi 106,394 ops/s, p99 3.18 s, RSS 166.0 MB,
+478 B/conn; zig-single 57,799, p99 5.19 s, 121.9 MB,
+348 B/conn; zig-vm 48,875, p99 5.01 s, 137.2 MB, 360 B/conn;
+Erlang 39,363, p99 5.79 s, 3,323.0 MB, 7,605 B/conn. Multi
+~2.7x Erlang at ~1/20 memory at 350k, same run only. Bonus:
+the 500k attempts after the compare also held and measured —
+zig-multi 500k held, 96,877 ops/s, 0 errors (connect 489.1 s);
+zig-vm 500k held, 46,842 ops/s, 0 errors (connect 441.5 s);
+single/Erlang 500k skipped on time budget. First measured
+500k numbers; ceiling above 500k not measured.
 
 ## 2026-12-12 — VM multi-worker + WAL stripes/shards (run 48964552112, commit `fa08479`)
 
