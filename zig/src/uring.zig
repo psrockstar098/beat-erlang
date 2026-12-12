@@ -1,6 +1,16 @@
 //! io_uring TCP server (hand-built, real io_uring).
 //!
-//! A single-threaded event loop on `std.os.linux.IoUring`:
+//! Multi-reactor (2026-12-12, zig-master skill pass): `--uring`
+//! with --workers N runs N rings on SO_REUSEPORT, one thread each,
+//! same sharded-store/mutex model as epoll multi. Per CQE batch:
+//! execute all completions, ONE WAL group-commit barrier, then
+//! queue all sends — submitted with the next batch's single
+//! io_uring_enter (submit_and_wait). That is the syscall-floor
+//! break epoll cannot do: recv+send+WAL for a whole batch cost
+//! O(1) enters instead of 2+ syscalls per op. Opt-in only; epoll
+//! remains the measured default until CI benches this path.
+//!
+//! A single-threaded event loop per ring on `std.os.linux.IoUring`:
 //! accept -> recv -> execute -> send, all as SQEs, completions drained
 //! with `copy_cqes`. One `Conn` per fd; the recv buffer and the pending
 //! send buffer live in the Conn until their CQEs land, so no buffer is
@@ -26,7 +36,7 @@ const Store = kv_mod.Store;
 const Op = enum(u32) { accept = 1, recv = 2, send = 3, timeout = 4 };
 
 fn userData(op: Op, fd: i32) u64 {
-    return (@as(u64, @intFromEnum(op)) << 32) | @as(u32, @bitCast(fd));
+    return (@as(u64, @backingInt(op)) << 32) | @as(u32, @bitCast(fd));
 }
 
 const Conn = struct {
@@ -37,6 +47,8 @@ const Conn = struct {
     send_off: usize = 0,
     send_pending: bool = false,
     close_after_send: bool = false,
+    /// In this batch's pending-send list (dedupe + stale-entry guard).
+    in_pending: bool = false,
 };
 
 pub const UringServer = struct {
@@ -46,19 +58,43 @@ pub const UringServer = struct {
     listen_fd: sys.fd_t,
     conns: std.AutoHashMap(sys.fd_t, *Conn),
     pool: std.ArrayList(*Conn) = .empty,
+    /// Conns with replies queued this CQE batch; sent after the
+    /// batch's single WAL barrier. Retained across batches.
+    pending_sends: std.ArrayList(*Conn) = .empty,
+    worker_id: u32 = 0,
     timeout_pending: bool = false,
     timeout_ts: linux.kernel_timespec = .{ .sec = 0, .nsec = 2_000_000 },
     crashes: std.atomic.Value(u64) = .init(0),
 
     /// Create the listen socket and the ring. Fails when io_uring is
     /// unavailable — the caller must fall back to the threaded server.
+    pub const Options = struct {
+        reuse_port: bool = false,
+        worker_id: u32 = 0,
+    };
+
     pub fn init(allocator: std.mem.Allocator, store: *Store, port: u16) !UringServer {
+        return initOptions(allocator, store, port, .{});
+    }
+
+    pub fn initOptions(
+        allocator: std.mem.Allocator,
+        store: *Store,
+        port: u16,
+        opts: Options,
+    ) !UringServer {
         const fd = try sys.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
         errdefer sys.close(fd);
         try posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1)));
+        if (opts.reuse_port) try sys.setReusePort(fd);
+        // Inherited by accepted sockets: no per-accept setsockopt,
+        // small kernel buffers (same reasoning as event_loop pass 6).
+        sys.setTcpNoDelay(fd);
+        posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVBUF, &std.mem.toBytes(@as(c_int, 16 * 1024))) catch {};
+        posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDBUF, &std.mem.toBytes(@as(c_int, 16 * 1024))) catch {};
         const addr = sys.ipv4Any(port);
         try sys.bind(fd, @ptrCast(&addr), @sizeOf(sys.SockaddrIn));
-        try sys.listen(fd, 4096);
+        try sys.listen(fd, 65535);
 
         var ring = IoUring.init(8192, 0) catch |err| {
             sys.close(fd);
@@ -72,6 +108,7 @@ pub const UringServer = struct {
             .ring = ring,
             .listen_fd = fd,
             .conns = std.AutoHashMap(sys.fd_t, *Conn).init(allocator),
+            .worker_id = opts.worker_id,
         };
     }
 
@@ -90,6 +127,7 @@ pub const UringServer = struct {
             self.allocator.destroy(conn);
         }
         self.pool.deinit(self.allocator);
+        self.pending_sends.deinit(self.allocator);
         self.ring.deinit();
         sys.close(self.listen_fd);
     }
@@ -144,6 +182,7 @@ pub const UringServer = struct {
             conn.send_off = 0;
             conn.send_pending = false;
             conn.close_after_send = false;
+            conn.in_pending = false;
             if (self.pool.items.len < 8192) {
                 self.pool.append(self.allocator, conn) catch {
                     conn.line_buf.deinit(self.allocator);
@@ -181,13 +220,13 @@ pub const UringServer = struct {
             const line = conn.line_buf.items[0..nl];
             const result = blk: {
                 break :blk self.store.executeInto(line, &conn.out_buf) catch |err| {
-                if (err == error.ActorCrashed) {
-                    _ = self.crashes.fetchAdd(1, .monotonic);
-                    std.debug.print("uring: connection actor crashed (fd {d}); server continues\n", .{conn.fd});
-                    return false;
-                }
-                conn.out_buf.appendSlice(self.allocator, "-ERR internal error\n") catch return false;
-                break :blk kv_mod.Store.ExecuteResult.replied;
+                    if (err == error.ActorCrashed) {
+                        _ = self.crashes.fetchAdd(1, .monotonic);
+                        std.debug.print("uring: connection actor crashed (fd {d}); server continues\n", .{conn.fd});
+                        return false;
+                    }
+                    conn.out_buf.appendSlice(self.allocator, "-ERR internal error\n") catch return false;
+                    break :blk kv_mod.Store.ExecuteResult.replied;
                 };
             };
             const rest_len = conn.line_buf.items.len - (nl + 1);
@@ -217,27 +256,67 @@ pub const UringServer = struct {
         return simd_mod.indexOfNewline(conn.line_buf.items) != null;
     }
 
-    /// Run the event loop forever. Prints the listening line first.
+    fn queuePendingSend(self: *UringServer, conn: *Conn) void {
+        if (conn.in_pending) return;
+        conn.in_pending = true;
+        self.pending_sends.append(self.allocator, conn) catch {
+            conn.in_pending = false;
+            self.closeConn(conn.fd);
+        };
+    }
+
+    /// After a CQE batch: ONE WAL barrier for every queued reply,
+    /// then queue every send SQE. The next loop iteration's single
+    /// submit_and_wait enters the kernel once for all of them.
+    fn flushPendingSends(self: *UringServer) void {
+        if (self.pending_sends.items.len == 0) return;
+        self.store.flushWalForReplies() catch {
+            // Durability barrier failed: no reply may go out.
+            for (self.pending_sends.items) |conn| {
+                if (conn.in_pending) self.closeConn(conn.fd);
+            }
+            self.pending_sends.clearRetainingCapacity();
+            return;
+        };
+        for (self.pending_sends.items) |conn| {
+            if (!conn.in_pending) continue; // closed/reused this batch
+            conn.in_pending = false;
+            if (conn.fd < 0 or conn.send_pending) continue;
+            if (conn.send_off < conn.out_buf.items.len) {
+                self.submitSend(conn) catch self.closeConn(conn.fd);
+            } else if (conn.close_after_send) {
+                self.closeConn(conn.fd);
+            } else {
+                self.submitRecv(conn) catch self.closeConn(conn.fd);
+            }
+        }
+        self.pending_sends.clearRetainingCapacity();
+    }
+
+    /// Run the event loop forever. Prints the listening line first
+    /// (worker 0 only in multi mode; caller prints the summary).
     pub fn run(self: *UringServer, port: u16) !void {
         try self.submitAccept();
-        _ = try self.ring.submit();
-        std.debug.print("listening on 0.0.0.0:{d}\n", .{port});
-        std.debug.print("net: io_uring path active\n", .{});
+        if (self.worker_id == 0) {
+            std.debug.print("listening on 0.0.0.0:{d}\n", .{port});
+            std.debug.print("net: io_uring path active\n", .{});
+        }
 
-        var cqes: [512]linux.io_uring_cqe = undefined;
+        var cqes: [1024]linux.io_uring_cqe = undefined;
         while (true) {
-            // Submit anything queued, then wait for at least one CQE.
             self.maybeSubmitWalTimeout();
-            _ = self.ring.submit() catch |err| {
-                std.debug.print("uring: submit failed: {}\n", .{err});
+            // One io_uring_enter submits every queued SQE (accepts,
+            // recvs, sends from last batch) and waits for >=1 CQE.
+            _ = self.ring.submit_and_wait(1) catch |err| {
+                std.debug.print("uring: submit_and_wait failed: {}\n", .{err});
                 continue;
             };
-            const n = self.ring.copy_cqes(&cqes, 1) catch |err| {
+            const n = self.ring.copy_cqes(&cqes, 0) catch |err| {
                 std.debug.print("uring: copy_cqes failed: {}\n", .{err});
                 continue;
             };
             for (cqes[0..n]) |cqe| {
-                const op: Op = @enumFromInt(@as(u32, @intCast(cqe.user_data >> 32)));
+                const op: Op = @fromBackingInt(@intCast(@as(u32, @intCast(cqe.user_data >> 32))));
                 const fd: sys.fd_t = @bitCast(@as(u32, @truncate(cqe.user_data)));
                 const res = cqe.res;
                 switch (op) {
@@ -248,7 +327,6 @@ pub const UringServer = struct {
                             continue;
                         }
                         const conn_fd: sys.fd_t = @intCast(res);
-                        sys.setTcpNoDelay(conn_fd);
                         const conn = if (self.pool.pop()) |pooled| pooled else blk: {
                             const fresh = self.allocator.create(Conn) catch {
                                 sys.close(conn_fd);
@@ -268,6 +346,7 @@ pub const UringServer = struct {
                         conn.send_off = 0;
                         conn.send_pending = false;
                         conn.close_after_send = false;
+                        conn.in_pending = false;
                         self.conns.put(conn_fd, conn) catch {
                             conn.line_buf.deinit(self.allocator);
                             conn.out_buf.deinit(self.allocator);
@@ -284,37 +363,18 @@ pub const UringServer = struct {
                     .recv => {
                         const conn = self.conns.get(fd) orelse continue;
                         if (res <= 0) {
-                            // EOF (0) or error: peer is gone.
                             self.closeConn(fd);
                             continue;
                         }
-                        const alive = self.onRecvData(conn, conn.recv_buf[0..@intCast(res)]);
-                        if (!alive) {
+                        if (!self.onRecvData(conn, conn.recv_buf[0..@intCast(res)])) {
                             self.closeConn(fd);
                             continue;
                         }
-                        // WAL group-commit barrier before replies.
-                        self.store.flushWalForReplies() catch {
-                            self.closeConn(fd);
-                            continue;
-                        };
-                        if (!conn.send_pending and conn.send_off < conn.out_buf.items.len) {
-                            self.submitSend(conn) catch {
-                                self.closeConn(fd);
-                                continue;
-                            };
-                        }
-                        // Only arm the next recv when no send is in flight:
-                        // appending replies to out_buf while the kernel
-                        // still owns a pointer into it would dangle.
-                        if (!conn.close_after_send and !conn.send_pending) {
-                            self.submitRecv(conn) catch {
-                                self.closeConn(fd);
-                            };
-                        } else if (conn.close_after_send and !conn.send_pending) {
-                            // QUIT with nothing to send: close now.
-                            self.closeConn(fd);
-                        }
+                        // Replies wait for the batch WAL barrier in
+                        // flushPendingSends. No recv re-arm while a
+                        // send will be in flight: appending to
+                        // out_buf would dangle the kernel pointer.
+                        if (!conn.send_pending) self.queuePendingSend(conn);
                     },
                     .send => {
                         const conn = self.conns.get(fd) orelse continue;
@@ -325,11 +385,8 @@ pub const UringServer = struct {
                         conn.send_off += @intCast(res);
                         conn.send_pending = false;
                         if (conn.send_off < conn.out_buf.items.len) {
-                            // Partial send: re-submit the remainder.
-                            self.submitSend(conn) catch {
-                                self.closeConn(fd);
-                                continue;
-                            };
+                            // Partial send: remainder via batch path.
+                            self.queuePendingSend(conn);
                         } else {
                             conn.out_buf.clearRetainingCapacity();
                             conn.send_off = 0;
@@ -340,19 +397,7 @@ pub const UringServer = struct {
                                     self.closeConn(fd);
                                     continue;
                                 }
-                                self.store.flushWalForReplies() catch {
-                                    self.closeConn(fd);
-                                    continue;
-                                };
-                                if (conn.send_off < conn.out_buf.items.len) {
-                                    self.submitSend(conn) catch {
-                                        self.closeConn(fd);
-                                    };
-                                } else {
-                                    self.submitRecv(conn) catch {
-                                        self.closeConn(fd);
-                                    };
-                                }
+                                self.queuePendingSend(conn);
                             } else {
                                 self.submitRecv(conn) catch {
                                     self.closeConn(fd);
@@ -366,7 +411,65 @@ pub const UringServer = struct {
                     },
                 }
             }
+            self.flushPendingSends();
             self.store.syncWalIfDue() catch {};
         }
     }
 };
+
+/// Multi-reactor io_uring: `workers` rings on SO_REUSEPORT, one
+/// thread each, sharded store under shard mutexes (same model as
+/// epoll serveMulti). Setup failure returns before any thread
+/// starts so the caller can fall back to epoll; a reactor failure
+/// after start is fatal to the process.
+pub fn serveUringMulti(
+    allocator: std.mem.Allocator,
+    store: *Store,
+    port: u16,
+    workers: usize,
+) !void {
+    std.debug.assert(workers > 1);
+    const servers = try allocator.alloc(UringServer, workers);
+    defer allocator.free(servers);
+    var initialized: usize = 0;
+    defer for (servers[0..initialized]) |*server| server.deinit();
+    for (servers, 0..) |*server, i| {
+        server.* = try UringServer.initOptions(allocator, store, port, .{
+            .reuse_port = true,
+            .worker_id = @intCast(i),
+        });
+        initialized += 1;
+    }
+    std.debug.print(
+        "net: io_uring multi-reactor path active ({d} workers, SO_REUSEPORT, sharded store)\n",
+        .{workers},
+    );
+    const threads = try allocator.alloc(std.Thread, workers - 1);
+    defer allocator.free(threads);
+    var spawned: usize = 0;
+    for (threads, 1..) |*thread, i| {
+        thread.* = std.Thread.spawn(.{}, uringReactorMain, .{ &servers[i], port }) catch |err| {
+            std.debug.print("uring: cannot spawn reactor {d}: {}; exiting\n", .{ i, err });
+            std.process.exit(1);
+        };
+        spawned += 1;
+    }
+    uringReactorMain(&servers[0], port);
+    for (threads[0..spawned]) |thread| thread.join();
+}
+
+fn uringReactorMain(server: *UringServer, port: u16) void {
+    server.run(port) catch |err| {
+        std.debug.print(
+            "uring: reactor {d} failed: {}; exiting\n",
+            .{ server.worker_id, err },
+        );
+        std.process.exit(1);
+    };
+}
+
+test "uring: userData roundtrip" {
+    const ud = userData(.recv, 12345);
+    try std.testing.expectEqual(@as(u32, 2), @as(u32, @intCast(ud >> 32)));
+    try std.testing.expectEqual(@as(i32, 12345), @as(i32, @bitCast(@as(u32, @truncate(ud)))));
+}

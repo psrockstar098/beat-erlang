@@ -28,14 +28,16 @@
 //! spreads across all BEAM schedulers, so all-cores is the fair
 //! fight, and 1 stays available for the exact single-core numbers.
 //! mTLS and --threaded keep their serving loops but execute
-//! against the sharded store; multi-core reactors take precedence
-//! over io_uring (a single ring cannot use the other cores).
+//! against the sharded store; explicit --uring runs one ring per
+//! worker on SO_REUSEPORT (multi-reactor io_uring).
 //!
 //! Serving path selection (in order):
 //!   1. mTLS (OpenSSL) when --tls-cert/--tls-key/--tls-ca are given.
-//!   2. Multi-core epoll reactors when workers > 1.
-//!   3. Hand-built io_uring loop, ONLY with explicit --uring
-//!      (single-core). It was the silent default before pass 5:
+//!   2. Hand-built io_uring, ONLY with explicit --uring: one ring
+//!      per worker (SO_REUSEPORT when workers > 1), batched WAL
+//!      barrier + single submit_and_wait per CQE batch. Setup
+//!      failure falls back to epoll below. It was the silent
+//!      default before pass 5:
 //!      CI permitted io_uring while the sandbox did not, so the
 //!      benchmark measured uring (~5 KiB/conn buffers) while the
 //!      docs said epoll. epoll is now the default single path;
@@ -47,6 +49,7 @@
 //!      async primitives that do work — Future, Group, Select,
 //!      Batch/Operation on the Threaded implementation — are used
 //!      for snapshots and gossip fan-out.)
+//!   3. Multi-core epoll reactors when workers > 1 (default).
 //!   4. epoll event loop (default single-core path; also the
 //!      fallback when --uring's ring cannot be created).
 //!   5. Threaded std.Io server only when --threaded is explicit.
@@ -523,6 +526,32 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (cfg.uring and !cfg.no_uring and !cfg.epoll) {
+        if (workers > 1) {
+            // Multi-reactor io_uring; setup failure (ring blocked,
+            // SO_REUSEPORT unavailable) falls through to epoll multi.
+            uring_mod.serveUringMulti(allocator, &store, cfg.port, workers) catch |err| {
+                std.debug.print(
+                    "beat-zig: io_uring multi setup failed ({}); falling back to epoll multi-core\n",
+                    .{err},
+                );
+            };
+            // serveUringMulti only returns on setup failure:
+            // fall through to epoll multi below.
+        } else if (uring_mod.UringServer.init(allocator, &store, cfg.port)) |us_val| {
+            var us = us_val;
+            const run_res = us.run(cfg.port);
+            us.deinit();
+            if (run_res) |_| {
+                std.debug.print("beat-zig: io_uring loop returned; falling back to epoll event loop\n", .{});
+            } else |err| {
+                std.debug.print("beat-zig: io_uring loop exited ({}); falling back to epoll event loop\n", .{err});
+            }
+        } else |err| {
+            std.debug.print("beat-zig: io_uring unavailable ({}); falling back to epoll event loop\n", .{err});
+        }
+    }
+
     if (workers > 1) {
         event_loop_mod.serveMulti(allocator, &store, cfg.port, workers) catch |err| {
             // Setup failure (e.g. SO_REUSEPORT unavailable) happens
@@ -536,21 +565,6 @@ pub fn main(init: std.process.Init) !void {
             try event_loop_mod.serve(allocator, &store, cfg.port);
         };
         return;
-    }
-
-    if (cfg.uring and !cfg.no_uring and !cfg.epoll) {
-        if (uring_mod.UringServer.init(allocator, &store, cfg.port)) |us_val| {
-            var us = us_val;
-            const run_res = us.run(cfg.port);
-            us.deinit();
-            if (run_res) |_| {
-                std.debug.print("beat-zig: io_uring loop returned; falling back to epoll event loop\n", .{});
-            } else |err| {
-                std.debug.print("beat-zig: io_uring loop exited ({}); falling back to epoll event loop\n", .{err});
-            }
-        } else |err| {
-            std.debug.print("beat-zig: io_uring unavailable ({}); falling back to epoll event loop\n", .{err});
-        }
     }
 
     try event_loop_mod.serve(allocator, &store, cfg.port);

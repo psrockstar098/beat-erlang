@@ -33,7 +33,9 @@ held 500k measured (96,877 / 46,842 ops/s).
 
 Code: `zig/src/event_loop.zig` (`EpollServer`). This is the default
 and measured single-core path (`--workers 1`); io_uring is opt-in
-(`--uring`) only.
+(`--uring`) only — multi-reactor (one ring per worker,
+SO_REUSEPORT), one WAL barrier and one `submit_and_wait` per CQE
+batch, not yet CI-benched.
 
 - **Slot table.** Connections live in chunks of 4,096 slots that never
   move. A slot is 32 bytes (comptime-asserted): fd, generation,

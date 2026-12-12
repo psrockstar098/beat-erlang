@@ -37,7 +37,7 @@ including where Zig loses:
 - [x] **Distributed** — SWIM-lite gossip replication, CRDTs (G-Counter, OR-Set).
 - [x] **mTLS** — OpenSSL 3.0, tested live; C and Go SDKs with pooling, reconnect, batching. [docs/sdk.md](docs/sdk.md)
 - [x] **SIMD + lock-free** — `@Vector` hash, OpenSSL SHA-256 (asm), hand-built MPMC/SPSC queues.
-- [x] **io_uring** — code-complete, opt-in `--uring`; epoll is the default measured path.
+- [x] **io_uring** — multi-reactor opt-in `--uring` (one ring/worker, SO_REUSEPORT, batched WAL barrier + one submit per CQE batch); epoll is the default measured path, uring not yet CI-benched.
 
 ## Quick Start
 
@@ -134,7 +134,7 @@ run only. History, including bad runs: `bench/STATUS.md`.
 | mTLS | OpenSSL 3.0, tested live | OTP `ssl`, tested live |
 | SIMD | `@Vector` hash, OpenSSL SHA-256 (asm) | — |
 | Lock-free queues | Hand-built MPMC + SPSC | Built-in |
-| io_uring | Code-complete, opt-in `--uring` only; epoll is the default and measured path | — |
+| io_uring | Multi-reactor, opt-in `--uring` only, not yet CI-benched; epoll is the default and measured path | — |
 | QUIC | ngtcp2 linked, handshake blocked here; TCP fallback live | Planned |
 | DPDK | `rte_eal` wired, no packet I/O here | — |
 | GPU, eBPF | Planned only — not built | — |
