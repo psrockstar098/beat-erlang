@@ -324,7 +324,7 @@ const WRITE_OPS = new Set(["set","del","incr","incrby","decrby","setctr","addset
 const QUIET_OK = new Set([...WRITE_OPS, "publish"]);
 const IDEM_OK = new Set([...WRITE_OPS].filter((n) => n !== "mset"));
 const EXPECT = { ping: "any", get: "value", hget: "value", set: "ok", setex: "ok",
-  addsetex: "ok", setctr: "ok", subscribe: "ok", psubscribe: "ok", unsubscribe: "ok",
+  addsetex: "int", setctr: "ok", subscribe: "ok", psubscribe: "ok", unsubscribe: "ok",
   hset: "ok", auth: "ok", quit: "ok", del: "int", incr: "int", incrby: "int",
   decrby: "int", addset: "int", delset: "int", card: "int", ttl: "int",
   publish: "int", hdel: "int", hlen: "int", hincrby: "int", cancel: "int",

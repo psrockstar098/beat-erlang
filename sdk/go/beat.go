@@ -1359,7 +1359,9 @@ func (c *Client) Publish(channel, message string) (int64, error) {
 	return r.Total, err
 }
 
-// HSet reports whether the field is new.
+// HSet reports whether the field is new. On Protocol 2 the
+// server replies OK with no is-new bit, so this is always true
+// on success; the distinction exists only on Protocol 1.
 func (c *Client) HSet(key, field, value string) (bool, error) {
 	r, err := c.one(HSet(key, field, value))
 	return r.Found, err

@@ -195,9 +195,11 @@ class Mock:
         elif op == OP["ADDSETEX"]:
             ttl = struct.unpack_from("<q", args, 0)[0]
             n = struct.unpack_from("<H", args, 8)[0]
-            self.sets.setdefault(k, set()).add(args[10:10 + n].decode())
+            s = self.sets.setdefault(k, set())
+            added = 0 if args[10:10 + n].decode() in s else 1
+            s.add(args[10:10 + n].decode())
             self.exp[k] = time.time() + ttl / 1000
-            out = self.reply(REPLY["OK"], b"", cid)
+            out = self.int_reply(added, cid)
         elif op == OP["PUBLISH"]:
             if len(args) > 256 * 1024:
                 out = self.err(10, 0, False, "push payload too large", cid)

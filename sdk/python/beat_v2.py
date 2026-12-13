@@ -62,7 +62,7 @@ _WRITE = {"set", "del", "incr", "incrby", "decrby", "setctr", "addset",
 _QUIET_OK = _WRITE | {"publish"}
 _IDEM_OK = _WRITE - {"mset"}
 _EXPECT = {"ping": "any", "get": "value", "hget": "value", "set": "ok",
-           "setex": "ok", "addsetex": "ok", "setctr": "ok", "subscribe": "ok",
+           "setex": "ok", "addsetex": "int", "setctr": "ok", "subscribe": "ok",
            "psubscribe": "ok", "unsubscribe": "ok", "hset": "ok",
            "auth": "ok", "quit": "ok", "del": "int", "incr": "int",
            "incrby": "int", "decrby": "int", "addset": "int",

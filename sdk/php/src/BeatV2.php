@@ -410,7 +410,7 @@ const WRITE_OPS = ['set' => 1, 'del' => 1, 'incr' => 1, 'incrby' => 1,
     'expire' => 1, 'setex' => 1, 'addsetex' => 1, 'hset' => 1, 'hdel' => 1,
     'hincrby' => 1, 'mset' => 1];
 const EXPECT = ['ping' => 'any', 'get' => 'value', 'hget' => 'value',
-    'set' => 'ok', 'setex' => 'ok', 'addsetex' => 'ok', 'setctr' => 'ok',
+    'set' => 'ok', 'setex' => 'ok', 'addsetex' => 'int', 'setctr' => 'ok',
     'subscribe' => 'ok', 'psubscribe' => 'ok', 'unsubscribe' => 'ok',
     'hset' => 'ok', 'auth' => 'ok', 'quit' => 'ok', 'del' => 'int',
     'incr' => 'int', 'incrby' => 'int', 'decrby' => 'int', 'addset' => 'int',

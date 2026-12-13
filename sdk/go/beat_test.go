@@ -64,8 +64,13 @@ func TestIntegration(t *testing.T) {
 	if present, err := c.HasSet("sdk-set", "m2"); err != nil || present {
 		t.Fatalf("hasset no: %v %v", present, err)
 	}
-	if err := c.Set("bad key", "v"); !errors.Is(err, beat.ErrInvalidToken) {
-		t.Fatalf("invalid token: %v", err)
+	if c.Proto() == 1 {
+		if err := c.Set("bad key", "v"); !errors.Is(err, beat.ErrInvalidToken) {
+			t.Fatalf("invalid token: %v", err)
+		}
+	} else if err := c.Set("bad key", "v"); err != nil {
+		// v2 keys are binary: a space is a legal key byte.
+		t.Fatalf("v2 space key: %v", err)
 	}
 
 	res, err := c.Pipeline([]beat.Cmd{
@@ -92,8 +97,10 @@ func TestIntegration(t *testing.T) {
 	if err != nil || found || len(buf) != 0 {
 		t.Fatalf("getbytes miss: %q found=%v err=%v", buf, found, err)
 	}
-	if _, _, err := c.GetBytes("bad key", buf); !errors.Is(err, beat.ErrInvalidToken) {
-		t.Fatalf("getbytes invalid token: %v", err)
+	if c.Proto() == 1 {
+		if _, _, err := c.GetBytes("bad key", buf); !errors.Is(err, beat.ErrInvalidToken) {
+			t.Fatalf("getbytes invalid token: %v", err)
+		}
 	}
 
 	// []byte variants.
@@ -116,8 +123,10 @@ func TestIntegration(t *testing.T) {
 	if existed, err := c.DelBytes([]byte("sdk-b")); err != nil || !existed {
 		t.Fatalf("delbytes: %v %v", existed, err)
 	}
-	if _, err := c.DelBytes([]byte("bad key")); !errors.Is(err, beat.ErrInvalidToken) {
-		t.Fatalf("delbytes invalid token: %v", err)
+	if c.Proto() == 1 {
+		if _, err := c.DelBytes([]byte("bad key")); !errors.Is(err, beat.ErrInvalidToken) {
+			t.Fatalf("delbytes invalid token: %v", err)
+		}
 	}
 	// Repeated same command (prepared-line cache) still correct.
 	for i := 0; i < 3; i++ {

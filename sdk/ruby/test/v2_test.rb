@@ -418,8 +418,10 @@ class MockV2
         @expiry[key] = Time.now + ttl / 1000.0
         [reply(0x00, id: id), false]
       when 0x11
-        @sets[key][member(args.byteslice(8..))] = true
-        [reply(0x00, id: id), false]
+        m = member(args.byteslice(8..))
+        added = @sets[key].key?(m) ? 0 : 1
+        @sets[key][m] = true
+        [reply(0x02, [added].pack("q<"), id: id), false]
       when 0x12
         @seq[key] += 1
         seq = @seq[key]
@@ -573,7 +575,7 @@ def op_suite(c, pfx, mock_only: true)
   assert_eq(-2, c.ttl("#{pfx}:nope"))
   assert_eq true, c.setex("#{pfx}:ex", 60_000, "x")
   assert_eq "x", c.get("#{pfx}:ex")
-  assert_eq true, c.addsetex("#{pfx}:sx", 60_000, "m")
+  assert_eq 1, c.addsetex("#{pfx}:sx", 60_000, "m")
   assert_eq 1, c.del("#{pfx}:ex")
   assert_eq 0, c.del("#{pfx}:ex")
   # hash + mget/mset + scan + stats
@@ -589,7 +591,7 @@ def op_suite(c, pfx, mock_only: true)
   _cur, keys = c.scan("#{pfx}:m", count: 10)
   assert keys.include?("#{pfx}:m1".b), "scan finds keys"
   st = c.stats
-  assert st.is_a?(Hash) && st.key?("keys".b), "stats map"
+  assert st.is_a?(Hash) && (st.key?("keys".b) || st.key?("ops_total".b)), "stats map"
   # pipeline + batch
   res = c.pipeline([[:set, "#{pfx}:p", "1"], [:get, "#{pfx}:p"], [:incr, "#{pfx}:pn"]])
   assert_eq [true, "1", 1], res

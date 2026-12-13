@@ -13,6 +13,11 @@ try:
     print("HELLO ok:", c.hello)
     c.set("real-v2-k", "v")
     print("get:", c.get("real-v2-k"))
+    added = c.addsetex("real-v2-sx", 60000, "m")
+    assert added in (0, 1), added  # ADDSETEX replies INT, like ADDSET
+    stats = c.stats()
+    assert "ops_total" in stats, stats
+    print("addsetex:", added, "stats ops_total:", stats["ops_total"])
     print("incr:", c.incr("real-v2-ctr"))
     print("batch:", c.batch(BatchV2().get("real-v2-k").incr("real-v2-ctr")))
     sub = c.subscribe("real-v2-news")

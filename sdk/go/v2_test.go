@@ -493,6 +493,20 @@ func TestV1Fallback(t *testing.T) {
 	// Real v1 server when BEAT_ADDR is set; otherwise the mock in
 	// v1-only mode via a second process.
 	addr := os.Getenv("BEAT_ADDR")
+	if addr != "" {
+		// A real v2.2.1 server negotiates v2, so it cannot prove
+		// v1 fallback; only a v1-only server can. Probe, and fall
+		// through to the v1-only mock when the real one speaks v2.
+		if probe, err := ConnectOptions(addr, Options{Timeout: 5 * time.Second}); err == nil {
+			proto := probe.Proto()
+			_ = probe.Close()
+			if proto != 1 {
+				addr = ""
+			}
+		} else {
+			addr = ""
+		}
+	}
 	if addr == "" {
 		bin := os.Getenv("BEAT_MOCK_BIN")
 		if bin == "" {

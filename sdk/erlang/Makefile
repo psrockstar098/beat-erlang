@@ -45,7 +45,7 @@ SRC_V2 := src/beat_v2.erl src/beat_v2_pool.erl
 
 compile-v2:
 	mkdir -p $(EBIN)
-	$(ERLC) -Wall -o $(EBIN) $(SRC_V2) test/beat_v2_tests.erl bench/beat_v2_bench.erl
+	$(ERLC) -Wall -o $(EBIN) $(SRC) $(SRC_V2) test/beat_v2_tests.erl bench/beat_v2_bench.erl
 
 test-v2: compile-v2
 	$(ERL) -noshell -pa $(EBIN) -eval 'case eunit:test(beat_v2_tests,[verbose]) of ok -> halt(0); _ -> halt(1) end.'

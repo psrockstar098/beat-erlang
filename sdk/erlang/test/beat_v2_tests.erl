@@ -309,8 +309,9 @@ mock_exec(Sock, _Opts, Op, Key, Args, Id, Subs) ->
             <<_Ttl:64/little-signed, Rest/binary>> = Args,
             {M, _} = member(Rest),
             Set = case store_get(Key) of undefined -> #{}; S -> S end,
+            Added = case maps:is_key(M, Set) of true -> 0; false -> 1 end,
             ets:insert(mock_store, {Key, Set#{M => true}}),
-            {reply(16#00, <<>>, 0, Id), Subs, false};
+            {reply(16#02, <<Added:64/little-signed>>, 0, Id), Subs, false};
         16#12 ->
             Seq = ets:update_counter(mock_seq, Key, 1, {Key, 0}),
             Targets = [S || {_, S} <- ets:lookup(mock_subs, Key)],
@@ -474,7 +475,7 @@ op_suite(C, Pfx) ->
     ?assertEqual({ok, -2}, beat_v2:ttl(C, K(<<"nope">>))),
     ?assertEqual({ok, ok}, beat_v2:setex(C, K(<<"ex">>), 60000, <<"x">>)),
     ?assertEqual({ok, <<"x">>}, beat_v2:get(C, K(<<"ex">>))),
-    ?assertEqual({ok, ok}, beat_v2:addsetex(C, K(<<"sx">>), 60000, <<"m">>)),
+    ?assertEqual({ok, 1}, beat_v2:addsetex(C, K(<<"sx">>), 60000, <<"m">>)),
     ?assertEqual({ok, 1}, beat_v2:del(C, K(<<"ex">>))),
     ?assertEqual({ok, 0}, beat_v2:del(C, K(<<"ex">>))),
     ?assertEqual({ok, ok}, beat_v2:hset(C, K(<<"h">>), <<"f1">>, <<"v1">>)),
@@ -491,7 +492,7 @@ op_suite(C, Pfx) ->
     {ok, {_, ScanKeys}} = beat_v2:scan(C, K(<<"m">>), 0, 10),
     ?assert(lists:member(K(<<"m1">>), ScanKeys)),
     {ok, Stats} = beat_v2:stats(C),
-    ?assert(maps:is_key(<<"keys">>, Stats)),
+    ?assert(maps:is_key(<<"keys">>, Stats) orelse maps:is_key(<<"ops_total">>, Stats)),
     ?assertEqual({ok, [ok, <<"1">>, 1]},
                  beat_v2:pipeline(C, [{set, K(<<"p">>), <<"1">>},
                                       {get, K(<<"p">>)},

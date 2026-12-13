@@ -346,7 +346,7 @@ class Program
         AssertEq("2", S((byte[])mg[2]));
         Assert(c.Scan(pfx + ":m", 0, 10).Items
             .Any(k => S((byte[])k) == pfx + ":m1"), "scan");
-        Assert(c.Stats().ContainsKey("keys"), "stats");
+        Assert(c.Stats().ContainsKey("keys") || c.Stats().ContainsKey("ops_total"), "stats");
         var pipe = c.Pipeline(new List<Client.Cmd>
         {
             new Client.Cmd("set", pfx + ":p", B("1")),
@@ -873,8 +873,11 @@ class Program
                         _store[key] = args.Skip(8).ToArray();
                         return Reply(0x00, new byte[0], 0, id);
                     case Codec.Op.AddSetEx:
-                        GetSet(key).Add(Member(args.Skip(8).ToArray()));
-                        return Reply(0x00, new byte[0], 0, id);
+                    {
+                        var set = GetSet(key);
+                        int added = set.Add(Member(args.Skip(8).ToArray())) ? 1 : 0;
+                        return IntReply(added, id);
+                    }
                     case Codec.Op.Publish:
                     {
                         long seqNo = _seq.TryGetValue(key, out var cur)

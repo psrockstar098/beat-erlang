@@ -253,9 +253,10 @@ $execFrame = function (array $f, array &$conn) use (
             break;
         case 0x11:
             $n = readU16($args, 8);
+            $added = isset($sets[$k][substr($args, 10, $n)]) ? 0 : 1;
             $sets[$k][substr($args, 10, $n)] = true;
             $exp[$k] = microtime(true) + readI64($args) / 1000;
-            $out = reply(0, '', $id);
+            $out = intReply($added, $id);
             break;
         case 0x12:
             if (strlen($args) > 262144) {

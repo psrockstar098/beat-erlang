@@ -305,7 +305,7 @@ public final class TestV2 {
         assertEq("2", s((byte[]) mg.get(2)));
         assertTrue(c.scan(pfx + ":m", 0, 10).items().stream()
             .anyMatch(k -> (pfx + ":m1").equals(s((byte[]) k))), "scan");
-        assertTrue(c.stats().containsKey("keys"), "stats");
+        assertTrue(c.stats().containsKey("keys") || c.stats().containsKey("ops_total"), "stats");
         List<Object> pipe = c.pipeline(List.of(
             new Client.Cmd("set", pfx + ":p", b("1")),
             new Client.Cmd("get", pfx + ":p"),
@@ -717,8 +717,8 @@ public final class TestV2 {
                     String m = member(Arrays.copyOfRange(args, 8, args.length));
                     Set<String> set = (Set<String>) store.computeIfAbsent(key,
                         k -> ConcurrentHashMap.newKeySet());
-                    set.add(m);
-                    return reply(0x00, new byte[0], 0, id);
+                    int added = set.add(m) ? 1 : 0;
+                    return intReply(added, id);
                 }
                 case Codec.Op.PUBLISH: {
                     long seqNo = seq.merge(key, 1L, Long::sum);

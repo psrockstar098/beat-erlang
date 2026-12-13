@@ -10,6 +10,11 @@ try {
     serverEpoch: String(c.hello.serverEpoch) }));
   await c.set("real-v2-k", "v");
   console.log("get:", await c.get("real-v2-k"));
+  const added = await c.addSetEx("real-v2-sx", 60000, "m");
+  if (added !== 1 && added !== 0) throw new Error(`addSetEx: ${added}`);
+  const stats = await c.stats();
+  if (!stats.has("ops_total")) throw new Error("stats missing ops_total");
+  console.log("addSetEx:", added, "stats ops_total:", String(stats.get("ops_total")));
   console.log("incr:", await c.incr("real-v2-ctr"));
   const r = await c.batch(new BatchV2().get("real-v2-k").incr("real-v2-ctr"));
   console.log("batch:", JSON.stringify(r));

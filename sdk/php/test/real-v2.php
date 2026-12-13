@@ -12,6 +12,11 @@ try {
     echo 'HELLO ok: ' . json_encode($c->hello) . "\n";
     $c->set('real-v2-k', 'v');
     echo 'get: ' . $c->get('real-v2-k') . "\n";
+    $added = $c->addSetEx('real-v2-sx', 60000, 'm');
+    if ($added !== 0 && $added !== 1) throw new RuntimeException("addSetEx: $added");
+    $stats = $c->stats();
+    if (!array_key_exists('ops_total', $stats)) throw new RuntimeException('stats missing ops_total');
+    echo "addSetEx: $added stats ops_total: {$stats['ops_total']}\n";
     echo 'incr: ' . $c->incr('real-v2-ctr') . "\n";
     echo 'batch: ' . json_encode(
         $c->batch((new Batch())->get('real-v2-k')->incr('real-v2-ctr'))) . "\n";

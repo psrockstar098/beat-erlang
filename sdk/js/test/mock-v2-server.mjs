@@ -170,8 +170,9 @@ export function startMockV2({ features = ALL_FEATURES, maxFrameBody = 16 * 1024 
         const ttl = args.readBigInt64LE(0);
         const n = args.readUInt16LE(8), m = args.subarray(10, 10 + n).toString();
         if (!sets.has(k)) sets.set(k, new Set());
+        const added = sets.get(k).has(m) ? 0 : 1;
         sets.get(k).add(m); exp.set(k, Date.now() + Number(ttl));
-        out = reply(REPLY.OK, Buffer.alloc(0), o); break;
+        out = intReply(added, o); break;
       }
       case OP.PUBLISH: {
         if (args.length > 256 * 1024) { out = errReply(10, 0, false, "push payload too large", id); break; }

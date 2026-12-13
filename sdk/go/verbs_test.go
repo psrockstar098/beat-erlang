@@ -29,7 +29,8 @@ func TestHashPubSubHello2(t *testing.T) {
 			t.Fatalf("hset: %v", err)
 		}
 	}
-	if isNew, err := c.HSet("sdk-h", "name", "bob"); err != nil || isNew {
+	if isNew, err := c.HSet("sdk-h", "name", "bob"); err != nil || (c.Proto() == 1 && isNew) {
+		// v2 HSET replies OK (no is-new bit); v1 replies :1/:0.
 		t.Fatalf("hset existing: isNew=%v err=%v", isNew, err)
 	}
 	if v, found, err := c.HGet("sdk-h", "name"); err != nil || !found || v != "bob" {
