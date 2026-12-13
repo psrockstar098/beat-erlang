@@ -31,7 +31,7 @@ TCP, line-delimited, one-line replies. Default port 5555.
 | `SUBSCRIBE`/`PSUBSCRIBE`/`UNSUBSCRIBE`/`PUNSUBSCRIBE` | `+OK <total subs>` |
 | `CHANNELS [pattern]` | `*n` + `$channel` lines, sorted |
 | `HELLO 2` | `+HELLO 2`, then binary framing (docs/protocol.md) |
-| `QUIT` | `+OK`, then server closes |
+| `QUIT` | *(no reply, connection closes)* |
 
 Errors: `-ERR <message>`. Tokens (key/member/channel/field/pattern):
 printable ASCII `0x21..0x7e`, no spaces, max 256 bytes. v1 values and
@@ -555,3 +555,43 @@ is 84–99% of raw at 100–3000 single-server and 88–96% sharded to
 50k (was 39–80%), p99 back in raw's band, memory leaner
 (~6.5KB vs ~7.3KB/conn at scale), single/pipeline fast path
 unchanged. Re-measure on a quiet box / CI for quotable absolutes.
+## C SDK: protocol parity + raw-C benchmark (2026-12-13)
+
+The C SDK covers the full command set: `incrby/decr/delset/card/
+members/expire/ttl/publish` join ping/get/set/del/incr/addset/
+hasset, all as pipeline kinds except MEMBERS (callback API;
+multi-line reply), plus hash (`hset/hget/hdel/hgetall/hlen/
+hincrby`), `channels`, the blocking `beat_subscribe` callback loop
+on a dedicated connection, and HELLO 2 binary framing via
+`beat_hello2()` (values/messages 0..1MiB; `beat_set_bytes`/
+`beat_get_bytes`, binary `beat_publish`). The 4096-byte v1 value
+cap is honored end to end (the old C client rejected values over
+256 bytes and failed GETs of larger values); `beat_result.value`
+is 4097 bytes with `value_len`, and `beat_cmd` gained a `num`
+field for INCRBY/DECR/EXPIRE (the `beat_cmd_incrby(k, "5")`-style
+constructors keep decimal text in `value`; manual construction
+may set `value=NULL, num=5`) — source-compatible, ABI-breaking
+for prebuilt objects.
+
+Hot path (v1), mirroring the Go fast path: blocking fd +
+`SO_RCVTIMEO`/`SO_SNDTIMEO` for plain TCP (one send + one recv per
+op; TLS keeps nonblocking + poll), prepared-line cache per command
+kind and for the last pipeline, replies parsed in place from a
+1 KiB read buffer (heap spill only for long lines), single-op
+paths parse only the field they return. HELLO 2 connections frame
+the same verbs instead of the line fast path. Per-client
+footprint ~3.0 KB/conn measured at 50k held (was ~9 KB with the
+old inline buffer).
+
+Benchmark vs competent raw C (prebuilt lines, buffered reader,
+`-ERR` check only; SDK also validates + parses typed results),
+paired interleaved bursts, three runs: SDK matches raw within
+noise on most of 13 workloads (p50 39–44 µs both sides), wins
+several, loses get-miss and pipeline-10 by small margins in all
+three runs. Ramp 100→50,000 connections, both sides held every
+level; above 3,000 the dev VM's 4096 fd hard cap forces
+multi-process sharding on both sides (SO_REUSEPORT servers), and
+`sdk/c/bench/ci-ramp.sh` runs the true single-server 50k ramp on
+CI. Raw epoll wins ramp ops/s (one outstanding op per connection
+vs the SDK's thread-bounded concurrency); SDK p50/p99 stay far
+lower. Full tables: `sdk/c/bench/RESULTS.md`.
