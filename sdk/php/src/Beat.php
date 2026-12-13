@@ -554,6 +554,43 @@ final class Client
 
     private function exec(string $line): mixed
     {
+        // Fast path: ext-sockets, nothing buffered. One write, one
+        // read, parse in place; anything unusual (partial reply,
+        // array, push, error) falls through to the general path
+        // with the bytes already buffered.
+        if ($this->isSocket && $this->buf === '' && !$this->closed) {
+            $n = @socket_write($this->sock, $line);
+            if ($n === false || $n === 0) {
+                $err = socket_last_error($this->sock);
+                if ($err === 11 || $err === 110) {
+                    throw $this->fail(new BeatError('timeout', 'beat: write timeout'));
+                }
+                throw $this->fail($this->ioError('write'));
+            }
+            if ($n < strlen($line)) {
+                $this->writeAll(substr($line, $n));
+            }
+            $chunk = @socket_read($this->sock, 65536, PHP_BINARY_READ);
+            if ($chunk === false || $chunk === '') {
+                $err = socket_last_error($this->sock);
+                if ($err === 11 || $err === 110) {
+                    throw $this->fail(new BeatError('timeout', 'beat: operation timeout'));
+                }
+                throw $this->fail($this->ioError('read'));
+            }
+            $nl = strpos($chunk, "\n");
+            if ($nl !== false && $nl === strlen($chunk) - 1) {
+                $t = $chunk[0];
+                if ($t === '+') return substr($chunk, 1, $nl - 1);
+                if ($t === '$') {
+                    return $chunk === "$-1\n" ? null : substr($chunk, 1, $nl - 1);
+                }
+                if ($t === ':') return (int)substr($chunk, 1, $nl - 1);
+            }
+            $this->buf = $chunk;
+            $this->off = 0;
+            return $this->readReply();
+        }
         $this->writeAll($line);
         return $this->readReply();
     }
@@ -736,9 +773,10 @@ final class Client
         }
         $parts = explode("\n", $buf);
         $results = [];
+        $got = 0;
         $consumed = 0;
         foreach ($parts as $line) {
-            if (count($results) >= $count) break;
+            if ($got >= $count) break;
             $consumed++;
             if ($line === '') continue;
             $t = $line[0];
@@ -751,14 +789,14 @@ final class Client
                 continue;
             }
             if ($t === '+') {
-                $results[] = ['ok' => true, 'value' => substr($line, 1)];
+                $got++; $results[] = ['ok' => true, 'value' => substr($line, 1)];
             } elseif ($t === '$') {
-                $results[] = ['ok' => true,
+                $got++; $results[] = ['ok' => true,
                     'value' => $line === '$-1' ? null : substr($line, 1)];
             } elseif ($t === ':') {
-                $results[] = ['ok' => true, 'value' => (int)substr($line, 1)];
+                $got++; $results[] = ['ok' => true, 'value' => (int)substr($line, 1)];
             } elseif ($t === '-' && str_starts_with($line, '-ERR')) {
-                $results[] = ['ok' => false,
+                $got++; $results[] = ['ok' => false,
                     'error' => new ServerError(ltrim(substr($line, 4), ' '))];
             } else {
                 throw $this->fail(new BeatError('protocol',
@@ -766,8 +804,8 @@ final class Client
             }
         }
         // Leftover bytes after the consumed lines stay buffered.
-        $rest = array_slice($parts, $consumed);
-        $this->buf = $rest === [] ? '' : implode("\n", $rest);
+        $this->buf = $consumed >= count($parts) - 1
+            ? '' : implode("\n", array_slice($parts, $consumed));
         $this->off = 0;
         return $results;
     }
@@ -1060,17 +1098,29 @@ final class Pool
         $results = array_fill(0, count($batches), null);
         $pending = array_keys($batches);
         while ($pending !== []) {
+            if ($this->closed) throw new BeatError('closed', 'beat: pool is closed');
             $wave = [];
             while ($pending !== [] && count($wave) < $this->size) {
                 $idx = array_shift($pending);
-                try {
-                    $client = $this->tryAcquire();
-                } catch (BeatError $e) {
-                    if ($e->kind === 'pool_exhausted') {
+                // Fast checkout: pop idle directly (broken checked on
+                // release and by pingOnAcquire pools via tryAcquire).
+                if ($this->idle !== [] && !$this->pingOnAcquire) {
+                    $client = array_pop($this->idle);
+                    if ($client->isBroken()) {
+                        $this->total--;
                         array_unshift($pending, $idx);
-                        break;
+                        continue;
                     }
-                    throw $e;
+                } else {
+                    try {
+                        $client = $this->tryAcquire();
+                    } catch (BeatError $e) {
+                        if ($e->kind === 'pool_exhausted') {
+                            array_unshift($pending, $idx);
+                            break;
+                        }
+                        throw $e;
+                    }
                 }
                 $wave[] = [$idx, $client, $batches[$idx]];
             }
@@ -1081,7 +1131,18 @@ final class Pool
             try {
                 $this->runWave($wave, $results, $timeoutMs);
             } finally {
-                foreach ($wave as [, $client]) $this->release($client);
+                if ($this->closed) {
+                    foreach ($wave as [, $client]) $this->release($client);
+                } else {
+                    foreach ($wave as [, $client]) {
+                        if ($client->isBroken()) {
+                            $client->close();
+                            $this->total--;
+                        } else {
+                            $this->idle[] = $client;
+                        }
+                    }
+                }
             }
         }
         return $results;
@@ -1112,16 +1173,20 @@ final class Pool
 
         $deadline = $timeoutMs > 0 ? microtime(true) + $timeoutMs / 1000.0 : null;
         $remaining = 0;
-        foreach ($state as $s) if (!$s['done']) $remaining++;
+        $byFd = [];
+        $socks = [];
+        foreach ($state as $idx => $s) {
+            if ($s['done']) continue;
+            $remaining++;
+            $sock = $s['client']->_socket();
+            $socks[$idx] = $sock;
+            $byFd[is_object($sock) ? spl_object_id($sock) : (int)$sock] = $idx;
+        }
 
         while ($remaining > 0) {
             $read = [];
-            $byFd = [];
-            foreach ($state as $idx => $s) {
-                if ($s['done']) continue;
-                $sock = $s['client']->_socket();
-                $read[] = $sock;
-                $byFd[(int)(is_object($sock) ? spl_object_id($sock) : $sock)] = $idx;
+            foreach ($socks as $idx => $sock) {
+                if (!$state[$idx]['done']) $read[] = $sock;
             }
             $wait = null;
             if ($deadline !== null) {
@@ -1157,7 +1222,7 @@ final class Pool
             }
             if ($ready === 0) continue;
             foreach ($read as $sock) {
-                $key = (int)(is_object($sock) ? spl_object_id($sock) : $sock);
+                $key = is_object($sock) ? spl_object_id($sock) : (int)$sock;
                 $idx = $byFd[$key] ?? null;
                 if ($idx === null || $state[$idx]['done']) continue;
                 $client = $state[$idx]['client'];
@@ -1195,34 +1260,65 @@ final class Pool
     /** Parse complete replies out of $s['buf'] (explode = one C pass). */
     private function drainReplies(array &$s): void
     {
+        $buf = $s['buf'];
+        // Fast path: complete lines, no array/push replies.
+        if (str_ends_with($buf, "\n")
+            && substr_count($buf, "\n") <= $s['need'] - count($s['got'])
+            && !str_contains($buf, "\n*")
+            && !str_contains($buf, "\n!") && $buf[0] !== '*' && $buf[0] !== '!') {
+            foreach (explode("\n", $buf) as $line) {
+                if ($line === '' || count($s['got']) >= $s['need']) continue;
+                $t = $line[0];
+                if ($t === '+') {
+                    $s['got'][] = ['ok' => true, 'value' => substr($line, 1)];
+                } elseif ($t === '$') {
+                    $s['got'][] = ['ok' => true,
+                        'value' => $line === '$-1' ? null : substr($line, 1)];
+                } elseif ($t === ':') {
+                    $s['got'][] = ['ok' => true, 'value' => (int)substr($line, 1)];
+                } elseif ($t === '-' && str_starts_with($line, '-ERR')) {
+                    $s['got'][] = ['ok' => false,
+                        'error' => new ServerError(ltrim(substr($line, 4), ' '))];
+                } else {
+                    $s['client']->_failTransport('beat: protocol error');
+                    $this->fillError($s, new BeatError('protocol',
+                        "beat: reply did not match the protocol spec: '$line'"));
+                    $s['done'] = true;
+                    break;
+                }
+            }
+            $s['buf'] = '';
+            if (count($s['got']) >= $s['need']) $s['done'] = true;
+            return;
+        }
+        $pos = 0;
+        $len = strlen($buf);
         while (count($s['got']) < $s['need']) {
-            $nl = strpos($s['buf'], "\n");
-            if ($nl === false) return;
-            $line = substr($s['buf'], 0, $nl);
-            $t = $line[0] ?? '';
+            $nl = strpos($buf, "\n", $pos);
+            if ($nl === false) break;
+            $t = $buf[$pos] ?? '';
             if ($t === '*') {
-                $n = (int)substr($line, 1);
+                $n = (int)substr($buf, $pos + 1, $nl - $pos - 1);
                 if ($n < 0) {
-                    $s['buf'] = substr($s['buf'], $nl + 1);
+                    $pos = $nl + 1;
                     $s['got'][] = ['ok' => true, 'value' => null];
                     continue;
                 }
-                // Need n more complete lines before consuming.
-                if (substr_count($s['buf'], "\n") < $n + 1) return;
+                if (substr_count($buf, "\n", $pos) < $n + 1) break;
                 $items = [];
-                $pos = $nl + 1;
+                $p = $nl + 1;
                 for ($i = 0; $i < $n; $i++) {
-                    $e = strpos($s['buf'], "\n", $pos);
-                    $items[] = substr($s['buf'], $pos + 1, $e - $pos - 1);
-                    $pos = $e + 1;
+                    $e = strpos($buf, "\n", $p);
+                    $items[] = substr($buf, $p + 1, $e - $p - 1);
+                    $p = $e + 1;
                 }
-                $s['buf'] = substr($s['buf'], $pos);
+                $pos = $p;
                 $s['got'][] = ['ok' => true, 'value' => $items];
                 continue;
             }
-            $s['buf'] = substr($s['buf'], $nl + 1);
-            $line = rtrim($line, "\r");
-            if ($t === '!') continue; // push delivery, not a reply
+            $line = substr($buf, $pos, $nl - $pos);
+            $pos = $nl + 1;
+            if ($t === '!') continue;
             if ($t === '+') {
                 $s['got'][] = ['ok' => true, 'value' => substr($line, 1)];
             } elseif ($t === '$') {
@@ -1238,13 +1334,14 @@ final class Pool
                 $this->fillError($s, new BeatError('protocol',
                     "beat: reply did not match the protocol spec: '$line'"));
                 $s['done'] = true;
-                return;
+                break;
             }
         }
+        $s['buf'] = $pos >= $len ? '' : substr($buf, $pos);
         if (count($s['got']) >= $s['need']) $s['done'] = true;
     }
 
-    public function close(): void
+        public function close(): void
     {
         $this->closed = true;
         foreach ($this->idle as $c) $c->close();
