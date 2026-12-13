@@ -420,3 +420,31 @@ concurrent clients use `Options{NoFastPath: true}` (netpoller) or
 bound concurrency with the pool — that is exactly the documented
 trade-off. Absolute ops/s are load-depressed; re-measure on a quiet
 box before quoting them.
+
+## PHP SDK (`sdk/php`, PHP ≥ 8.1, zero dependencies)
+
+Same spec and patterns as C/Go/JS: typed ops for every protocol
+verb (`ping/get/set/del/incr/incrBy/decr/addSet/hasSet/delSet/
+card/members/expire/ttl/publish`, values to 4096 bytes) plus
+generic `command(name, ...args)`, `Batch` + `pipelineBatch`
+(invalid token anywhere sends nothing, per-command results),
+bounded `Pool` (exclusive checkout, lazy dial, broken discard,
+`pool_exhausted`), `connectWithBackoff` / `reconnect` (dial-only,
+never replays writes), per-op `timeoutMs` (timeout/IO/protocol
+failure closes the client), mTLS via `stream_socket_client` ssl
+context (peer + hostname verification, TLS ≥ 1.2), dedicated
+`Subscription` connection, and the same error-kind taxonomy
+(`BeatError->kind`, `Beat\kind()`, `Beat\dialRetryable()`).
+
+PHP specifics: plain TCP with ext-sockets uses direct
+`socket_write`/`socket_read` + `TCP_NODELAY`, a prepared-line
+cache, a prepared-payload `Batch` cache, and single-`explode`
+pipeline reply parsing; TLS, IPv6, FPM `'persistent' => true`
+and `'noFastPath' => true` use PHP streams with identical API.
+Concurrency is `Pool::runConcurrent()` (one batch per connection
+in flight via `select`) plus Fiber-friendly `acquire()`; PHP
+`select` caps at `FD_SETSIZE` (1024) fds per process, so larger
+connection counts fan out over processes (FPM workers / forks —
+the ramp harness does this). Integration tests against the real
+server incl. mTLS: `sdk/php/test/test.php`. Raw-vs-SDK bench and
+connection ramp: `sdk/php/bench/` (`RESULTS.md`).
