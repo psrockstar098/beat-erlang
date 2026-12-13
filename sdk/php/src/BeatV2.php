@@ -667,6 +667,61 @@ function convertReply(string $expect, array $frame): mixed
     }
 }
 
+// Expect codes for hot paths: any=0 ok=1 value=2 int=3 bool=4 array=5
+// map=6 members/scan=7.
+const EXP = ['any' => 0, 'ok' => 1, 'value' => 2, 'int' => 3, 'bool' => 4,
+    'array' => 5, 'map' => 6, 'members' => 7, 'scan' => 7];
+
+/** Convert a plain reply body at $buf[$off..$off+$len) per expect code. */
+function convertAt(int $code, int $type, string $buf, int $off, int $len): mixed
+{
+    switch ($code) {
+        case 1:
+            if ($type !== REPLY_OK) throw protoErr("expected OK, got type $type");
+            return null;
+        case 2:
+            if ($type === REPLY_NULL) return null;
+            if ($type !== REPLY_VALUE) {
+                throw protoErr("expected VALUE/NULL, got type $type");
+            }
+            return substr($buf, $off, $len);
+        case 3:
+            if ($type !== REPLY_INT || $len !== 8) {
+                throw protoErr("expected INT(8), got type $type len $len");
+            }
+            return readI64($buf, $off);
+        case 4:
+            if ($type !== REPLY_BOOL || $len !== 1 || ord($buf[$off]) > 1) {
+                throw protoErr('expected BOOL(1)');
+            }
+            return $buf[$off] === "\x01";
+        case 5:
+            if ($type !== REPLY_ARRAY) throw protoErr("expected ARRAY, got $type");
+            return parseArrayBody(substr($buf, $off, $len));
+        case 6:
+            if ($type !== REPLY_MAP) throw protoErr("expected MAP, got $type");
+            return parseMapBody(substr($buf, $off, $len));
+        case 7:
+            if ($type !== REPLY_ARRAY || $len < 8) {
+                throw protoErr('expected ARRAY with cursor prefix');
+            }
+            $body = substr($buf, $off, $len);
+            return ['items' => parseArrayBody($body, 8),
+                'nextCursor' => readI64($body)];
+        default:
+            return match ($type) {
+                REPLY_OK => null,
+                REPLY_VALUE => substr($buf, $off, $len),
+                REPLY_NULL => null,
+                REPLY_INT => unpack('q', $buf, $off)[1],
+                REPLY_BOOL => $buf[$off] === "\x01",
+                REPLY_ARRAY => parseArrayBody(substr($buf, $off, $len)),
+                REPLY_MAP => parseMapBody(substr($buf, $off, $len)),
+                default => throw protoErr("unexpected reply type $type"),
+            };
+    }
+}
+
 /** Reusable batch/pipeline builder. BATCH is not a transaction (9A). */
 final class Batch
 {
@@ -808,11 +863,25 @@ final class Client
     /** @var resource|null */
     private $sock = null;
     private string $buf = '';
+    private int $bufOff = 0;
     private bool $closed = true;
     private bool $everConnected = false;
     private array $subs = []; // channel or "p:pattern" => list of callables
     private array $seqSeen = [];
-    private array $hot = [];
+    private ?array $pushCache = null; // [channel, epoch, seq, handlers]
+    // Prepared-frame cache: last key/value per hot op.
+    private ?string $hotGetKey = null;
+    private ?string $hotGetFrame = null;
+    private ?string $hotSetKey = null;
+    private ?string $hotSetVal = null;
+    private ?string $hotSetFrame = null;
+    private ?string $hotIncrKey = null;
+    private ?string $hotIncrFrame = null;
+    private ?string $hotDelKey = null;
+    private ?string $hotDelFrame = null;
+    private ?string $hotPubCh = null;
+    private ?string $hotPubMsg = null;
+    private ?string $hotPubFrame = null;
     private int $nextId = 1;
     public ?array $hello = null;
     public int $protocolVersion = 2;
@@ -877,8 +946,15 @@ final class Client
         if (function_exists('stream_set_chunk_size')) {
             stream_set_chunk_size($sock, 65536);
         }
+        if (!$o['tls'] && function_exists('socket_import_stream')) {
+            $raw = @socket_import_stream($sock);
+            if ($raw !== false) {
+                @socket_set_option($raw, SOL_TCP, TCP_NODELAY, 1);
+            }
+        }
         $this->sock = $sock;
         $this->buf = '';
+        $this->bufOff = 0;
         try {
             $this->helloSync();
             $this->closed = false;
@@ -1010,7 +1086,14 @@ final class Client
     private function writeAll(string $payload, bool $mutation): void
     {
         $len = strlen($payload);
-        $written = 0;
+        $n = @fwrite($this->sock, $payload);
+        if ($n === $len) return;
+        if ($n === false || $n === 0) {
+            $this->teardown();
+            throw new BeatV2Error('io', 'beat v2: write failed', null,
+                $mutation ? 'MAYBE_COMMITTED' : 'NOT_EXECUTED');
+        }
+        $written = $n;
         while ($written < $len) {
             $n = @fwrite($this->sock, substr($payload, $written));
             if ($n === false || $n === 0) {
@@ -1025,10 +1108,18 @@ final class Client
     private function readFrame(bool $mutation, ?float $deadline = null): array
     {
         while (true) {
-            if (strlen($this->buf) >= 8) {
-                $frame = decodeFrame($this->buf, 0, $this->hello['maxFrameBody']);
+            if (strlen($this->buf) - $this->bufOff >= 8) {
+                $frame = decodeFrame($this->buf, $this->bufOff,
+                    $this->hello['maxFrameBody']);
                 if ($frame !== null) {
-                    $this->buf = substr($this->buf, $frame['consumed']);
+                    $this->bufOff += $frame['consumed'];
+                    if ($this->bufOff === strlen($this->buf)) {
+                        $this->buf = '';
+                        $this->bufOff = 0;
+                    } elseif ($this->bufOff > 65536) {
+                        $this->buf = substr($this->buf, $this->bufOff);
+                        $this->bufOff = 0;
+                    }
                     return $frame;
                 }
             }
@@ -1055,20 +1146,61 @@ final class Client
                         : 'beat v2: connection closed',
                     null, $mutation ? 'MAYBE_COMMITTED' : 'NOT_EXECUTED');
             }
-            $this->buf .= $chunk;
+            if ($this->bufOff > 0) {
+                $this->buf = substr($this->buf, $this->bufOff) . $chunk;
+                $this->bufOff = 0;
+            } else {
+                $this->buf .= $chunk;
+            }
         }
     }
 
     private function routePush(array $frame): array
     {
-        $msg = parsePushBody($frame['body']);
+        return $this->routePushBody($frame['body'], 0, strlen($frame['body']));
+    }
+
+    private function routePushBody(string $buf, int $off, int $len): array
+    {
+        $cache = $this->pushCache;
+        if ($cache !== null && $len >= 2) {
+            $clen = unpack('v', $buf, $off)[1];
+            if (2 + $clen + 2 <= $len &&
+                substr($buf, $off + 2, $clen) === $cache[0] &&
+                substr($buf, $off + 2 + $clen, 2) === "\x00\x00") {
+                $seqOff = $off + 4 + $clen;
+                if ($seqOff + 16 <= $off + $len) {
+                    $seq = readI64($buf, $seqOff);
+                    $epoch = readI64($buf, $seqOff + 8);
+                    if ($epoch === $cache[1]) {
+                        $msg = ['channel' => $cache[0], 'pattern' => null,
+                            'seq' => $seq, 'epoch' => $epoch,
+                            'message' => substr($buf, $seqOff + 16,
+                                $off + $len - $seqOff - 16),
+                            'gap' => $seq !== $cache[2] + 1];
+                        $this->pushCache = [$cache[0], $epoch, $seq, $cache[3]];
+                        if ($msg['gap'] && $this->opts['onGap']) {
+                            ($this->opts['onGap'])($msg);
+                        }
+                        if ($cache[3]) {
+                            foreach ($cache[3] as $h) $h($msg);
+                        } elseif ($this->opts['onPush']) {
+                            ($this->opts['onPush'])($msg);
+                        }
+                        return $msg;
+                    }
+                }
+            }
+        }
+        $msg = parsePushBody(substr($buf, $off, $len));
         $seenKey = $msg['epoch'] . ':' . $msg['channel'];
         $prev = $this->seqSeen[$seenKey] ?? null;
         $msg['gap'] = $prev !== null && $msg['seq'] !== $prev + 1;
         $this->seqSeen[$seenKey] = $msg['seq'];
         if ($msg['gap'] && $this->opts['onGap']) ($this->opts['onGap'])($msg);
         $delivered = false;
-        foreach ($this->subs[$msg['channel']] ?? [] as $h) {
+        $handlers = $this->subs[$msg['channel']] ?? [];
+        foreach ($handlers as $h) {
             $h($msg);
             $delivered = true;
         }
@@ -1077,6 +1209,12 @@ final class Client
                 $h($msg);
                 $delivered = true;
             }
+        } else {
+            if ($cache !== null) {
+                $this->seqSeen[$cache[1] . ':' . $cache[0]] = $cache[2];
+            }
+            $this->pushCache = [$msg['channel'], $msg['epoch'], $msg['seq'],
+                $handlers];
         }
         if (!$delivered && $this->opts['onPush']) ($this->opts['onPush'])($msg);
         return $msg;
@@ -1085,31 +1223,183 @@ final class Client
     /** Read available pushes for up to $timeout seconds (subscribe poll). */
     public function pump(?float $timeout): void
     {
-        if (strlen($this->buf) >= 8) {
-            $frame = decodeFrame($this->buf, 0, $this->hello['maxFrameBody']);
-            if ($frame !== null) {
-                $this->buf = substr($this->buf, $frame['consumed']);
-                if ($frame['type'] === REPLY_PUSH) $this->routePush($frame);
-                return;
+        $buf = $this->buf;
+        $off = $this->bufOff;
+        if (strlen($buf) - $off < 8) {
+            $read = [$this->sock];
+            $write = $except = null;
+            $sec = $timeout === null ? null : (int)$timeout;
+            $usec = $timeout === null ? 0 : (int)(($timeout - $sec) * 1000000);
+            if (@stream_select($read, $write, $except, $sec, $usec) < 1) return;
+            $chunk = fread($this->sock, 65536);
+            if ($chunk === false || $chunk === '') {
+                $this->teardown();
+                throw new BeatV2Error('closed', 'beat v2: connection closed');
+            }
+            $buf = $off > 0 ? substr($buf, $off) . $chunk : $buf . $chunk;
+            $off = 0;
+        }
+        $len = strlen($buf);
+        while ($len - $off >= 8) {
+            $bodyLen = unpack('V', $buf, $off + 4)[1];
+            $total = 8 + ((ord($buf[$off + 1]) & 2) ? 4 : 0) + $bodyLen;
+            if ($len - $off < $total) break;
+            $type = ord($buf[$off]);
+            $p = $off + 8 + ((ord($buf[$off + 1]) & 2) ? 4 : 0);
+            if (ord($buf[$off + 1]) & 0x10) {
+                $p += unpack('v', $buf, $p)[1];
+            }
+            $off += $total;
+            if ($type === REPLY_PUSH) {
+                $this->routePushBody($buf, $p, $off - $p);
             }
         }
-        $read = [$this->sock];
-        $write = $except = null;
-        $sec = $timeout === null ? null : (int)$timeout;
-        $usec = $timeout === null ? 0 : (int)(($timeout - $sec) * 1000000);
-        if (@stream_select($read, $write, $except, $sec, $usec) < 1) return;
-        $chunk = fread($this->sock, 65536);
-        if ($chunk === false || $chunk === '') {
-            $this->teardown();
-            throw new BeatV2Error('closed', 'beat v2: connection closed');
+        $this->buf = $off > 0 ? substr($buf, $off) : $buf;
+        $this->bufOff = 0;
+    }
+
+    // Prepared pipeline/batch plan, cached on Batch by version:
+    // [payload, slotIndices, expectCodes, quietMask, mutation, n]
+    private function plan(Batch|array $ops, ?array $batchOpts): array
+    {
+        $isBatch = $ops instanceof Batch;
+        $list = $isBatch ? $ops->ops : $ops;
+        if ($isBatch) {
+            $cached = $batchOpts !== null ? $ops->batchCache : $ops->cache;
+            if ($cached !== null && $cached[0] === $ops->version) {
+                return $cached[1];
+            }
         }
-        $this->buf .= $chunk;
-        while (strlen($this->buf) >= 8) {
-            $frame = decodeFrame($this->buf, 0, $this->hello['maxFrameBody']);
-            if ($frame === null) break;
-            $this->buf = substr($this->buf, $frame['consumed']);
-            if ($frame['type'] === REPLY_PUSH) $this->routePush($frame);
+        $frames = [];
+        foreach ($list as $d) {
+            featureGate($d, $this->hello['features']);
+            if ($batchOpts !== null && in_array($d['name'],
+                    ['hello', 'quit', 'subscribe', 'psubscribe',
+                     'unsubscribe', 'auth', 'batch'], true)) {
+                throw localErr($d['name'] . ' illegal inside BATCH (spec 9A)');
+            }
+            $frames[] = encodeOp($d, $this->lim());
         }
+        if ($batchOpts !== null) {
+            $ext = buildExt($batchOpts['durability'] ?? null,
+                $batchOpts['deadlineMs'] ?? null,
+                $batchOpts['idempotencyKey'] ?? null,
+                $batchOpts['traceId'] ?? null);
+            $payload = encodeFrame(OP_BATCH, null, implode('', $frames),
+                false, $batchOpts['id'] ?? null, $ext, true);
+        } else {
+            $payload = implode('', $frames);
+        }
+        $n = count($list);
+        $expect = [];
+        $quiet = [];
+        $slots = [];
+        $mutation = false;
+        $anyQuiet = false;
+        foreach ($list as $i => $d) {
+            $expect[$i] = EXP[EXPECT[$d['name']] ?? 'any'];
+            if (isset(WRITE_OPS[$d['name']]) || $d['name'] === 'publish') {
+                $mutation = true;
+            }
+            if (!empty($d['opts']['quiet'])) {
+                $quiet[$i] = 1;
+                $anyQuiet = true;
+            } else {
+                $quiet[$i] = 0;
+                $slots[] = $i;
+            }
+        }
+        $plan = [$payload, $slots, $expect, $anyQuiet ? $quiet : null,
+            $mutation, $n];
+        if ($isBatch && ($batchOpts === null ||
+                (!isset($batchOpts['id']) && !isset($batchOpts['durability']) &&
+                 !isset($batchOpts['deadlineMs']) &&
+                 !isset($batchOpts['idempotencyKey']) &&
+                 !isset($batchOpts['traceId'])))) {
+            if ($batchOpts !== null) $ops->batchCache = [$ops->version, $plan];
+            else $ops->cache = [$ops->version, $plan];
+        }
+        return $plan;
+    }
+
+    /** Hot sync op: prepared frame, inline reply scan. */
+    private function fastOp(string $frame, int $expect, bool $mutation): mixed
+    {
+        $n = @fwrite($this->sock, $frame);
+        if ($n !== strlen($frame)) {
+            if ($n === false || $n === 0) {
+                $this->teardown();
+                throw new BeatV2Error('io', 'beat v2: write failed', null,
+                    $mutation ? 'MAYBE_COMMITTED' : 'NOT_EXECUTED');
+            }
+            $this->writeAll(substr($frame, $n), $mutation);
+        }
+        $buf = $this->buf;
+        $off = $this->bufOff;
+        while (true) {
+            if (strlen($buf) - $off >= 8) {
+                $type = ord($buf[$off]);
+                $flags = ord($buf[$off + 1]);
+                $bodyLen = unpack('V', $buf, $off + 4)[1];
+                $total = 8 + (($flags & 2) ? 4 : 0) + $bodyLen;
+                if (strlen($buf) - $off >= $total) {
+                    if ($flags === 0 && $type <= 6) {
+                        $this->buf = $off + $total < strlen($buf)
+                            ? substr($buf, $off + $total) : '';
+                        $this->bufOff = 0;
+                        $this->lastMeta = null;
+                        if ($expect === 1) {
+                            if ($type !== REPLY_OK) {
+                                throw protoErr("expected OK, got type $type");
+                            }
+                            return null;
+                        }
+                        if ($expect === 2) {
+                            if ($type === REPLY_NULL) return null;
+                            if ($type !== REPLY_VALUE) {
+                                throw protoErr(
+                                    "expected VALUE/NULL, got type $type");
+                            }
+                            return substr($buf, $off + 8, $bodyLen);
+                        }
+                        if ($expect === 3) {
+                            if ($type !== REPLY_INT || $bodyLen !== 8) {
+                                throw protoErr(
+                                    "expected INT(8), got type $type");
+                            }
+                            return readI64($buf, $off + 8);
+                        }
+                        return convertAt($expect, $type, $buf, $off + 8,
+                            $bodyLen);
+                    }
+                    break; // general path below
+                }
+            }
+            $chunk = @fread($this->sock, 65536);
+            if ($chunk === false || $chunk === '') {
+                $meta = $this->sock ? stream_get_meta_data($this->sock) : [];
+                $timedOut = !empty($meta['timed_out']);
+                $this->teardown();
+                throw new BeatV2Error($timedOut ? 'timeout' : 'closed',
+                    $timedOut ? 'beat v2: operation timed out'
+                        : 'beat v2: connection closed',
+                    null, $mutation ? 'MAYBE_COMMITTED' : 'NOT_EXECUTED');
+            }
+            $buf = $off > 0 ? substr($buf, $off) . $chunk : $buf . $chunk;
+            $off = 0;
+        }
+        $this->buf = $buf;
+        $this->bufOff = $off;
+        do {
+            $reply = $this->readFrame($mutation);
+            if ($reply['type'] === REPLY_PUSH) $this->routePush($reply);
+        } while ($reply['type'] === REPLY_PUSH);
+        $this->lastMeta = $reply['ext'];
+        if ($reply['type'] === REPLY_ERROR) {
+            throw parseErrorBody($reply['body'], $reply['ext']);
+        }
+        return convertAt($expect, $reply['type'], $reply['body'], 0,
+            strlen($reply['body']));
     }
 
     private function op(array $d): mixed
@@ -1117,19 +1407,7 @@ final class Client
         $this->ensure();
         $opts = $d['opts'] ?? [];
         featureGate($d, $this->hello['features']);
-        $frame = null;
-        if (!$opts && in_array($d['name'], ['get', 'incr', 'set'], true)) {
-            $h = $this->hot[$d['name']] ?? null;
-            if ($h !== null && $h[0] === ($d['key'] ?? null) &&
-                $h[1] === ($d['value'] ?? null)) {
-                $frame = $h[2];
-            } else {
-                $frame = encodeOp($d, $this->lim());
-                $this->hot[$d['name']] = [$d['key'] ?? null, $d['value'] ?? null, $frame];
-            }
-        } else {
-            $frame = encodeOp($d, $this->lim());
-        }
+        $frame = encodeOp($d, $this->lim());
         $mutation = isset(WRITE_OPS[$d['name']]) || $d['name'] === 'publish';
         $this->writeAll($frame, $mutation);
         if (!empty($opts['quiet'])) return null;
@@ -1143,7 +1421,8 @@ final class Client
         if ($reply['type'] === REPLY_ERROR) {
             throw parseErrorBody($reply['body'], $reply['ext']);
         }
-        $value = convertReply(EXPECT[$d['name']] ?? 'any', $reply);
+        $value = convertAt(EXP[EXPECT[$d['name']] ?? 'any'], $reply['type'],
+            $reply['body'], 0, strlen($reply['body']));
         if (!empty($opts['meta'])) {
             return ['value' => $value, 'ext' => $reply['ext'], 'id' => $reply['id']];
         }
@@ -1154,60 +1433,104 @@ final class Client
     public function pipeline(Batch|array $ops, ?float $timeout = null): array
     {
         $this->ensure();
-        $isBatch = $ops instanceof Batch;
-        $list = $isBatch ? $ops->ops : $ops;
-        if ($isBatch && ($ops->cache['version'] ?? null) === $ops->version) {
-            $payload = $ops->cache['payload'];
-            $slots = $ops->cache['slots'];
-            $results = $ops->cache['results'];
-        } else {
-            $frames = [];
-            foreach ($list as $d) {
-                featureGate($d, $this->hello['features']);
-                $frames[] = encodeOp($d, $this->lim());
+        [$payload, $slots, $expect, $quiet, $mutation, $n] =
+            $this->plan($ops, null);
+        $results = array_fill(0, $n, null);
+        if ($quiet !== null) {
+            foreach ($quiet as $i => $q) {
+                if ($q) $results[$i] = [true, null];
             }
-            $payload = implode('', $frames);
-            $slots = [];
-            $results = array_fill(0, count($list), null);
-            foreach ($list as $i => $d) {
-                if (!empty($d['opts']['quiet'])) {
-                    $results[$i] = [true, null];
-                } else {
-                    $slots[] = [$i, EXPECT[$d['name']] ?? 'any'];
-                }
-            }
-            if ($isBatch) {
-                $ops->cache = ['version' => $ops->version, 'payload' => $payload,
-                    'slots' => $slots, 'results' => $results];
-            }
-        }
-        $mutation = false;
-        foreach ($list as $d) {
-            if (isset(WRITE_OPS[$d['name']])) $mutation = true;
         }
         $this->writeAll($payload, $mutation);
+        if (!$slots) return $results;
         $deadline = $timeout ? microtime(true) + $timeout : null;
+        $buf = $this->buf;
+        $off = $this->bufOff;
+        $next = 0;
+        $slotCount = count($slots);
+        $maxBody = $this->hello['maxFrameBody'];
         try {
-            foreach ($slots as [$i, $expect]) {
-                do {
-                    $reply = $this->readFrame($mutation, $deadline);
-                    if ($reply['type'] === REPLY_PUSH) $this->routePush($reply);
-                } while ($reply['type'] === REPLY_PUSH);
-                if ($reply['type'] === REPLY_ERROR) {
-                    $results[$i] = [false, parseErrorBody($reply['body'], $reply['ext'])];
-                } else {
-                    try {
-                        $results[$i] = [true, convertReply($expect, $reply)];
-                    } catch (BeatV2Error $e) {
-                        $results[$i] = [false, $e];
+            while ($next < $slotCount) {
+                $len = strlen($buf);
+                while ($len - $off >= 8) {
+                    $type = ord($buf[$off]);
+                    $flags = ord($buf[$off + 1]);
+                    $bodyLen = unpack('V', $buf, $off + 4)[1];
+                    if ($bodyLen > $maxBody) {
+                        throw protoErr('reply body_len exceeds negotiated cap');
                     }
+                    $total = 8 + (($flags & 2) ? 4 : 0) + $bodyLen;
+                    if ($len - $off < $total) break;
+                    $p = $off + 8 + (($flags & 2) ? 4 : 0);
+                    $ext = null;
+                    if ($flags & 0x10) {
+                        if ($bodyLen < 2) throw protoErr('HAS_EXT with body_len < 2');
+                        $extLen = unpack('v', $buf, $p)[1];
+                        if ($extLen < 2 || $extLen > $bodyLen) {
+                            throw protoErr('ext_len out of range');
+                        }
+                        $ext = parseExt($buf, $p, $extLen);
+                        $p += $extLen;
+                    }
+                    $off += $total;
+                    if ($type === REPLY_PUSH) {
+                        $this->routePushBody($buf, $p, $off - $p);
+                        continue;
+                    }
+                    if ($flags & ~0x16) {
+                        throw protoErr('reserved reply flag bits set');
+                    }
+                    $i = $slots[$next++];
+                    if ($type === REPLY_ERROR) {
+                        $results[$i] = [false,
+                            parseErrorBody(substr($buf, $p, $off - $p), $ext)];
+                    } else {
+                        try {
+                            $results[$i] = [true, convertAt($expect[$i],
+                                $type, $buf, $p, $off - $p)];
+                        } catch (BeatV2Error $e) {
+                            $results[$i] = [false, $e];
+                        }
+                    }
+                    if ($next >= $slotCount) break;
                 }
+                if ($next >= $slotCount) break;
+                if ($deadline !== null) {
+                    $remain = $deadline - microtime(true);
+                    if ($remain <= 0) {
+                        $this->teardown();
+                        throw new BeatV2Error('timeout',
+                            'beat v2: operation timed out', null,
+                            $mutation ? 'MAYBE_COMMITTED' : 'NOT_EXECUTED');
+                    }
+                    $this->setTimeout($remain);
+                }
+                $chunk = @fread($this->sock, 65536);
+                if ($deadline !== null && $this->sock !== null) {
+                    $this->setTimeout($this->opts['timeout']);
+                }
+                if ($chunk === false || $chunk === '') {
+                    $meta = $this->sock ? stream_get_meta_data($this->sock) : [];
+                    $timedOut = !empty($meta['timed_out']);
+                    $this->teardown();
+                    throw new BeatV2Error($timedOut ? 'timeout' : 'closed',
+                        $timedOut ? 'beat v2: operation timed out'
+                            : 'beat v2: connection closed',
+                        null, $mutation ? 'MAYBE_COMMITTED' : 'NOT_EXECUTED');
+                }
+                $buf = $off > 0 ? substr($buf, $off) . $chunk : $buf . $chunk;
+                $off = 0;
             }
         } catch (BeatV2Error $e) {
-            foreach ($slots as [$i]) {
+            $this->buf = $off > 0 ? substr($buf, $off) : $buf;
+            $this->bufOff = 0;
+            foreach ($slots as $i) {
                 $results[$i] ??= [false, $e];
             }
+            return $results;
         }
+        $this->buf = $off < strlen($buf) ? substr($buf, $off) : '';
+        $this->bufOff = 0;
         return $results;
     }
 
@@ -1215,11 +1538,10 @@ final class Client
     public function batch(Batch|array $ops, array $opts = []): array
     {
         $this->ensure();
-        $isBatch = $ops instanceof Batch;
-        $list = $isBatch ? $ops->ops : $ops;
         if (!($this->hello['features'] & FEATURE_BATCH)) {
             throw new BeatV2Error('server', 'beat v2: BATCH not negotiated', 5);
         }
+        $list = $ops instanceof Batch ? $ops->ops : $ops;
         if (count($list) > ($this->hello['maxBatchOps'] ?: 10000)) {
             throw localErr('batch ' . count($list) . ' > maxBatchOps', 10);
         }
@@ -1227,52 +1549,15 @@ final class Client
             throw localErr('idempotencyKey on outer BATCH invalid '
                 . '(per-sub-op only, spec 14)');
         }
-        foreach ($list as $d) {
-            if (in_array($d['name'], ['hello', 'quit', 'subscribe',
-                'psubscribe', 'unsubscribe', 'auth', 'batch'], true)) {
-                throw localErr($d['name'] . ' illegal inside BATCH (spec 9A)');
+        [$payload, $slots, $expect, $quiet, $mutation, $n] =
+            $this->plan($ops, $opts);
+        $results = array_fill(0, $n, null);
+        if ($quiet !== null) {
+            foreach ($quiet as $i => $q) {
+                if ($q) $results[$i] = [true, null];
             }
         }
-        $cacheable = $isBatch && !isset($opts['id']) &&
-            !isset($opts['durability']) && !isset($opts['deadlineMs']) &&
-            !isset($opts['idempotencyKey']) && !isset($opts['traceId']);
-        if ($cacheable && ($ops->batchCache['version'] ?? null) === $ops->version) {
-            $frame = $ops->batchCache['frame'];
-            $slots = $ops->batchCache['slots'];
-            $all = $ops->batchCache['all'];
-        } else {
-            $frames = [];
-            foreach ($list as $d) {
-                featureGate($d, $this->hello['features']);
-                $frames[] = encodeOp($d, $this->lim());
-            }
-            $ext = buildExt($opts['durability'] ?? null,
-                $opts['deadlineMs'] ?? null, $opts['idempotencyKey'] ?? null,
-                $opts['traceId'] ?? null);
-            $frame = encodeFrame(OP_BATCH, null, implode('', $frames),
-                false, $opts['id'] ?? null, $ext, true);
-            $slots = [];
-            $all = [];
-            foreach ($list as $i => $d) {
-                $s = [$i, EXPECT[$d['name']] ?? 'any',
-                    !empty($d['opts']['quiet'])];
-                $all[] = $s;
-                if (!$s[2]) $slots[] = $s;
-            }
-            if ($cacheable) {
-                $ops->batchCache = ['version' => $ops->version,
-                    'frame' => $frame, 'slots' => $slots, 'all' => $all];
-            }
-        }
-        $results = array_fill(0, count($list), null);
-        foreach ($all as [$i, , $quiet]) {
-            if ($quiet) $results[$i] = [true, null];
-        }
-        $mutation = false;
-        foreach ($list as $d) {
-            if (isset(WRITE_OPS[$d['name']])) $mutation = true;
-        }
-        $this->writeAll($frame, $mutation);
+        $this->writeAll($payload, $mutation);
         $next = 0;
         while (true) {
             $reply = $this->readFrame($mutation);
@@ -1287,7 +1572,8 @@ final class Client
                 throw protoErr('expected BATCH_REPLY, got type ' . $reply['type']);
             }
             $this->lastMeta = $reply['ext'];
-            $next = $this->collectBatch($reply, $slots, $results, $next);
+            $next = $this->collectBatch($reply['body'], $slots, $expect,
+                $results, $next);
             if (!($reply['flags'] & FLAG_MORE)) break;
         }
         if ($next !== count($slots)) {
@@ -1299,36 +1585,59 @@ final class Client
         return $results;
     }
 
-    private function collectBatch(array $frame, array $slots,
+    private function collectBatch(string $body, array $slots, array $expect,
                                   array &$results, int $next): int
     {
-        $body = $frame['body'];
         $off = 0;
-        while ($off < strlen($body)) {
-            $sub = decodeFrame($body, $off, $this->hello['maxFrameBody']);
-            if ($sub === null || $sub['consumed'] === 0) {
+        $len = strlen($body);
+        $maxBody = $this->hello['maxFrameBody'];
+        while ($off < $len) {
+            if ($len - $off < 8) {
                 throw protoErr('BATCH_REPLY sub-frames do not tile body');
             }
-            if ($sub['type'] === REPLY_BATCH || $sub['type'] === REPLY_PUSH) {
+            $type = ord($body[$off]);
+            $flags = ord($body[$off + 1]);
+            if ($type === REPLY_BATCH || $type === REPLY_PUSH) {
                 throw protoErr('nested BATCH_REPLY/PUSH inside batch');
             }
-            $off += $sub['consumed'];
+            if ($flags & ~0x16) {
+                throw protoErr('reserved reply flag bits set');
+            }
+            $bodyLen = unpack('V', $body, $off + 4)[1];
+            if ($bodyLen > $maxBody) {
+                throw protoErr('reply body_len exceeds negotiated cap');
+            }
+            $total = 8 + (($flags & 2) ? 4 : 0) + $bodyLen;
+            if ($off + $total > $len) {
+                throw protoErr('BATCH_REPLY sub-frames do not tile body');
+            }
             if ($next >= count($slots)) {
                 throw protoErr('more batch reply slots than sub-ops');
             }
-            [$i, $expect] = $slots[$next++];
-            if ($sub['type'] === REPLY_ERROR) {
-                $results[$i] = [false, parseErrorBody($sub['body'], $sub['ext'])];
+            $i = $slots[$next++];
+            $p = $off + 8 + (($flags & 2) ? 4 : 0);
+            $ext = null;
+            if ($flags & 0x10) {
+                if ($bodyLen < 2) throw protoErr('HAS_EXT with body_len < 2');
+                $extLen = unpack('v', $body, $p)[1];
+                if ($extLen < 2 || $extLen > $bodyLen) {
+                    throw protoErr('ext_len out of range');
+                }
+                $ext = parseExt($body, $p, $extLen);
+                $p += $extLen;
+            }
+            $off += $total;
+            if ($type === REPLY_ERROR) {
+                $results[$i] = [false,
+                    parseErrorBody(substr($body, $p, $off - $p), $ext)];
             } else {
                 try {
-                    $results[$i] = [true, convertReply($expect, $sub)];
+                    $results[$i] = [true, convertAt($expect[$i], $type,
+                        $body, $p, $off - $p)];
                 } catch (BeatV2Error $e) {
                     $results[$i] = [false, $e];
                 }
             }
-        }
-        if ($off !== strlen($body)) {
-            throw protoErr('BATCH_REPLY body does not tile');
         }
         return $next;
     }
@@ -1340,18 +1649,57 @@ final class Client
     }
     public function get(string $key, array $opts = []): mixed
     {
+        if (!$opts && !$this->closed) {
+            if ($this->hotGetFrame !== null && $this->hotGetKey === $key) {
+                return $this->fastOp($this->hotGetFrame, 2, false);
+            }
+            $frame = encodeOp(['name' => 'get', 'key' => $key], $this->lim());
+            $this->hotGetKey = $key;
+            $this->hotGetFrame = $frame;
+            return $this->fastOp($frame, 2, false);
+        }
         return $this->op(['name' => 'get', 'key' => $key, 'opts' => $opts]);
     }
     public function set(string $key, string $value, array $opts = []): mixed
     {
+        if (!$opts && !$this->closed) {
+            if ($this->hotSetFrame !== null && $this->hotSetKey === $key &&
+                $this->hotSetVal === $value) {
+                return $this->fastOp($this->hotSetFrame, 1, true);
+            }
+            $frame = encodeOp(['name' => 'set', 'key' => $key,
+                'value' => $value], $this->lim());
+            $this->hotSetKey = $key;
+            $this->hotSetVal = $value;
+            $this->hotSetFrame = $frame;
+            return $this->fastOp($frame, 1, true);
+        }
         return $this->op(['name' => 'set', 'key' => $key, 'value' => $value, 'opts' => $opts]);
     }
     public function del(string $key, array $opts = []): int
     {
+        if (!$opts && !$this->closed) {
+            if ($this->hotDelFrame !== null && $this->hotDelKey === $key) {
+                return $this->fastOp($this->hotDelFrame, 3, true);
+            }
+            $frame = encodeOp(['name' => 'del', 'key' => $key], $this->lim());
+            $this->hotDelKey = $key;
+            $this->hotDelFrame = $frame;
+            return $this->fastOp($frame, 3, true);
+        }
         return $this->op(['name' => 'del', 'key' => $key, 'opts' => $opts]);
     }
     public function incr(string $key, array $opts = []): int
     {
+        if (!$opts && !$this->closed) {
+            if ($this->hotIncrFrame !== null && $this->hotIncrKey === $key) {
+                return $this->fastOp($this->hotIncrFrame, 3, true);
+            }
+            $frame = encodeOp(['name' => 'incr', 'key' => $key], $this->lim());
+            $this->hotIncrKey = $key;
+            $this->hotIncrFrame = $frame;
+            return $this->fastOp($frame, 3, true);
+        }
         return $this->op(['name' => 'incr', 'key' => $key, 'opts' => $opts]);
     }
     public function incrBy(string $key, int $delta, array $opts = []): int
@@ -1422,6 +1770,18 @@ final class Client
     public function publish(string $channel, string $message,
                             array $opts = []): int
     {
+        if (!$opts && !$this->closed) {
+            if ($this->hotPubFrame !== null && $this->hotPubCh === $channel &&
+                $this->hotPubMsg === $message) {
+                return $this->fastOp($this->hotPubFrame, 3, true);
+            }
+            $frame = encodeOp(['name' => 'publish', 'channel' => $channel,
+                'message' => $message], $this->lim());
+            $this->hotPubCh = $channel;
+            $this->hotPubMsg = $message;
+            $this->hotPubFrame = $frame;
+            return $this->fastOp($frame, 3, true);
+        }
         return $this->op(['name' => 'publish', 'channel' => $channel,
             'message' => $message, 'opts' => $opts]);
     }
@@ -1503,6 +1863,7 @@ final class Client
             if ($onMessage) $onMessage($msg);
         };
         $key = $pattern ? 'p:' . $channel : $channel;
+        $this->pushCache = null;
         $this->subs[$key][] = $handler;
         try {
             if ($pattern) {
@@ -1524,6 +1885,7 @@ final class Client
     }
     public function unsubscribeLocal(string $channel, bool $pattern): void
     {
+        $this->pushCache = null;
         unset($this->subs[$pattern ? 'p:' . $channel : $channel]);
         if (!$this->closed) {
             try {
@@ -1535,6 +1897,7 @@ final class Client
     }
     public function unsubscribe(?string $channel = null): mixed
     {
+        $this->pushCache = null;
         if ($channel !== null) unset($this->subs[$channel]);
         else $this->subs = [];
         return $this->op(['name' => 'unsubscribe', 'channel' => $channel]);
@@ -1550,53 +1913,82 @@ final class Client
     {
         stream_set_blocking($this->sock, $b);
     }
-    /** Send a pipeline payload; returns [slots, results] to collect. */
+    /** Send a pipeline payload; returns [state, results] to collect.
+     *  state = [slotIndices, expectCodes, next]. */
     public function beginPipeline(Batch|array $ops): array
     {
         $this->ensure();
-        $list = $ops instanceof Batch ? $ops->ops : $ops;
-        $frames = [];
-        foreach ($list as $d) {
-            featureGate($d, $this->hello['features']);
-            $frames[] = encodeOp($d, $this->lim());
+        [$payload, $slots, $expect, $quiet, $mutation, $n] =
+            $this->plan($ops, null);
+        $results = array_fill(0, $n, null);
+        if ($quiet !== null) {
+            foreach ($quiet as $i => $q) {
+                if ($q) $results[$i] = [true, null];
+            }
         }
-        $slots = [];
-        $results = array_fill(0, count($list), null);
-        foreach ($list as $i => $d) {
-            if (!empty($d['opts']['quiet'])) $results[$i] = [true, null];
-            else $slots[] = [$i, EXPECT[$d['name']] ?? 'any'];
-        }
-        $this->writeAll(implode('', $frames), true);
-        return [$slots, $results];
+        $this->writeAll($payload, $mutation);
+        return [[$slots, $expect, 0], $results];
     }
-    /** Collect one reply if buffered/available; returns remaining count. */
-    public function pollPipeline(array &$slots, array &$results): int
+    /** Collect buffered replies; returns remaining count. */
+    public function pollPipeline(array &$state, array &$results): int
     {
-        while ($slots) {
-            if (strlen($this->buf) < 8) break;
-            $frame = decodeFrame($this->buf, 0, $this->hello['maxFrameBody']);
-            if ($frame === null) break;
-            $this->buf = substr($this->buf, $frame['consumed']);
-            if ($frame['type'] === REPLY_PUSH) {
-                $this->routePush($frame);
+        [$slots, $expect, $next] = $state;
+        $slotCount = count($slots);
+        $buf = $this->buf;
+        $off = $this->bufOff;
+        $len = strlen($buf);
+        $maxBody = $this->hello['maxFrameBody'];
+        while ($next < $slotCount && $len - $off >= 8) {
+            $type = ord($buf[$off]);
+            $flags = ord($buf[$off + 1]);
+            $bodyLen = unpack('V', $buf, $off + 4)[1];
+            if ($bodyLen > $maxBody) {
+                throw protoErr('reply body_len exceeds negotiated cap');
+            }
+            $total = 8 + (($flags & 2) ? 4 : 0) + $bodyLen;
+            if ($len - $off < $total) break;
+            $p = $off + 8 + (($flags & 2) ? 4 : 0);
+            $ext = null;
+            if ($flags & 0x10) {
+                if ($bodyLen < 2) throw protoErr('HAS_EXT with body_len < 2');
+                $extLen = unpack('v', $buf, $p)[1];
+                if ($extLen < 2 || $extLen > $bodyLen) {
+                    throw protoErr('ext_len out of range');
+                }
+                $ext = parseExt($buf, $p, $extLen);
+                $p += $extLen;
+            }
+            $off += $total;
+            if ($type === REPLY_PUSH) {
+                $this->routePushBody($buf, $p, $off - $p);
                 continue;
             }
-            [$i, $expect] = array_shift($slots);
-            if ($frame['type'] === REPLY_ERROR) {
-                $results[$i] = [false, parseErrorBody($frame['body'], $frame['ext'])];
+            $i = $slots[$next++];
+            if ($type === REPLY_ERROR) {
+                $results[$i] = [false,
+                    parseErrorBody(substr($buf, $p, $off - $p), $ext)];
             } else {
                 try {
-                    $results[$i] = [true, convertReply($expect, $frame)];
+                    $results[$i] = [true, convertAt($expect[$i], $type,
+                        $buf, $p, $off - $p)];
                 } catch (BeatV2Error $e) {
                     $results[$i] = [false, $e];
                 }
             }
         }
-        return count($slots);
+        $this->buf = $off > 0 ? substr($buf, $off) : $buf;
+        $this->bufOff = 0;
+        $state[2] = $next;
+        return $slotCount - $next;
     }
     public function feedBuffer(string $chunk): void
     {
-        $this->buf .= $chunk;
+        if ($this->bufOff > 0) {
+            $this->buf = substr($this->buf, $this->bufOff) . $chunk;
+            $this->bufOff = 0;
+        } else {
+            $this->buf .= $chunk;
+        }
     }
 }
 
@@ -1637,6 +2029,9 @@ final class Pool
 {
     /** @var Client[] */
     private array $idle = [];
+    /** @var Client[] round-robin set for direct ops */
+    private array $clients = [];
+    private int $rr = 0;
     private int $size;
     private array $opts;
 
@@ -1651,7 +2046,9 @@ final class Pool
         $p = new Pool($opts);
         if ($opts['prewarm'] ?? true) {
             for ($i = 0; $i < $p->size; $i++) {
-                $p->idle[] = Client::connect($opts);
+                $c = Client::connect($opts);
+                $p->idle[] = $c;
+                $p->clients[] = $c;
             }
         }
         return $p;
@@ -1682,6 +2079,54 @@ final class Pool
         }
     }
 
+    // Direct hot ops round-robin over the prewarmed clients (no
+    // acquire/release churn); falls back to do() when not prewarmed.
+    private function pick(): ?Client
+    {
+        $cs = $this->clients;
+        $n = count($cs);
+        for ($k = 0; $k < $n; $k++) {
+            $c = $cs[$this->rr++ % $n];
+            if (!$c->isClosed()) return $c;
+        }
+        return null;
+    }
+    public function get(string $key, array $opts = []): mixed
+    {
+        $c = $this->pick();
+        return $c ? $c->get($key, $opts) : $this->do(fn(Client $x) => $x->get($key, $opts));
+    }
+    public function set(string $key, string $value, array $opts = []): mixed
+    {
+        $c = $this->pick();
+        return $c ? $c->set($key, $value, $opts) : $this->do(fn(Client $x) => $x->set($key, $value, $opts));
+    }
+    public function del(string $key, array $opts = []): int
+    {
+        $c = $this->pick();
+        return $c ? $c->del($key, $opts) : $this->do(fn(Client $x) => $x->del($key, $opts));
+    }
+    public function incr(string $key, array $opts = []): int
+    {
+        $c = $this->pick();
+        return $c ? $c->incr($key, $opts) : $this->do(fn(Client $x) => $x->incr($key, $opts));
+    }
+    public function publish(string $channel, string $message, array $opts = []): int
+    {
+        $c = $this->pick();
+        return $c ? $c->publish($channel, $message, $opts) : $this->do(fn(Client $x) => $x->publish($channel, $message, $opts));
+    }
+    public function pipeline(Batch|array $ops, ?float $timeout = null): array
+    {
+        $c = $this->pick();
+        return $c ? $c->pipeline($ops, $timeout) : $this->do(fn(Client $x) => $x->pipeline($ops, $timeout));
+    }
+    public function batch(Batch|array $ops, array $opts = []): array
+    {
+        $c = $this->pick();
+        return $c ? $c->batch($ops, $opts) : $this->do(fn(Client $x) => $x->batch($ops, $opts));
+    }
+
     /**
      * Run one pipeline per client concurrently via stream_select.
      * @param Batch[] $batches one per connection (<= pool size used)
@@ -1694,18 +2139,19 @@ final class Pool
         foreach ($batches as $i => $b) {
             $c = $this->acquire();
             $c->setBlocking(false);
-            [$slots, $results] = $c->beginPipeline($b);
+            [$state, $results] = $c->beginPipeline($b);
             $clients[$i] = $c;
-            $states[$i] = [$slots, $results];
+            $states[$i] = [$state, $results];
         }
         $remaining = count($batches);
         while ($remaining > 0) {
             $read = [];
             $map = [];
             foreach ($clients as $i => $c) {
-                if ($states[$i][0]) {
-                    $read[] = $c->socket();
-                    $map[(int)$c->socket()] = $i;
+                if ($states[$i][0][2] < count($states[$i][0][0])) {
+                    $sock = $c->socket();
+                    $read[] = $sock;
+                    $map[(int)$sock] = $i;
                 }
             }
             if (!$read) break;
@@ -1717,14 +2163,8 @@ final class Pool
                 if ($chunk !== false && $chunk !== '') {
                     $clients[$i]->feedBuffer($chunk);
                 }
-                if ($clients[$i]->pollPipeline($states[$i][0], $states[$i][1]) === 0) {
-                    $remaining--;
-                }
-            }
-            // also drain buffered replies without waiting for select
-            foreach ($clients as $i => $c) {
-                if ($states[$i][0] &&
-                    $c->pollPipeline($states[$i][0], $states[$i][1]) === 0) {
+                if ($clients[$i]->pollPipeline($states[$i][0],
+                        $states[$i][1]) === 0) {
                     $remaining--;
                 }
             }
@@ -1742,6 +2182,7 @@ final class Pool
     {
         foreach ($this->idle as $c) $c->close();
         $this->idle = [];
+        $this->clients = [];
     }
 
     public function __call(string $name, array $args): mixed
