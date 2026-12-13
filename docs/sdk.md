@@ -5,7 +5,9 @@ TigerBeetle client discipline: `sdk/<lang>/`, identical API shape in
 every language, per-language README + example + conformance-style
 integration tests against the real server.
 
-**v1 languages: C and Go.** Other languages later, same spec.
+**v1 languages: C, Go and JS** (`sdk/js`, Node ≥ 18 / Bun, zero
+dependencies, TypeScript types included). Other languages later,
+same spec.
 
 ## Protocol (exact)
 
@@ -76,6 +78,16 @@ TigerBeetle shares a C core because its protocol and client logic are
 complex. Ours is one line in, one line out: pure-Go is cgo-free and
 cross-compiles anywhere; the C SDK serves C/C++. This spec plus
 identical integration-test vectors keep languages in lockstep.
+
+JS notes: one `Client` is safe for concurrent calls (FIFO queue,
+writes coalesced per tick — auto-pipeline); `Pool` bounds
+connections. `client.command(name, ...args)` sends any protocol
+verb generically, and typed helpers cover the newer commands
+(`delSet/expire/publish/subscribe/card/members/incrBy/decr`) —
+against a server build without them they surface the server's
+`-ERR` as `ServerError`, never a local fake. Per-op
+`{signal, timeoutMs}` mirrors Go context semantics. See
+`sdk/js/README.md`.
 
 ## Patterns (C + Go in lockstep)
 
