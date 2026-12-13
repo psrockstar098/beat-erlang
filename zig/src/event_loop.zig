@@ -913,8 +913,18 @@ pub const EpollServer = struct {
                 if (self.validRef(msg.ref)) |id| self.markDead(id);
             } else if (deliverable) {
                 if (self.validRef(msg.ref)) |id| {
-                    if (self.appendReplyBytes(id, msg.bytes))
+                    if (self.appendReplyBytes(id, msg.bytes)) {
                         self.markDirtyAssumePending(id);
+                        // Pushes count toward output backpressure:
+                        // pause reads until the queue drains.
+                        const slot = self.slotPtr(id);
+                        if (self.pendingOut(slot) > read_pause_bytes and
+                            !slot.flags.read_paused)
+                        {
+                            slot.flags.read_paused = true;
+                            self.updateInterest(id);
+                        }
+                    }
                 }
             }
             if (msg.sub) |sub| {
@@ -1455,7 +1465,6 @@ pub const EpollServer = struct {
         }
     }
 
-
     // -- protocol v2 -------------------------------------------------------
 
     /// Get or create the v2 state for connection `id`.
@@ -1468,11 +1477,12 @@ pub const EpollServer = struct {
         const state = try self.allocator.create(V2ConnState);
         errdefer self.allocator.destroy(state);
         state.* = .{ .server = self, .ref = ref, .conn = undefined };
-        state.conn = try protocol_v2.Conn.init(
+        state.conn = try protocol_v2.Conn.initWithShard(
             self.allocator,
             protocol_v2.serverFor(self.store),
             false,
             .{ .ctx = state, .create_fn = V2ConnState.createSink },
+            self.worker_id,
         );
         errdefer state.conn.deinit();
         try self.v2_conns.?.put(ref, state);
@@ -1536,6 +1546,23 @@ pub const EpollServer = struct {
     /// Incomplete tail frames stay buffered; the buffer is
     /// capped at one max frame + header, so a peer that never
     /// completes a frame cannot pin unbounded memory.
+    /// Output backpressure gate, checked before executing or
+    /// receiving more: once unsent replies pass the pause
+    /// threshold, reads stop (and buffered frames wait) until
+    /// sendDirty drains below the resume threshold and
+    /// requeues the connection. Without the in-visit check a
+    /// pipelining client could grow the reply slab far past
+    /// the threshold inside one round.
+    fn outputFull(self: *EpollServer, id: u32) bool {
+        const slot = self.slotPtr(id);
+        if (self.pendingOut(slot) <= read_pause_bytes) return false;
+        if (!slot.flags.read_paused) {
+            slot.flags.read_paused = true;
+            self.updateInterest(id);
+        }
+        return true;
+    }
+
     fn processConnV2(self: *EpollServer, id: u32, command_cap: usize) usize {
         var commands: usize = 0;
         var may_recv = true;
@@ -1543,6 +1570,7 @@ pub const EpollServer = struct {
             const slot = self.slotPtr(id);
             if (slot.fd < 0 or slot.flags.close_after_send or
                 slot.flags.peer_eof) break;
+            if (self.outputFull(id)) break;
             if (slot.in_idx != no_buf) {
                 const in_buf = &self.bufs.items[slot.in_idx].?;
                 const buffered = in_buf.items[slot.in_off..];
@@ -1598,10 +1626,13 @@ pub const EpollServer = struct {
                         if (result.consumed == 0) break; // cannot happen: frame complete
                         continue;
                     }
-                    if (body_len > protocol_v2.max_frame_body) {
-                        // Oversized frame header: feed produces the
-                        // structured error + close without waiting
-                        // for the (never acceptable) body.
+                    if (body_len > protocol_v2.max_frame_body or
+                        (buffered[0] == @backingInt(protocol_v2.Op.hello) and
+                            body_len > protocol_v2.max_hello_body))
+                    {
+                        // Oversized frame/HELLO header: feed produces
+                        // the structured error + close without
+                        // waiting for the (never acceptable) body.
                         const state = self.v2State(id) catch {
                             self.markDead(id);
                             return commands;
@@ -1649,8 +1680,12 @@ pub const EpollServer = struct {
                 may_recv = n == spare.len;
                 continue;
             }
-            // No buffered bytes: recv into scratch, stash, loop
-            // (the buffered path feeds zero-copy from there).
+            // No buffered bytes: recv into the shared scratch
+            // and feed complete frames zero-copy in place (the
+            // v1 path's shape); only an incomplete tail or
+            // budget-exhausted leftover is stashed in a pooled
+            // buffer. The old path copied every recv into a
+            // pooled buffer before executing anything.
             if (slot.flags.read_paused or !may_recv) break;
             const n = sys.recv(slot.fd, self.scratch_in, 0) catch |err| {
                 if (err == error.WouldBlock or err == error.Interrupted) break;
@@ -1662,18 +1697,55 @@ pub const EpollServer = struct {
                 break;
             }
             may_recv = n == self.scratch_in.len;
-            const idx = self.obtainBuf() catch {
+            const state = self.v2State(id) catch {
                 self.markDead(id);
                 return commands;
             };
-            const buf = &self.bufs.items[idx].?;
-            buf.appendSlice(self.allocator, self.scratch_in[0..n]) catch {
-                self.releaseBuf(idx);
+            const out_buf = self.replyTarget(id) catch {
                 self.markDead(id);
                 return commands;
             };
-            slot.in_idx = idx;
-            slot.in_off = 0;
+            const result = state.conn.feedLimited(
+                self.scratch_in[0..n],
+                out_buf,
+                sys.milliNow(),
+                command_cap - commands,
+            ) catch {
+                self.finalizeReply(id);
+                self.markDead(id);
+                return commands;
+            };
+            self.finalizeReply(id);
+            if (result.wrote_wal) self.wrote_wal = true;
+            if (result.required_durability >= 3) self.need_fsync = true;
+            commands += result.frames;
+            if (result.frames > 0) self.markDirtyAssumePending(id);
+            if (result.close_after_send) {
+                slot.flags.close_after_send = true;
+                self.markDirty(id);
+                break;
+            }
+            const leftover = self.scratch_in[result.consumed..n];
+            if (leftover.len > 0) {
+                const idx = self.obtainBuf() catch {
+                    self.markDead(id);
+                    return commands;
+                };
+                const buf = &self.bufs.items[idx].?;
+                buf.appendSlice(self.allocator, leftover) catch {
+                    self.releaseBuf(idx);
+                    self.markDead(id);
+                    return commands;
+                };
+                slot.in_idx = idx;
+                slot.in_off = 0;
+                // Buffered path continues (incomplete frame:
+                // recv more into the buffer; complete leftover
+                // after a budget stop: fairness requeue).
+                if (commands >= command_cap) break;
+                continue;
+            }
+            if (!may_recv) break;
         }
         const slot = self.slotPtr(id);
         if (slot.fd >= 0 and slot.flags.close_after_send and
@@ -1704,6 +1776,7 @@ pub const EpollServer = struct {
             const slot = self.slotPtr(id);
             if (slot.fd < 0 or slot.flags.close_after_send or
                 slot.flags.peer_eof) break;
+            if (self.outputFull(id)) break;
             if (slot.flags.v2_mode) {
                 commands += self.processConnV2(id, command_cap - commands);
                 break;
@@ -1799,6 +1872,7 @@ pub const EpollServer = struct {
             }
             var quit = false;
             while (commands < command_cap and !slot.flags.v2_mode) {
+                if (self.outputFull(id)) break;
                 const nl = simd_mod.indexOfNewline(data) orelse break;
                 if (nl > max_line_len) {
                     self.lineTooLong(id);
@@ -1929,7 +2003,8 @@ pub const EpollServer = struct {
             // Fairness: a connection with more complete lines goes
             // to the tail, behind every other ready connection.
             if (slot.fd >= 0 and !slot.flags.close_after_send and
-                !slot.flags.peer_eof and self.hasBufferedLine(slot))
+                !slot.flags.peer_eof and !slot.flags.read_paused and
+                self.hasBufferedLine(slot))
             {
                 self.queueReady(id);
             }

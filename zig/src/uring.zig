@@ -319,7 +319,6 @@ pub const UringServer = struct {
         self.timeout_pending = true;
     }
 
-
     fn enqueuePush(self: *UringServer, msg: PushMsg) void {
         self.push_mutex.lock();
         defer self.push_mutex.unlock();
@@ -394,11 +393,12 @@ pub const UringServer = struct {
         const ctx = self.allocator.create(UringConnCtx) catch return false;
         ctx.* = .{ .server = self, .fd = conn.fd, .gen = conn.gen };
         conn.v2_ctx = ctx;
-        conn.v2_conn = protocol_v2.Conn.init(
+        conn.v2_conn = protocol_v2.Conn.initWithShard(
             self.allocator,
             protocol_v2.serverFor(self.store),
             false,
             .{ .ctx = ctx, .create_fn = UringConnCtx.createSink },
+            self.worker_id,
         ) catch return false;
         self.v2_conn_count += 1;
         return true;
