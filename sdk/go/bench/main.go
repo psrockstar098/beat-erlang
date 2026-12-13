@@ -9,6 +9,7 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"net"
@@ -368,12 +369,24 @@ func runConcurrent(addr string, sdk bool, conns, opsPerConn int) (result, error)
 
 func connect(addr string, sdk bool) (clientIface, error) {
 	if sdk {
-		opts := beat.Options{Timeout: 10 * time.Second}
+		// 60s: raw has no per-op deadline; a tight SDK timeout
+		// turns load-induced queueing at 30k+ conns into deadline
+		// errors raw never reports. Override BEAT_TIMEOUT_SEC.
+		timeout := 60 * time.Second
+		if v := os.Getenv("BEAT_TIMEOUT_SEC"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil {
+				timeout = time.Duration(n) * time.Second
+			}
+		}
+		opts := beat.Options{Timeout: timeout}
 		if v := os.Getenv("BEAT_BUSYPOLL"); v != "" {
 			opts.BusyPollMicros, _ = strconv.Atoi(v)
 		}
 		if os.Getenv("BEAT_NOFASTPATH") != "" {
 			opts.NoFastPath = true
+		}
+		if os.Getenv("BEAT_FORCEFASTPATH") != "" {
+			opts.ForceFastPath = true
 		}
 		c, err := beat.ConnectOptions(addr, opts)
 		if err != nil {
@@ -437,6 +450,11 @@ type rampResult struct {
 	clientCPU, serverCPU   float64
 	rssMB, bytesPerConn    float64
 	allocsOp, bytesOp      float64
+	ops                    int
+	elapsedSec             float64
+	clientCPUSec           float64
+	serverCPUSec           float64
+	latBuckets             [latBucketCount]int64
 }
 
 func rssBytes() int64 {
@@ -479,37 +497,91 @@ func procCPU(pid int) time.Duration {
 	return time.Duration(ut+st) * 10 * time.Millisecond
 }
 
-func runRamp(addr string, sdk bool, conns, totalOps, serverPid int) rampResult {
-	debug.FreeOSMemory()
-	rss0 := rssBytes()
-	clients := make([]clientIface, 0, conns)
-	connErrs := 0
+// latBuckets is a log2-microsecond latency histogram (bucket i
+// covers [2^i, 2^(i+1)) us) so shard processes can report mergeable
+// percentiles without shipping every sample.
+const latBucketCount = 28
+
+func latBucket(d time.Duration) int {
+	us := uint64(d.Microseconds())
+	b := 0
+	for us > 1 && b < latBucketCount-1 {
+		us >>= 1
+		b++
+	}
+	return b
+}
+
+// connectAll dials conns clients in parallel (128 workers) across
+// addrs round-robin — spreading destination IPs spreads ephemeral
+// ports (one dst ip:port caps at ~28k tuples with the default
+// Linux port range) — and verifies each with a PING.
+func connectAll(addrs []string, sdk bool, conns int) ([]clientIface, int) {
+	clients := make([]clientIface, conns)
+	var connErrs int64
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 128)
 	for i := 0; i < conns; i++ {
-		c, err := connect(addr, sdk)
-		if err != nil {
-			connErrs++
-			continue
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(i int) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			c, err := connect(addrs[i%len(addrs)], sdk)
+			if err == nil {
+				err = c.ping()
+			}
+			if err != nil {
+				if c != nil {
+					c.close()
+				}
+				mu.Lock()
+				connErrs++
+				mu.Unlock()
+				return
+			}
+			clients[i] = c
+		}(i)
+	}
+	wg.Wait()
+	held := clients[:0]
+	for _, c := range clients {
+		if c != nil {
+			held = append(held, c)
 		}
-		if err := c.ping(); err != nil {
-			connErrs++
+	}
+	return held, int(connErrs)
+}
+
+func closeAll(clients []clientIface) {
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 256)
+	for _, c := range clients {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(c clientIface) {
+			defer wg.Done()
+			defer func() { <-sem }()
 			c.close()
-			continue
-		}
-		clients = append(clients, c)
+		}(c)
 	}
+	wg.Wait()
+}
+
+// runRampHeld runs opsPerConn mixed ops on every held client in
+// parallel and fills the measurement fields of r.
+func runRampHeld(clients []clientIface, opsPerConn int, serverPids []int, r *rampResult) {
 	held := len(clients)
-	runtime.GC()
-	rssHeld := rssBytes()
-	opsPerConn := totalOps / max(held, 1)
-	if opsPerConn < 20 {
-		opsPerConn = 20
-	}
 	lat := make([][]time.Duration, held)
 	opErrs := make([]int, held)
 	var m0, m1 runtime.MemStats
 	runtime.ReadMemStats(&m0)
 	cpu0 := cpuTime()
-	srv0 := procCPU(serverPid)
+	srv0 := make([]time.Duration, len(serverPids))
+	for i, pid := range serverPids {
+		srv0[i] = procCPU(pid)
+	}
 	start := time.Now()
 	var wg sync.WaitGroup
 	for i := range clients {
@@ -530,23 +602,24 @@ func runRamp(addr string, sdk bool, conns, totalOps, serverPid int) rampResult {
 	wg.Wait()
 	elapsed := time.Since(start)
 	cpu := cpuTime() - cpu0
-	srv := procCPU(serverPid) - srv0
-	runtime.ReadMemStats(&m1)
-	for _, c := range clients {
-		c.close()
+	var srv time.Duration
+	for i, pid := range serverPids {
+		srv += procCPU(pid) - srv0[i]
 	}
+	runtime.ReadMemStats(&m1)
 	all := make([]time.Duration, 0, held*opsPerConn)
 	errs := 0
 	for i, l := range lat {
 		all = append(all, l...)
 		errs += opErrs[i]
+		for _, d := range l {
+			r.latBuckets[latBucket(d)]++
+		}
 	}
 	sort.Slice(all, func(a, b int) bool { return all[a] < all[b] })
-	r := rampResult{held: held, connErrs: connErrs, opErrs: errs,
-		rssMB: float64(rssHeld) / 1e6}
-	if held > 0 {
-		r.bytesPerConn = float64(rssHeld-rss0) / float64(held)
-	}
+	r.opErrs = errs
+	r.elapsedSec = elapsed.Seconds()
+	r.ops = len(all)
 	if len(all) > 0 {
 		r.opsPerSec = float64(len(all)) / elapsed.Seconds()
 		r.p50 = all[len(all)/2]
@@ -555,15 +628,35 @@ func runRamp(addr string, sdk bool, conns, totalOps, serverPid int) rampResult {
 		r.bytesOp = float64(m1.TotalAlloc-m0.TotalAlloc) / float64(len(all))
 	}
 	r.clientCPU = 100 * float64(cpu) / float64(elapsed)
-	if serverPid > 0 {
+	r.clientCPUSec = cpu.Seconds()
+	if len(serverPids) > 0 {
 		r.serverCPU = 100 * float64(srv) / float64(elapsed)
+		r.serverCPUSec = srv.Seconds()
 	}
+}
+
+func runRamp(addrs []string, sdk bool, conns, totalOps int, serverPids []int) rampResult {
+	debug.FreeOSMemory()
+	rss0 := rssBytes()
+	clients, connErrs := connectAll(addrs, sdk, conns)
+	held := len(clients)
+	runtime.GC()
+	rssHeld := rssBytes()
+	opsPerConn := totalOps / max(held, 1)
+	if opsPerConn < 20 {
+		opsPerConn = 20
+	}
+	r := rampResult{held: held, connErrs: connErrs, rssMB: float64(rssHeld) / 1e6}
+	if held > 0 {
+		r.bytesPerConn = float64(rssHeld-rss0) / float64(held)
+	}
+	runRampHeld(clients, opsPerConn, serverPids, &r)
+	closeAll(clients)
 	return r
 }
 
-func runFull(addr string, reps, serverPid int) {
-	levels := []int{100, 500, 1000, 2000, 3000}
-	fmt.Printf("Full ramp: mixed ops, ~60000 ops/level/run, %d reps alternating, median. Client fd limit caps levels (see docs).\n\n", reps)
+func runFull(addrs []string, reps int, levels []int, totalOps int, serverPids []int) {
+	fmt.Printf("Full ramp: mixed ops, ~%d ops/level/run (min 20/conn), %d reps alternating, median. Client fd limit caps levels (see docs).\n\n", totalOps, reps)
 	fmt.Printf("| Conns | Side | Held | Errors (conn+op) | Ops/s | p50 | p99 | Client CPU%% | Server CPU%% | Client RSS MB | Client B/conn | Allocs/op (B/op) |\n")
 	fmt.Printf("|---:|---|---:|---:|---:|---|---|---:|---:|---:|---:|---|\n")
 	for _, conns := range levels {
@@ -574,7 +667,7 @@ func runFull(addr string, reps, serverPid int) {
 				order = []bool{true, false}
 			}
 			for _, sdk := range order {
-				r := runRamp(addr, sdk, conns, 60000, serverPid)
+				r := runRamp(addrs, sdk, conns, totalOps, serverPids)
 				if sdk {
 					sdkRes = append(sdkRes, r)
 				} else {
@@ -612,6 +705,82 @@ func runFull(addr string, reps, serverPid int) {
 			)
 		}
 	}
+}
+
+// rampShardJSON is one shard process's report for bench/ramp.py,
+// which shards clients (and, when the fd limit forces it, servers
+// via SO_REUSEPORT) to reach connection counts a single process
+// cannot hold under RLIMIT_NOFILE.
+type rampShardJSON struct {
+	Side         string  `json:"side"`
+	Conns        int     `json:"conns"`
+	Held         int     `json:"held"`
+	ConnErrs     int     `json:"conn_errs"`
+	OpErrs       int     `json:"op_errs"`
+	Ops          int     `json:"ops"`
+	ElapsedSec   float64 `json:"elapsed_sec"`
+	OpsPerSec    float64 `json:"ops_per_sec"`
+	P50Us        int64   `json:"p50_us"`
+	P99Us        int64   `json:"p99_us"`
+	LatBuckets   []int64 `json:"lat_buckets"`
+	ClientCPUPct float64 `json:"client_cpu_pct"`
+	ClientCPUSec float64 `json:"client_cpu_sec"`
+	RSSMB        float64 `json:"rss_mb"`
+	BytesPerConn float64 `json:"bytes_per_conn"`
+	AllocsOp     float64 `json:"allocs_op"`
+	BytesOp      float64 `json:"bytes_op"`
+	FastPathLive int     `json:"fast_path_live"`
+}
+
+// runRampOne is one client shard: connect+hold, signal readyFile,
+// wait for goFile (barrier so all shards start together), run
+// opsPerConn mixed ops per conn, print one JSON line, close.
+func runRampOne(addrs []string, sdk bool, conns, opsPerConn int, readyFile, goFile string) {
+	debug.FreeOSMemory()
+	rss0 := rssBytes()
+	clients, connErrs := connectAll(addrs, sdk, conns)
+	held := len(clients)
+	runtime.GC()
+	rssHeld := rssBytes()
+	if readyFile != "" {
+		_ = os.WriteFile(readyFile, []byte(strconv.Itoa(held)), 0o644)
+	}
+	if goFile != "" {
+		deadline := time.Now().Add(15 * time.Minute)
+		for {
+			if _, err := os.Stat(goFile); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				fmt.Fprintln(os.Stderr, "ramp-one: go file timeout")
+				os.Exit(1)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	r := rampResult{held: held, connErrs: connErrs, rssMB: float64(rssHeld) / 1e6}
+	if held > 0 {
+		r.bytesPerConn = float64(rssHeld-rss0) / float64(held)
+	}
+	runRampHeld(clients, opsPerConn, nil, &r)
+	side := "raw"
+	fastLive := 0
+	if sdk {
+		side = "sdk"
+		fastLive = beat.FastPathLive()
+	}
+	out := rampShardJSON{
+		Side: side, Conns: conns, Held: held, ConnErrs: connErrs,
+		OpErrs: r.opErrs, Ops: r.ops, ElapsedSec: r.elapsedSec,
+		OpsPerSec: r.opsPerSec, P50Us: r.p50.Microseconds(),
+		P99Us: r.p99.Microseconds(), LatBuckets: r.latBuckets[:],
+		ClientCPUPct: r.clientCPU, ClientCPUSec: r.clientCPUSec,
+		RSSMB: r.rssMB, BytesPerConn: r.bytesPerConn,
+		AllocsOp: r.allocsOp, BytesOp: r.bytesOp, FastPathLive: fastLive,
+	}
+	enc, _ := json.Marshal(out)
+	fmt.Println(string(enc))
+	closeAll(clients)
 }
 
 // runPaired interleaves raw and SDK bursts of the same workload so
@@ -688,13 +857,36 @@ func runPaired(addr string, rounds, burst int) {
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:5555", "server address")
+	addrsFlag := flag.String("addrs", "", "comma-separated server addresses for ramp modes (round-robin; spreads ephemeral ports)")
 	reps := flag.Int("reps", 5, "repetitions per workload (alternating order)")
 	ops := flag.Int("ops", 20000, "operations per single-connection run")
 	only := flag.String("only", "", "comma-separated workload names to run (default all)")
 	paired := flag.Bool("paired", false, "paired interleaved raw/SDK bursts (load-drift resistant)")
 	full := flag.Bool("full", false, "full six-test connection ramp instead of per-command workloads")
+	levelsFlag := flag.String("levels", "100,500,1000,2000,3000", "comma-separated connection levels for -full")
+	rampOps := flag.Int("ramp-ops", 60000, "target ops per ramp level/run (min 20/conn)")
 	serverPid := flag.Int("server-pid", 0, "server PID for server CPU% in -full mode")
+	serverPidsFlag := flag.String("server-pids", "", "comma-separated server PIDs for server CPU% in -full mode")
+	rampOne := flag.Bool("ramp-one", false, "one client shard for bench/ramp.py: hold -conns, barrier on files, JSON report")
+	side := flag.String("side", "sdk", "ramp-one side: sdk|raw")
+	conns := flag.Int("conns", 100, "ramp-one connections to hold")
+	opsPerConn := flag.Int("ops-per-conn", 20, "ramp-one mixed ops per connection")
+	readyFile := flag.String("ready-file", "", "ramp-one: write held count here once connected")
+	goFile := flag.String("go-file", "", "ramp-one: wait until this file exists before running ops")
 	flag.Parse()
+	if v := os.Getenv("BEAT_FASTPATH_BUDGET"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			beat.SetFastPathBudget(n)
+		}
+	}
+	addrs := []string{*addr}
+	if *addrsFlag != "" {
+		addrs = strings.Split(*addrsFlag, ",")
+	}
+	if *rampOne {
+		runRampOne(addrs, *side == "sdk", *conns, *opsPerConn, *readyFile, *goFile)
+		return
+	}
 	if *paired {
 		if err := seed(*addr, 0); err != nil {
 			fmt.Fprintln(os.Stderr, "seed:", err)
@@ -704,11 +896,31 @@ func main() {
 		return
 	}
 	if *full {
-		if err := seed(*addr, 0); err != nil {
+		if err := seed(addrs[0], 0); err != nil {
 			fmt.Fprintln(os.Stderr, "seed:", err)
 			os.Exit(1)
 		}
-		runFull(*addr, *reps, *serverPid)
+		var levels []int
+		for _, f := range strings.Split(*levelsFlag, ",") {
+			n, err := strconv.Atoi(strings.TrimSpace(f))
+			if err != nil || n <= 0 {
+				fmt.Fprintln(os.Stderr, "bad -levels:", *levelsFlag)
+				os.Exit(1)
+			}
+			levels = append(levels, n)
+		}
+		var pids []int
+		if *serverPid > 0 {
+			pids = append(pids, *serverPid)
+		}
+		if *serverPidsFlag != "" {
+			for _, f := range strings.Split(*serverPidsFlag, ",") {
+				if n, err := strconv.Atoi(strings.TrimSpace(f)); err == nil && n > 0 {
+					pids = append(pids, n)
+				}
+			}
+		}
+		runFull(addrs, *reps, levels, *rampOps, pids)
 		return
 	}
 

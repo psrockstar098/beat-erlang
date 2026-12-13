@@ -18,10 +18,14 @@
 // against a competent hand-written raw Go client (net.Conn + bufio,
 // prebuilt lines): the SDK is faster on most workloads and leaner
 // per connection (see docs/sdk.md). Trade-off: a goroutine blocked
-// waiting for a reply holds an OS thread, so thousands of mostly
-// idle clients cost more threads than the netpoller path; pass
-// Options{NoFastPath: true} for that shape. Non-Linux platforms use
-// the net.Conn path automatically.
+// waiting for a reply holds an OS thread, so thousands of in-flight
+// clients thrash where the netpoller scales. That is handled by an
+// auto-switch (fastpath.go): only the first FastPathBudget live
+// clients (default 2 per core, clamped 4..32) take the blocking
+// path; the rest transparently use net.Conn + netpoller. Pin the
+// choice with Options.NoFastPath / Options.ForceFastPath, or size
+// it with SetFastPathBudget. Non-Linux platforms use the net.Conn
+// path automatically.
 //
 // Other hot-path choices: commands are appended into a reused write
 // buffer and sent in one write; the last single command line is
@@ -62,7 +66,17 @@ type Options struct {
 	Timeout time.Duration
 	// NoFastPath disables the Linux blocking-fd fast path and uses
 	// net.Conn + netpoller (better for thousands of idle clients).
+	// By default the choice is automatic: clients beyond
+	// FastPathBudget live fast-path clients already use the
+	// netpoller (see SetFastPathBudget).
 	NoFastPath bool
+	// ForceFastPath takes the blocking-fd fast path even when the
+	// process-wide budget is exhausted. For a known-small hot set
+	// that must not lose its slot to other clients; forcing
+	// thousands of clients re-creates the thread-per-in-flight
+	// scaling cliff the budget exists to avoid. Ignored when
+	// NoFastPath or TLS is set, and off Linux.
+	ForceFastPath bool
 	// BusyPollMicros is the SO_BUSY_POLL budget on the fast path
 	// (0 = off, the default; >0 = busy-poll that many microseconds
 	// for the reply, trading CPU for latency on idle machines).
@@ -77,8 +91,9 @@ type Options struct {
 }
 
 type Client struct {
-	conn net.Conn // nil on the fast path (fd owns the socket)
-	fd   int      // -1 = net.Conn path
+	conn     net.Conn // nil on the fast path (fd owns the socket)
+	fd       int      // -1 = net.Conn path
+	fastSlot bool     // holds a fast-path budget slot (release on transport close)
 
 	rbuf    [2048]byte
 	lo, hi  int
@@ -159,7 +174,7 @@ func ConnectContext(ctx context.Context, addr string, opts Options) (*Client, er
 		addr:    addr,
 		opts:    opts,
 	}
-	if opts.TLS == nil && !opts.NoFastPath {
+	if opts.TLS == nil && !opts.NoFastPath && acquireFastSlot(opts.ForceFastPath) {
 		if fd, ok := fastFd(conn, opts.Timeout, opts.BusyPollMicros); ok {
 			// fastFd dup'd the socket and switched it to blocking
 			// mode; the original net.Conn shares the file status
@@ -167,6 +182,9 @@ func ConnectContext(ctx context.Context, addr string, opts Options) (*Client, er
 			_ = conn.Close()
 			c.conn = nil
 			c.fd = fd
+			c.fastSlot = true
+		} else {
+			releaseFastSlot()
 		}
 	}
 	return c, nil
@@ -190,8 +208,17 @@ func (c *Client) Close() error {
 // broken clients; callers can use it to decide on Reconnect.
 func (c *Client) IsClosed() bool { return c.closed }
 
+// FastPath reports whether this client is on the Linux blocking-fd
+// transport (false = net.Conn + netpoller: budget exhausted,
+// NoFastPath, TLS, or non-Linux).
+func (c *Client) FastPath() bool { return c.fd >= 0 }
+
 // closeTransport releases the fd/conn without QUIT. Idempotent.
 func (c *Client) closeTransport() error {
+	if c.fastSlot {
+		c.fastSlot = false
+		releaseFastSlot()
+	}
 	if c.fd >= 0 {
 		fd := c.fd
 		c.fd = -1

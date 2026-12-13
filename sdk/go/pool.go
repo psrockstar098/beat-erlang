@@ -11,8 +11,11 @@ import (
 // to exactly one goroutine. This is the recommended pattern for a
 // server handling concurrent requests: size the pool to the
 // concurrency you want against beat-erlang (each in-flight operation
-// holds one connection; on the Linux fast path it also holds one OS
-// thread while blocked on the reply, so Size bounds that too).
+// holds one connection). Pooled clients take the Linux blocking-fd
+// fast path while the process-wide budget lasts (FastPathBudget);
+// a pool larger than the budget transparently puts the excess on
+// the netpoller, so a big pool scales like raw net.Conn clients
+// instead of holding an OS thread per in-flight reply.
 //
 // Broken clients (IO/timeout/protocol failure, or explicit Close)
 // are discarded on Release and replaced lazily on the next Acquire;
