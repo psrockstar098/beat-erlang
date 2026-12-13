@@ -11,7 +11,7 @@ import (
 )
 
 // Hash / channels / publish / subscribe / HELLO 2 parity with
-// the JS and C SDKs. Skips when no server is reachable.
+// the JS SDK. Skips when no server is reachable.
 func TestHashPubSubHello2(t *testing.T) {
 	addr := os.Getenv("BEAT_ADDR")
 	if addr == "" {

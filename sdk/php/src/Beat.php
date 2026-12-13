@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 /*
  * BEAT PHP SDK — zero dependencies, PHP >= 8.1.
- * Protocol + patterns: docs/sdk.md (in lockstep with sdk/c, sdk/go, sdk/js).
+ * Protocol + patterns: docs/sdk.md (in lockstep with sdk/go, sdk/js).
  *
  * One connection per Client; a Client is not safe to share across
  * Fibers concurrently (use Pool for bounded concurrency, or
@@ -23,7 +23,7 @@ declare(strict_types=1);
 namespace Beat;
 
 // ---------------------------------------------------------------- errors
-// Taxonomy in lockstep with C beat_status / Go ErrorKind / JS kind strings.
+// Taxonomy in lockstep with Go ErrorKind / JS kind strings.
 class BeatError extends \RuntimeException
 {
     public function __construct(
@@ -192,7 +192,7 @@ function normalizeOpts(array|string $opts): array
     return [
         'host' => (string)$host,
         'port' => $port,
-        // 0 = no timeout (Go/C/JS parity). Bounds connect + each op.
+        // 0 = no timeout (Go/JS parity). Bounds connect + each op.
         'timeoutMs' => (int)($opts['timeoutMs'] ?? 0),
         // null | ['ca'=>file,'cert'=>file,'key'=>file,'serverName'=>s,
         //         'verifyPeer'=>bool,'verifyPeerName'=>bool]

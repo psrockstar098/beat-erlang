@@ -10,7 +10,7 @@ namespace Beat
     /// <summary>
     /// Zero-dependency Beat client. One connection per client; a client
     /// is <b>not</b> thread-safe — concurrency goes through
-    /// <see cref="BeatPool"/> (exclusive checkout), like the Go/C SDKs.
+    /// <see cref="BeatPool"/> (exclusive checkout), like the Go/JS SDKs.
     ///
     /// No hidden retries: a failed write may or may not have applied.
     /// <see cref="ReconnectAsync"/> redials only, never replays an

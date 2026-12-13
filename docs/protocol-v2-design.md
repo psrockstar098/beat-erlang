@@ -209,7 +209,7 @@ encodes N frames into one buffer, one `write`, reads N replies
 matched by request_id. Server executes sequentially in arrival
 order; per-frame errors are per-frame ERROR replies and do not
 abort the rest (v1 pipeline semantics). This already gets the
-syscall and round-trip wins; the existing Go/C/JS pipeline APIs
+syscall and round-trip wins; the existing Go/JS pipeline APIs
 map onto it unchanged.
 
 Optional BATCH frame (opcode 0x7F, decision D5): payload =
@@ -453,13 +453,12 @@ Common contract, additive only — no v1 signature breaks anywhere:
 - No hidden retries, maybe-committed, pool/reconnect/context
   semantics: unchanged from `docs/sdk.md`.
 
-Per language (existing C/Go/JS first; PHP/Java/Python/Ruby/C#/
+Per language (existing Go/JS first; PHP/Java/Python/Ruby/C#/
 Erlang lanes are v1-in-flight in parallel — v2 mapping is the
 target they adopt additively; Elixir/Rust are design targets):
 
 | Lang | Bytes type | Zero-copy / notes |
 |---|---|---|
-| C | `const uint8_t* + size_t`; result view valid until next call, `beat_result_copy` to own | header encode into reused buffer; `readv`/gather where free |
 | Go | `[]byte` (`GetBytes` into caller buffer exists; add `SetBytes` value form) | blocking-fd fast path unchanged; frame parse in place in existing 2 KiB→growable buffer |
 | JS/TS | `Uint8Array` (`getBytes`); `get` decodes | subarray view + documented copy option; FIFO queue demux by id, push to subscription handler |
 | PHP | `string` (already binary-safe) | `fread` exact-length loop; no ext deps |
@@ -510,7 +509,7 @@ the two documented copies (no hidden third).
    reviewable steps, each with crash/replay tests. Erlang lane:
    implement HELLO2 in the reference or document divergence in
    its STATUS — spec parity is the repo rule.
-3. Go + JS + C SDKs: `protocol` option, opt-in `v2`, `auto`
+3. Go + JS SDKs: `protocol` option, opt-in `v2`, `auto`
    available but not default. Golden vectors land here.
 4. Remaining SDKs adopt per §11 as their v1 lanes land.
 5. Server `--proto2` default on; SDK default flips to `auto`

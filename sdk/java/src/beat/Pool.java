@@ -8,7 +8,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Bounded connection pool, exclusive checkout, lazy dial,
- * broken-client discard — same semantics as Go/C/JS. The pool never
+ * broken-client discard — same semantics as Go/JS. The pool never
  * retries an operation; a broken client is discarded on release and
  * replaced lazily on a later acquire. Size the pool to the
  * concurrency you want against the server; each in-flight operation
@@ -55,7 +55,7 @@ public final class Pool implements AutoCloseable {
     /**
      * Acquire waiting at most {@code waitMs} (-1 = forever, 0 = no
      * wait). Expiry throws {@code pool_exhausted} (0) or
-     * {@code timeout} (&gt;0), matching the C pool contract.
+     * {@code timeout} (&gt;0), matching the shared pool contract.
      */
     public Client acquire(long waitMs) throws IOException {
         long deadline = waitMs > 0 ? System.nanoTime() + waitMs * 1_000_000L : 0;

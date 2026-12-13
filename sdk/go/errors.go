@@ -8,22 +8,21 @@ import (
 	"os"
 )
 
-// Error taxonomy, in lockstep with the C SDK's beat_status
+// Error taxonomy, in lockstep with the other SDKs
 // (docs/sdk.md has the parity table). Typed sentinels:
 //
-//	ErrInvalidToken  BEAT_ERR_INVALID_TOKEN (client-side, nothing sent)
-//	*ServerError     BEAT_ERR_SERVER        (-ERR reply, message kept)
-//	ErrIO            BEAT_ERR_IO            (dial/read/write failure)
-//	ErrTimeout       BEAT_ERR_TIMEOUT       (deadline exceeded)
-//	ErrClosed        BEAT_ERR_CLOSED        (local client/pool closed)
-//	ErrProtocol      BEAT_ERR_PROTOCOL      (reply off-spec)
-//	ErrPoolExhausted BEAT_ERR_POOL_EXHAUSTED (TryAcquire, no slot)
-//	ErrTLS           BEAT_ERR_TLS           (TLS handshake/verify)
+//	ErrInvalidToken  invalid token (client-side, nothing sent)
+//	*ServerError     server -ERR reply (message kept)
+//	ErrIO            dial/read/write failure
+//	ErrTimeout       deadline exceeded
+//	ErrClosed        local client/pool closed
+//	ErrProtocol      reply off-spec
+//	ErrPoolExhausted TryAcquire, no slot
+//	ErrTLS           TLS handshake/verify
 //
-// C also has BEAT_ERR_NOMEM (allocation failure); Go has no equivalent
-// (the runtime aborts on OOM). Go additionally surfaces context errors
+// Go additionally surfaces context errors
 // (context.Canceled / context.DeadlineExceeded) from the *Context
-// methods, which C expresses as BEAT_ERR_TIMEOUT via beat_set_timeout.
+// methods.
 //
 // IO and timeout errors wrap the underlying net/os error, so
 // errors.Is/As against e.g. os.ErrDeadlineExceeded or *net.OpError
@@ -35,7 +34,7 @@ var (
 	ErrPoolExhausted = errors.New("beat: pool exhausted")
 )
 
-// ErrorKind classifies an SDK error, mirroring C beat_status values.
+// ErrorKind classifies an SDK error, mirroring the other SDKs.
 type ErrorKind int
 
 const (
@@ -52,7 +51,7 @@ const (
 	KindUnknown  // not an SDK error
 )
 
-// String returns the same token as C beat_status_str().
+// String returns the shared taxonomy token.
 func (k ErrorKind) String() string {
 	switch k {
 	case KindOK:

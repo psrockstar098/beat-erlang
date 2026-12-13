@@ -54,7 +54,7 @@ func TestKindTaxonomy(t *testing.T) {
 		DialRetryable(&ServerError{Message: "x"}) {
 		t.Errorf("DialRetryable classification wrong")
 	}
-	// Kind strings match C beat_status_str.
+	// Kind strings match the shared taxonomy tokens.
 	if KindPoolExhausted.String() != "pool_exhausted" ||
 		KindInvalidToken.String() != "invalid_token" {
 		t.Errorf("kind strings drifted from C taxonomy")

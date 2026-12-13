@@ -4,7 +4,7 @@ import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * Reconnect policy: bounded attempts, exponential delay with jitter.
- * Default matches Go/C/JS: 5 attempts, 100 ms doubling to a 5 s cap,
+ * Default matches Go/JS: 5 attempts, 100 ms doubling to a 5 s cap,
  * ±25% jitter. Only dialing is retried, never an operation.
  */
 public record Backoff(int attempts, long initialDelayMs, long maxDelayMs, double jitter) {

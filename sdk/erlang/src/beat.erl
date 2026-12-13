@@ -1,6 +1,6 @@
 %%%-------------------------------------------------------------------
 %%% @doc Beat client SDK for Erlang/OTP. Zero dependencies beyond OTP
-%%% (gen_tcp / ssl). In lockstep with sdk/go, sdk/c and sdk/js; see
+%%% (gen_tcp / ssl). In lockstep with sdk/go and sdk/js; see
 %%% docs/sdk.md and docs/protocol.md.
 %%%
 %%% Design: one connection per client handle, and the socket is driven
@@ -113,7 +113,7 @@ dial_tls(Host, Port, Timeout, Opts, TlsOpts0) ->
 
 %% mTLS client: verify the server by default (CA + hostname/SNI),
 %% minimum TLS 1.2, present a client certificate when given --
-%% parity with Go Options{TLS} / C beat_tls_options.
+%% parity with Go Options{TLS}.
 build_ssl_opts(Host, T) ->
     Base = [{versions, ['tlsv1.2', 'tlsv1.3']}],
     Verify = case maps:get(insecure_skip_verify, T, false) of
@@ -201,12 +201,12 @@ connect_retry(Opts, Backoff, N, Delay) ->
             end
     end.
 
-%% Default policy, same as Go/C: 5 attempts, 100 ms doubling to a
+%% Default policy, same as Go/JS: 5 attempts, 100 ms doubling to a
 %% 5 s cap, +/-25% jitter.
 -spec default_backoff() -> map().
 default_backoff() -> #{attempts => 5, initial_ms => 100, max_ms => 5000}.
 
-%% Classify an error the way beat.Kind / beat_status_str do.
+%% Classify an error the way Go beat.Kind does.
 -spec kind(error() | ok | {ok, term()}) -> atom().
 kind(ok) -> ok;
 kind({ok, _}) -> ok;

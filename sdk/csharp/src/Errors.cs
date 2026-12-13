@@ -5,8 +5,8 @@ using System.Net.Sockets;
 namespace Beat
 {
     /// <summary>
-    /// Error taxonomy, in lockstep with the C/Go/JS SDKs (docs/sdk.md).
-    /// String tokens match C <c>beat_status_str</c> / Go <c>Kind.String</c>.
+    /// Error taxonomy, in lockstep with the Go/JS SDKs (docs/sdk.md).
+    /// String tokens match Go <c>Kind.String</c>.
     /// </summary>
     public enum BeatErrorKind
     {

@@ -1,6 +1,6 @@
 """BEAT Python SDK — zero-dependency sync + asyncio clients.
 
-In lockstep with sdk/go, sdk/c and sdk/js (design: docs/sdk.md;
+In lockstep with sdk/go and sdk/js (design: docs/sdk.md;
 wire protocol: docs/protocol.md). One connection per client.
 
 Sync ``Client`` is not thread-safe; concurrency goes through ``Pool``
@@ -359,7 +359,7 @@ class Client:
     # -- wire ----------------------------------------------------------
     def _fail(self, exc):
         # Any IO/timeout/protocol failure desyncs the reply stream:
-        # kill the connection (parity with Go/C). Caller may reconnect().
+        # kill the connection (parity with Go). Caller may reconnect().
         self._close_sock()
         raise exc
 

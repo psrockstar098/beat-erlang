@@ -53,7 +53,7 @@ size it with `beat.SetFastPathBudget(n)` (`0` = off, `-1` =
 unlimited). `Options.BusyPollMicros` is opt-in busy polling.
 Non-Linux uses the net.Conn path automatically.
 
-Full verb parity with the JS/C SDKs: hash (`HSet`/`HGet`/`HDel`/
+Full verb parity with the JS SDK: hash (`HSet`/`HGet`/`HDel`/
 `HGetAll`/`HLen`/`HIncrBy`), `Members`, `Expire`/`TTL`, `Publish`,
 `Channels`, and pub/sub via `beat.Subscribe(ctx, addr, opts,
 channel, pattern)` (dedicated netpoller connection, deliveries on

@@ -8,7 +8,7 @@
 // Client.Reconnect (opt-in, dial-only retry), *Context methods
 // (deadline/cancellation), Batch + PipelineInto (pipelining),
 // Options.TLS (mTLS), and a typed error taxonomy (Kind) in lockstep
-// with the C SDK. See docs/sdk.md.
+// with the other SDKs. See docs/sdk.md.
 //
 // Fast path (Linux): Connect takes over the socket fd and does
 // blocking read/write syscalls directly, bypassing Go's netpoller

@@ -144,7 +144,7 @@ namespace Beat
 
     /// <summary>
     /// Reconnect policy: dial-only retries with bounded backoff.
-    /// Default matches Go/C: 5 attempts, 100 ms doubling to a 5 s cap,
+    /// Default matches Go/JS: 5 attempts, 100 ms doubling to a 5 s cap,
     /// ±25% jitter. The failed operation is never replayed.
     /// </summary>
     public sealed class BeatBackoff

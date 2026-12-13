@@ -1,7 +1,7 @@
 # BEAT Java SDK
 
 Zero-dependency client for Java 21+ (`java.net` / `javax.net.ssl`
-only), in lockstep with [`sdk/go`](../go), [`sdk/c`](../c) and
+only), in lockstep with [`sdk/go`](../go) and
 [`sdk/js`](../js) (design: [`docs/sdk.md`](../../docs/sdk.md),
 protocol: [`docs/protocol.md`](../../docs/protocol.md)). One
 connection per `Client`; operations on a client are serialized
@@ -37,7 +37,7 @@ any build):
 BEAT_ADDR=127.0.0.1:5555 java -cp out beat.Example
 ```
 
-## API parity with Go/C/JS
+## API parity with Go/JS
 
 | Pattern | Java |
 |---|---|

@@ -3,7 +3,7 @@ package beat;
 import java.io.IOException;
 
 /**
- * Typed error for every SDK failure, in lockstep with the Go/C/JS
+ * Typed error for every SDK failure, in lockstep with the Go/JS
  * taxonomy (docs/sdk.md). {@link #kind()} is the stable classifier;
  * the message is for humans. A failed write may or may not have
  * applied on the server — the SDK never retries an operation, so
@@ -23,7 +23,7 @@ public class BeatException extends IOException {
 
         private final String token;
         Kind(String token) { this.token = token; }
-        /** Same string token as Go {@code beat.Kind} / C {@code beat_status_str}. */
+        /** Same string token as Go {@code beat.Kind}. */
         public String token() { return token; }
     }
 
@@ -49,7 +49,7 @@ public class BeatException extends IOException {
     /**
      * Whether redialing could plausibly succeed: only IO/timeout.
      * TLS verify failures, invalid tokens and server errors stop
-     * reconnect immediately (same rule as Go/C/JS).
+     * reconnect immediately (same rule as Go/JS).
      */
     public static boolean dialRetryable(Throwable t) {
         Kind k = kindOf(t);

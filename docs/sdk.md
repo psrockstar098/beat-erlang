@@ -5,10 +5,9 @@ TigerBeetle client discipline: `sdk/<lang>/`, identical API shape in
 every language, per-language README + example + conformance-style
 integration tests against the real server.
 
-**v1 languages: C, Go and JS** (`sdk/js`, Node ≥ 18 / Bun, zero
-dependencies, TypeScript types included). Other languages later,
-same spec. Zig is server/library only (`zig/`) — there is no Zig
-client SDK.
+**Languages: Go, JS, Python, PHP, Ruby, Java, C#, Erlang**
+(Elixir wraps Erlang), all the same spec. Zig is server/library
+only (`zig/`) — there is no Zig client SDK, and no C SDK.
 
 ## Protocol (exact)
 
@@ -41,7 +40,7 @@ messages: printable, 1-4096 bytes. Max line 8192 bytes
 decimal. `HELLO 2` framing lifts values/messages to 0-1048576
 arbitrary bytes (empty legal); v1 reads of binary values reply
 `-ERR value requires HELLO 2`. SDK opt-in: JS/Go `protocol: 2` /
-`Options.Protocol = 2`, C `beat_hello2()`. No auth in protocol;
+`Options.Protocol = 2`. No auth in protocol;
 mTLS is a server option and the SDKs support it as clients.
 
 ## API shape (every language)
@@ -61,11 +60,11 @@ subscribe(channel|pattern) -> delivery stream (dedicated conn)
 pipeline(cmds)    -> per-command results, in order
 close()
 
-Patterns (both languages, same semantics):
+Patterns (every language, same semantics):
 pool(size)        -> bounded checkout for concurrent callers
 connect_retry / reconnect(backoff) -> redial only, never replay writes
-deadline/context  -> per-operation bound (Go context, C timeout)
-tls options       -> mTLS client (Go tls.Config, C beat_tls_options)
+deadline/context  -> per-operation bound (Go context, timeouts elsewhere)
+tls options       -> mTLS client (Go tls.Config, equivalents elsewhere)
 ```
 
 ## Principles
@@ -89,12 +88,13 @@ tls options       -> mTLS client (Go tls.Config, C beat_tls_options)
   on replies. Broken pooled clients are discarded and replaced
   lazily; the pool never retries an operation.
 
-## Why no shared C core under Go
+## Why no shared core
 
 TigerBeetle shares a C core because its protocol and client logic are
-complex. Ours is one line in, one line out: pure-Go is cgo-free and
-cross-compiles anywhere; the C SDK serves C/C++. This spec plus
-identical integration-test vectors keep languages in lockstep.
+complex. Ours is one line in, one line out: each SDK is native and
+dependency-free (pure-Go is cgo-free and cross-compiles anywhere).
+This spec plus identical integration-test vectors keep languages in
+lockstep.
 
 JS notes: one `Client` is safe for concurrent calls (FIFO queue,
 writes coalesced per tick — auto-pipeline); `Pool` bounds
@@ -106,7 +106,7 @@ against a server build without them they surface the server's
 `{signal, timeoutMs}` mirrors Go context semantics. See
 `sdk/js/README.md`.
 
-## Patterns (C + Go in lockstep)
+## Patterns (Go reference; same semantics everywhere)
 
 ### Pooling
 
@@ -114,12 +114,7 @@ Bounded pool, exclusive checkout, lazy dial, broken-client discard.
 Go: `NewPool(PoolOptions{Addr, Size, Options, Prewarm,
 PingOnAcquire})`, `pool.Do(ctx, fn)` or `Acquire`/`Release`;
 `TryAcquire` returns `ErrPoolExhausted` instead of blocking.
-C: `beat_pool_create[_ex]`, `beat_pool_acquire(pool, wait_ms, &c)`
-(`0` = `BEAT_ERR_POOL_EXHAUSTED`, `-1` = wait forever, `>0` =
-`BEAT_ERR_TIMEOUT` after the wait), `beat_pool_release`,
-`beat_pool_destroy` (idle close now, checked-out close on release;
-release after destroy is safe). `PingOnAcquire` /
-`beat_pool_set_ping_on_acquire` optionally validates idle clients
+`PingOnAcquire` optionally validates idle clients
 with PING (one round trip per checkout, off by default: a dead idle
 connection otherwise surfaces as a typed IO error on first use).
 Size the pool to the concurrency you want against the server; each
@@ -128,9 +123,7 @@ in-flight operation holds one connection.
 ### Reconnect with backoff (opt-in, dial-only)
 
 Go: `DialWithBackoff(ctx, addr, opts, DefaultBackoff())`,
-`Client.Reconnect(ctx, policy)`. C: `beat_connect_retry`,
-`beat_connect_ex`, `beat_reconnect(c, &backoff)`,
-`beat_backoff_default()`. Default policy both languages: 5 attempts,
+`Client.Reconnect(ctx, policy)`. Default policy everywhere: 5 attempts,
 100 ms doubling to a 5 s cap, ±25% jitter (spreads reconnect storms).
 Only dial-retryable failures (IO/timeout) are retried; TLS verify
 failures, invalid tokens and server errors stop immediately. The
@@ -146,40 +139,35 @@ mid-operation cancellation interrupts the socket, returns
 be trusted in sync — release to pool or `Reconnect`). A write
 interrupted this way may or may not have applied, like a timeout.
 `Options.Timeout` applies independently; first to fire wins.
-C: `timeout_ms` bounds connect and each operation,
-`beat_set_timeout(c, ms)` overrides per call, pool acquire takes
-`wait_ms`. A C timeout likewise kills the connection (parity fix:
-previously the desynced connection stayed usable).
+Other SDKs bound connect and each operation with a timeout; a
+timeout kills the connection (the reply stream can no longer be
+trusted in sync).
 
 ### Error taxonomy parity
 
-| Meaning | Go | C |
-|---|---|---|
-| ok | `nil` / `KindOK` | `BEAT_OK` |
-| invalid token (local, nothing sent) | `ErrInvalidToken` | `BEAT_ERR_INVALID_TOKEN` |
-| server `-ERR` | `*ServerError` | `BEAT_ERR_SERVER` + `beat_last_error()` |
-| IO failure, connection dead | `ErrIO` (wraps net/os error) | `BEAT_ERR_IO` |
-| timeout | `ErrTimeout` (wraps `os.ErrDeadlineExceeded`) | `BEAT_ERR_TIMEOUT` |
-| local client/pool closed | `ErrClosed` | `BEAT_ERR_CLOSED` |
-| reply off-spec | `ErrProtocol` | `BEAT_ERR_PROTOCOL` |
-| pool full, non-blocking acquire | `ErrPoolExhausted` | `BEAT_ERR_POOL_EXHAUSTED` |
-| TLS handshake/verify | `ErrTLS` | `BEAT_ERR_TLS` |
-| allocation failure | — (runtime aborts) | `BEAT_ERR_NOMEM` |
-| context canceled | `context.Canceled` / `KindCanceled` | — (use timeout) |
+| Meaning | Go |
+|---|---|
+| ok | `nil` / `KindOK` |
+| invalid token (local, nothing sent) | `ErrInvalidToken` |
+| server `-ERR` | `*ServerError` |
+| IO failure, connection dead | `ErrIO` (wraps net/os error) |
+| timeout | `ErrTimeout` (wraps `os.ErrDeadlineExceeded`) |
+| local client/pool closed | `ErrClosed` |
+| reply off-spec | `ErrProtocol` |
+| pool full, non-blocking acquire | `ErrPoolExhausted` |
+| TLS handshake/verify | `ErrTLS` |
+| context canceled | `context.Canceled` / `KindCanceled` |
 
-Classify with `beat.Kind(err)` / `beat_status_str(s)` (same string
-tokens); decide redial with `beat.DialRetryable(err)` /
-`beat_dial_retryable(s)`. Go IO/timeout errors wrap the underlying
-error, so existing `errors.Is/As` checks keep working.
+Classify with `beat.Kind(err)` (same string tokens in every SDK);
+decide redial with `beat.DialRetryable(err)`. Go IO/timeout errors
+wrap the underlying error, so existing `errors.Is/As` checks keep working.
 
 ### Pipeline patterns
 
 One write, N replies in order, invalid token anywhere sends nothing,
 partial failure returns results received plus the error. Go:
 `Pipeline`, `PipelineInto` (caller-owned results), `Batch` builder +
-`PipelineBatch`, `PipelineIntoContext`. C: `beat_pipeline` with
-caller-owned `beat_result` array (already the `PipelineInto` twin)
-and `beat_cmd_set(...)`-style constructors (the `Batch` twin).
+`PipelineBatch`, `PipelineIntoContext`.
 Repeating the same pipeline shape hits Go's prepared-pipeline cache.
 
 ### mTLS clients
@@ -188,36 +176,26 @@ Server: `--tls-cert/--tls-key/--tls-ca` (client certificate
 required). Go: `Options{TLS: &tls.Config{RootCAs, Certificates,
 ServerName}}` (stdlib; `ServerName` defaults to the addr host; TLS
 connections use the net.Conn path, not the blocking-fd fast path).
-C: `beat_connect_tls` / `beat_connect_ex` / `beat_pool_create_ex`
-with `beat_tls_options{ca_file, cert_file, key_file, server_name,
-insecure_skip_verify}`, built with `-DBEAT_WITH_TLS` and linked
-`-lssl -lcrypto` (OpenSSL); the plain build stays dependency-free
-and returns `BEAT_ERR_TLS` if TLS options are passed. Both verify
-the server (CA + hostname/SNI) by default, minimum TLS 1.2, and
-`Reconnect` keeps the TLS identity. Note: with TLS 1.3 a missing
-client certificate can surface as failure on the first operation
-rather than at connect (observed against the real server); both SDK
-test suites assert the no-cert client cannot run commands, not
-where the failure lands.
+Every SDK verifies the server (CA + hostname/SNI) by default,
+minimum TLS 1.2, and `Reconnect` keeps the TLS identity. Note:
+with TLS 1.3 a missing client certificate can surface as failure
+on the first operation rather than at connect (observed against
+the real server); the SDK test suites assert the no-cert client
+cannot run commands, not where the failure lands.
 
 ### Migration note
 
-Additive only; no API break. Existing signatures unchanged in both
-languages. Observable changes: (1) Go IO/timeout error strings gain
+Additive only; no API break. Existing signatures unchanged.
+Observable changes: (1) Go IO/timeout error strings gain
 an `ErrIO`/`ErrTimeout` wrap prefix (`errors.Is/As` against the
-underlying error unchanged); (2) a C operation timeout now closes
-the connection, matching Go (previously a late reply could desync
-the next operation); (3) Go `Close` after an IO failure now releases
-the fd (previously leaked until process exit); (4) new C statuses
-`BEAT_ERR_POOL_EXHAUSTED`/`BEAT_ERR_TLS` are appended, existing
-values unchanged.
+underlying error unchanged); (2) Go `Close` after an IO failure now
+releases the fd (previously leaked until process exit).
 
 ## Limits
 
 - `CRASH`/VM actor commands are test/debug surface, not in the SDK.
 - Go context methods pay one watcher goroutine per call; the
   non-context fast path is untouched.
-- C pool needs `-lpthread`; C mTLS needs the OpenSSL build above.
 
 ## Benchmark: raw Go vs SDK Go
 
@@ -230,9 +208,7 @@ moved between runs as machine load changed.
 
 SDK overhead vs raw (positive = SDK slower), before → after the
 optimization pass (reused write buffer, `ReadSlice` in-place parse,
-direct single-op path, throttled deadline refresh, byte-kind cmds;
-C SDK: reused pipeline buffer, memcpy formatting, recv-before-poll,
-offset read buffer, `TCP_NODELAY`):
+direct single-op path, throttled deadline refresh, byte-kind cmds):
 
 | Workload | Before | After | SDK allocs/op after |
 |---|---:|---:|---:|
@@ -302,8 +278,7 @@ no per-batch slice alloc — pipeline-100 now 0.2 allocs/op, 3 B/op),
 `GetBytes` (zero-copy value into a reused buffer — GET hit now
 0 allocs/op), 2 KB read buffer with long-line accumulation. API,
 errors, and validation unchanged; `Pipeline`/`Get` keep their
-signatures. The C SDK already had caller-owned results and reused
-buffers, so no C change was needed.
+signatures.
 
 ## Go SDK fast path: beating raw Go (2026-12-11/12)
 
@@ -440,7 +415,7 @@ box before quoting them.
 
 ## PHP SDK (`sdk/php`, PHP ≥ 8.1, zero dependencies)
 
-Same spec and patterns as C/Go/JS: typed ops for every protocol
+Same spec and patterns as Go/JS: typed ops for every protocol
 verb (`ping/get/set/del/incr/incrBy/decr/addSet/hasSet/delSet/
 card/members/expire/ttl/publish`, values to 4096 bytes) plus
 generic `command(name, ...args)`, `Batch` + `pipelineBatch`
@@ -467,12 +442,11 @@ server incl. mTLS: `sdk/php/test/test.php`. Raw-vs-SDK bench and
 connection ramp: `sdk/php/bench/` (`RESULTS.md`).
 ## SDK parity + auto-select (2026-12-13)
 
-All three SDKs (C/Go/JS) cover the full verb set: hash
+The Go/JS SDKs cover the full verb set: hash
 (HSET/HGET/HDEL/HGETALL/HLEN/HINCRBY), MEMBERS, EXPIRE/TTL,
 PUBLISH, SUBSCRIBE/PSUBSCRIBE/UNSUBSCRIBE/PUNSUBSCRIBE,
 CHANNELS, and HELLO 2 binary values (JS/Go `protocol: 2` /
-`Options.Protocol = 2`, C `beat_hello2()`; C subscribe is the
-blocking `beat_subscribe` callback loop, Go `beat.Subscribe`
+`Options.Protocol = 2`; Go `beat.Subscribe`
 returns a delivery channel, JS `subscribe(..., {pattern})`).
 
 Go default path auto-selects: at most 64 blocking-fd fast-path
@@ -556,43 +530,3 @@ is 84–99% of raw at 100–3000 single-server and 88–96% sharded to
 50k (was 39–80%), p99 back in raw's band, memory leaner
 (~6.5KB vs ~7.3KB/conn at scale), single/pipeline fast path
 unchanged. Re-measure on a quiet box / CI for quotable absolutes.
-## C SDK: protocol parity + raw-C benchmark (2026-12-13)
-
-The C SDK covers the full command set: `incrby/decr/delset/card/
-members/expire/ttl/publish` join ping/get/set/del/incr/addset/
-hasset, all as pipeline kinds except MEMBERS (callback API;
-multi-line reply), plus hash (`hset/hget/hdel/hgetall/hlen/
-hincrby`), `channels`, the blocking `beat_subscribe` callback loop
-on a dedicated connection, and HELLO 2 binary framing via
-`beat_hello2()` (values/messages 0..1MiB; `beat_set_bytes`/
-`beat_get_bytes`, binary `beat_publish`). The 4096-byte v1 value
-cap is honored end to end (the old C client rejected values over
-256 bytes and failed GETs of larger values); `beat_result.value`
-is 4097 bytes with `value_len`, and `beat_cmd` gained a `num`
-field for INCRBY/DECR/EXPIRE (the `beat_cmd_incrby(k, "5")`-style
-constructors keep decimal text in `value`; manual construction
-may set `value=NULL, num=5`) — source-compatible, ABI-breaking
-for prebuilt objects.
-
-Hot path (v1), mirroring the Go fast path: blocking fd +
-`SO_RCVTIMEO`/`SO_SNDTIMEO` for plain TCP (one send + one recv per
-op; TLS keeps nonblocking + poll), prepared-line cache per command
-kind and for the last pipeline, replies parsed in place from a
-1 KiB read buffer (heap spill only for long lines), single-op
-paths parse only the field they return. HELLO 2 connections frame
-the same verbs instead of the line fast path. Per-client
-footprint ~3.0 KB/conn measured at 50k held (was ~9 KB with the
-old inline buffer).
-
-Benchmark vs competent raw C (prebuilt lines, buffered reader,
-`-ERR` check only; SDK also validates + parses typed results),
-paired interleaved bursts, three runs: SDK matches raw within
-noise on most of 13 workloads (p50 39–44 µs both sides), wins
-several, loses get-miss and pipeline-10 by small margins in all
-three runs. Ramp 100→50,000 connections, both sides held every
-level; above 3,000 the dev VM's 4096 fd hard cap forces
-multi-process sharding on both sides (SO_REUSEPORT servers), and
-`sdk/c/bench/ci-ramp.sh` runs the true single-server 50k ramp on
-CI. Raw epoll wins ramp ops/s (one outstanding op per connection
-vs the SDK's thread-bounded concurrency); SDK p50/p99 stay far
-lower. Full tables: `sdk/c/bench/RESULTS.md`.

@@ -2,7 +2,7 @@ package beat
 
 // Batch is a reusable pipeline builder: append commands, send them
 // in one write with PipelineBatch, Reset, reuse. It is the Go twin
-// of building a beat_cmd array in C (beat_cmd_set(...) etc.).
+// of building a command array by hand.
 //
 //	b := beat.NewBatch()
 //	b.Set("k", "v").Incr("visits").Get("k")

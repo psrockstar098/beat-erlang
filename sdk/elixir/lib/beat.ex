@@ -2,7 +2,7 @@ defmodule Beat do
   @moduledoc """
   Beat client SDK for Elixir — a thin, idiomatic wrapper over the
   Erlang SDK in `sdk/erlang` (`:beat` / `:beat_pool`), zero Hex
-  dependencies. Same semantics as Go/C/JS/Erlang: no hidden retries,
+  dependencies. Same semantics as Go/JS/Erlang: no hidden retries,
   reconnect redials only and never replays a write, typed errors.
 
   One connection per client handle, driven directly by the calling

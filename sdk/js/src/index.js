@@ -1,7 +1,7 @@
 // BEAT JS/TS SDK for Node >= 18 and Bun. Zero dependencies.
-// Protocol + patterns: docs/sdk.md (in lockstep with sdk/c and sdk/go).
+// Protocol + patterns: docs/sdk.md (in lockstep with sdk/go).
 //
-// One connection per Client. Unlike Go/C, a JS Client IS safe for
+// One connection per Client. Unlike Go, a JS Client IS safe for
 // concurrent use: calls queue FIFO on the connection and writes are
 // coalesced per microtask tick into one socket write (auto-pipeline),
 // replies are matched in order (server guarantees per-connection FIFO).
@@ -15,7 +15,7 @@ import net from "node:net";
 import tls from "node:tls";
 
 // ---------------------------------------------------------------- errors
-// Taxonomy in lockstep with C beat_status / Go ErrorKind strings.
+// Taxonomy in lockstep with Go ErrorKind strings.
 export class BeatError extends Error {
   constructor(kind, message, cause) {
     super(message);
@@ -118,7 +118,7 @@ export const hincrByCmd = (key, field, delta) => cmd("HINCRBY", key, field, delt
 export const channelsCmd = (pattern) =>
   pattern === undefined ? cmd("CHANNELS") : cmd("CHANNELS", pattern);
 
-/** Reusable pipeline builder (twin of Go Batch / C beat_cmd array). */
+/** Reusable pipeline builder (twin of Go Batch). */
 export class Batch {
   // version bumps on every mutation: pipelineBatch can trust a
   // cached payload for (batch, version) without re-comparing every
@@ -386,7 +386,7 @@ export class Client {
 
   async close() {
     if (this.#closed || this.#closing) { this.#sock?.destroy(); return; }
-    this.#closing = true; // closed immediately, like Go/C; QUIT is internal
+    this.#closing = true; // closed immediately, like Go; QUIT is internal
     try {
       // Best-effort QUIT, bounded so close() never hangs on a dead peer.
       await Promise.race([
@@ -1308,7 +1308,7 @@ class Subscription {
 
 // ------------------------------------------------------------------ pool
 /**
- * Bounded pool, exclusive checkout (twin of Go Pool / C beat_pool).
+ * Bounded pool, exclusive checkout (twin of Go Pool).
  * Broken clients are discarded on release and replaced lazily;
  * the pool never retries an operation.
  */
@@ -1464,7 +1464,7 @@ function normalizeOpts(opts = {}) {
   }
   return {
     host, port,
-    timeoutMs: opts.timeoutMs ?? 0, // 0 = no timeout (Go/C parity)
+    timeoutMs: opts.timeoutMs ?? 0, // 0 = no timeout (Go parity)
     tls: opts.tls ?? null, // {ca, cert, key, servername, rejectUnauthorized}
     signal: opts.signal ?? null,
     protocol: opts.protocol === 2 ? 2 : 1, // 2 = HELLO 2 binary framing

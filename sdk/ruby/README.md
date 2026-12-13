@@ -1,7 +1,7 @@
 # BEAT Ruby SDK
 
 Zero-dependency client for Ruby ≥ 3.0 (stdlib `socket`/`openssl` only),
-in lockstep with [`sdk/go`](../go), [`sdk/c`](../c) and
+in lockstep with [`sdk/go`](../go) and
 [`sdk/js`](../js) (design: [`docs/sdk.md`](../../docs/sdk.md),
 protocol: [`docs/protocol.md`](../../docs/protocol.md)).
 
@@ -27,7 +27,7 @@ pool.with { |c| c.set("k", "v") }
 pool.close
 ```
 
-## API parity with Go/C/JS
+## API parity with Go/JS
 
 | Pattern | Ruby |
 |---|---|
@@ -93,5 +93,5 @@ BEAT_ADDR=127.0.0.1:5555 ruby -Ilib example/example.rb
   pool to the concurrency you want against the server.
 - With TLS 1.3 a missing client certificate can surface as failure
   on the first operation rather than at connect (observed against
-  the real server, same as Go/C/JS); the test asserts the no-cert
+  the real server, same as Go/JS); the test asserts the no-cert
   client cannot run commands, not where the failure lands.

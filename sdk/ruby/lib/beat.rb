@@ -7,7 +7,7 @@
 # may or may not have applied. Reconnect is explicit, retries dialing only,
 # and never replays an operation.
 #
-# Protocol: docs/protocol.md. Design parity: docs/sdk.md (C/Go/JS).
+# Protocol: docs/protocol.md. Design parity: docs/sdk.md (Go/JS).
 
 require "socket"
 
@@ -99,7 +99,7 @@ module Beat
   end
 
   # Only dial failures worth retrying. TLS verify, invalid token and
-  # server errors stop immediately (parity with Go/C/JS).
+  # server errors stop immediately (parity with Go/JS).
   def self.dial_retryable?(err)
     k = kind(err)
     k == :io || k == :timeout

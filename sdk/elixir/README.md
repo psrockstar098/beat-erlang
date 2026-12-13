@@ -2,7 +2,7 @@
 
 Thin, idiomatic Elixir wrapper over the Erlang SDK in
 [`sdk/erlang`](../erlang) (`:beat` / `:beat_pool`) — zero Hex
-dependencies, same semantics as Go/C/JS/Erlang: no hidden retries,
+dependencies, same semantics as Go/JS/Erlang: no hidden retries,
 reconnect redials only and never replays a write, typed errors.
 Design: [`docs/sdk.md`](../../docs/sdk.md).
 

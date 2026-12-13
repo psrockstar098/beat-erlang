@@ -1,7 +1,7 @@
 # BEAT PHP SDK
 
 Zero-dependency client for PHP ≥ 8.1, in lockstep with
-[`sdk/go`](../go), [`sdk/c`](../c) and [`sdk/js`](../js)
+[`sdk/go`](../go) and [`sdk/js`](../js)
 (design: [`docs/sdk.md`](../../docs/sdk.md)). One connection per
 `Client`; use `Pool` to bound connections and
 `Pool::runConcurrent()` for select-driven fan-out in one process.
@@ -29,7 +29,7 @@ $pool->do(fn(Client $client) => $client->set('k', 'v'));
 $pool->close();
 ```
 
-## API parity with Go/C/JS
+## API parity with Go/JS
 
 | Pattern | PHP |
 |---|---|

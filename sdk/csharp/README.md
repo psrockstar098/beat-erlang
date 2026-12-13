@@ -2,7 +2,7 @@
 
 Zero-dependency client for .NET 8 and netstandard2.1 (BCL only:
 `Socket`/`TcpClient` + `SslStream`), in lockstep with
-[`sdk/go`](../go), [`sdk/c`](../c) and [`sdk/js`](../js)
+[`sdk/go`](../go) and [`sdk/js`](../js)
 (design: [`docs/sdk.md`](../../docs/sdk.md)). One connection per
 `BeatClient`; a client is **not** thread-safe — concurrency goes
 through the bounded `BeatPool` (exclusive checkout). No hidden
@@ -28,7 +28,7 @@ await using var pool = await BeatPool.CreateAsync(
 await pool.DoAsync(async c => await c.SetAsync("k", "v"));
 ```
 
-## API parity with Go/C/JS
+## API parity with Go/JS
 
 | Pattern | C# |
 |---|---|

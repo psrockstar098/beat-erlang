@@ -1,7 +1,7 @@
 # Beat Erlang SDK
 
 Zero-dependency client for Erlang/OTP (only `gen_tcp` / `ssl` from
-OTP), in lockstep with [`sdk/go`](../go), [`sdk/c`](../c) and
+OTP), in lockstep with [`sdk/go`](../go) and
 [`sdk/js`](../js) — design: [`docs/sdk.md`](../../docs/sdk.md),
 wire spec: [`docs/protocol.md`](../../docs/protocol.md).
 Elixir wrapper: [`sdk/elixir`](../elixir).
@@ -31,7 +31,7 @@ ok = beat_pool:with_client(Pool, fun(P) -> beat:ping(P) end).
 Build with plain `erlc` (`make`), or drop `src/` into a rebar3
 project (`rebar.config` included, zero deps).
 
-## API parity with Go/C/JS
+## API parity with Go/JS
 
 | Pattern | Erlang |
 |---|---|
