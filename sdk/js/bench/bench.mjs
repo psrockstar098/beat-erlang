@@ -109,6 +109,18 @@ for (const [name, sdkOp, rawLine] of [
   await c.close(); r.close();
 }
 
+// 1b. Sequential with a per-op deadline armed (timeoutMs 5000):
+// the shape where a setTimeout/clearTimeout per op would show.
+{
+  const OPS = 10000;
+  const c = await connect({ ...opts, timeoutMs: 5000 }); await c.set(K, "value123");
+  const r = await Raw.open();
+  results.push(await rounds("seq 1conn SET timeout5s", OPS,
+    async () => { for (let i = 0; i < OPS; i++) await c.set(K, "value123"); },
+    async () => { for (let i = 0; i < OPS; i++) await r.op(`SET ${K} value123\n`); }));
+  await c.close(); r.close();
+}
+
 // 2. Concurrent promises on ONE connection (SDK auto-pipelines/coalesces;
 //    raw writes per op). The idiomatic JS shape.
 {

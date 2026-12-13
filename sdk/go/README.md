@@ -42,11 +42,15 @@ Hot paths avoid allocations: `GetBytes`/`*Bytes` methods, prepared-line
 cache, 2 KiB read buffer. On Linux, `Connect` uses a blocking-fd fast
 path (direct read/write syscalls, bypassing Go's netpoller) — measured
 faster than a hand-written raw Go client on most workloads and leaner
-per connection (see [docs/sdk.md](../../docs/sdk.md)). The default
-auto-selects by scale: at most 64 blocking-fd clients per process,
-further clients use net.Conn + netpoller automatically — many-
-connection ramps win with no flag (`NoFastPath`/`ForceFastPath`
-override). `Options.BusyPollMicros` is opt-in busy polling.
+per connection (see [docs/sdk.md](../../docs/sdk.md)). A goroutine
+blocked on a reply holds an OS thread, so the fast path is
+budgeted: only the first `beat.FastPathBudget()` live clients
+(default 2 per core, clamped 4–32) take it; further clients
+auto-switch to the netpoller and scale like raw `net.Conn` clients
+— no mode to remember at thousands of connections. Pin it with
+`Options{NoFastPath: true}` / `Options{ForceFastPath: true}`, or
+size it with `beat.SetFastPathBudget(n)` (`0` = off, `-1` =
+unlimited). `Options.BusyPollMicros` is opt-in busy polling.
 Non-Linux uses the net.Conn path automatically.
 
 Full verb parity with the JS/C SDKs: hash (`HSet`/`HGet`/`HDel`/

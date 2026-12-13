@@ -31,7 +31,7 @@ TCP, line-delimited, one-line replies. Default port 5555.
 | `SUBSCRIBE`/`PSUBSCRIBE`/`UNSUBSCRIBE`/`PUNSUBSCRIBE` | `+OK <total subs>` |
 | `CHANNELS [pattern]` | `*n` + `$channel` lines, sorted |
 | `HELLO 2` | `+HELLO 2`, then binary framing (docs/protocol.md) |
-| `QUIT` | `+OK`, then server closes |
+| `QUIT` | *(no reply, connection closes)* |
 
 Errors: `-ERR <message>`. Tokens (key/member/channel/field/pattern):
 printable ASCII `0x21..0x7e`, no spaces, max 256 bytes. v1 values and
@@ -485,3 +485,113 @@ always use the netpoller.
 JS pipeline uses one pending entry per batch (results filled
 in place), removing the per-command entry/closure/settle
 overhead that lost pipeline-100 to raw.
+## Go fast-path budget: auto-switch + 50k ramp (2026-12-13)
+
+Fix for the many-connections loss above: the blocking-fd fast path
+is now budgeted process-wide (`sdk/go/fastpath.go`). Only the first
+`FastPathBudget()` live clients (default 2 per core, clamped 4–32;
+8 on this 4-CPU VM) take the blocking fd; clients beyond the budget
+transparently use net.Conn + netpoller — same buffers, parser, API.
+Single-client/pipeline work keeps the fast path untouched. Pin with
+`Options.NoFastPath` / `Options.ForceFastPath`, size with
+`SetFastPathBudget(n)` (0 = off, −1 = unlimited = old behavior).
+A pool larger than the budget puts its excess on the netpoller
+automatically. Budget counts live clients (Connect → transport
+close, slot transfers on Reconnect), not in-flight ops.
+
+Measured with `sdk/go/bench/ramp.py` (mixed ops, ≥60k ops/level,
+min 20/conn, 3 reps median, alternating; p50/p99 from merged
+log2-µs histogram). The dev VM was heavily loaded by parallel
+lanes (load 13–78 on 4 CPUs) and restarted mid-session; absolute
+ops/s are depressed, compare SDK vs raw within a level. Before =
+`BEAT_FORCEFASTPATH=1` (every client blocking-fd, pre-fix
+behavior), after = default budget:
+
+| Conns | Raw ops/s | SDK before | SDK after | SDK after p50/p99 | Raw p50/p99 |
+|---:|---:|---:|---:|---|---|
+| 100 | 5,075 | 4,052 | 5,026 | 16.4ms/131ms | 32.8ms/131ms |
+| 500 | 8,144 | 3,942 | 7,954 | 65.5ms/262ms | 65.5ms/262ms |
+| 1000 | 10,569 | 4,490 | 8,623* | 131ms/262ms | 131ms/262ms |
+| 2000 | 11,465 | 4,714 | 9,898* | 262ms/524ms | 262ms/524ms |
+| 3000 | 9,062 | 4,846 | 7,615 | 524ms/1.05s | 262ms/1.05s |
+
+*1000/2000 after-rows are the earlier budget-32 run; budget 8
+measured 100/500/3000 and budget 0 measured 500 (9,178 vs raw
+9,466) and 3000 (9,319 vs raw 9,077) — i.e. pure netpoller SDK ≈
+raw, and even 8–32 blocked threads cost measurable throughput
+under load. SDK client RSS/B-per-conn stayed leaner than raw at
+every level (e.g. 3000: 26.3MB/6,401B vs 28.7MB/7,188B); client
+and server CPU% were within a few points of raw after the fix
+(before: SDK CPU lower because it was thread-starved, not
+efficient). Held = level, 0 errors, all levels ≤3000 both sides.
+
+Bigger ladder (Dominic: ~50k): `RLIMIT_NOFILE` hard cap here is
+4096/process and unraisable (EPERM), so one server process caps
+at ~3.9k held. `ramp.py` therefore shards past 3000: N client
+processes + N server processes on port 18101 via SO_REUSEPORT,
+barrier-synchronized. Sharded rows measure client scaling at the
+connection count, NOT single-server holding (each server shard has
+its own store). True single-server 50k needs a host where
+`ulimit -n` raises: `sdk/go/bench/run-ramp-50k.sh` (CI-ready;
+workflow file untouched — token lacks workflow scope, script
+header has the step to add).
+
+| Conns | Mode | Raw ops/s | SDK ops/s | Held (both) | Errors raw/SDK | SDK RSS | Raw RSS |
+|---:|---|---:|---:|---:|---|---:|---:|
+| 5000 | sharded ×2 | 10,563 | 9,325 | 5,000 | 0/0 | 47.9MB | 51.3MB |
+| 10000 | sharded ×4 | 12,629 | 12,171 | 10,000 | 0/0 | 95.3MB | 103.8MB |
+| 20000 | sharded ×7 | 16,519 | 15,788 | 20,000 | 0/0 | 179.8MB | 196.0MB |
+| 30000 | sharded ×10 | 16,295 | 15,555 | 30,000 | 0/799 | 265.5MB | 289.1MB |
+| 50000 | sharded ×17 | 16,459 | 15,809 | 50,000 | 0/62,192 | 445.0MB | 485.5MB |
+
+p50/p99 both sides: 524ms/1–2s @5k rising to 4.19s/8.39s @50k
+(load 25–78 during 20k–50k; queueing, not client cost). SDK
+errors at 30k/50k are the bench's then-10s per-op deadline
+expiring under that queueing — raw has no per-op deadline and
+reports none; bench SDK timeout is now 60s (`BEAT_TIMEOUT_SEC`).
+Client CPU% SDK ≈ raw (69–74% @20k–50k), server CPU% 39–45%
+both. Verdict: after the budget, SDK many-connection throughput
+is 84–99% of raw at 100–3000 single-server and 88–96% sharded to
+50k (was 39–80%), p99 back in raw's band, memory leaner
+(~6.5KB vs ~7.3KB/conn at scale), single/pipeline fast path
+unchanged. Re-measure on a quiet box / CI for quotable absolutes.
+## C SDK: protocol parity + raw-C benchmark (2026-12-13)
+
+The C SDK covers the full command set: `incrby/decr/delset/card/
+members/expire/ttl/publish` join ping/get/set/del/incr/addset/
+hasset, all as pipeline kinds except MEMBERS (callback API;
+multi-line reply), plus hash (`hset/hget/hdel/hgetall/hlen/
+hincrby`), `channels`, the blocking `beat_subscribe` callback loop
+on a dedicated connection, and HELLO 2 binary framing via
+`beat_hello2()` (values/messages 0..1MiB; `beat_set_bytes`/
+`beat_get_bytes`, binary `beat_publish`). The 4096-byte v1 value
+cap is honored end to end (the old C client rejected values over
+256 bytes and failed GETs of larger values); `beat_result.value`
+is 4097 bytes with `value_len`, and `beat_cmd` gained a `num`
+field for INCRBY/DECR/EXPIRE (the `beat_cmd_incrby(k, "5")`-style
+constructors keep decimal text in `value`; manual construction
+may set `value=NULL, num=5`) — source-compatible, ABI-breaking
+for prebuilt objects.
+
+Hot path (v1), mirroring the Go fast path: blocking fd +
+`SO_RCVTIMEO`/`SO_SNDTIMEO` for plain TCP (one send + one recv per
+op; TLS keeps nonblocking + poll), prepared-line cache per command
+kind and for the last pipeline, replies parsed in place from a
+1 KiB read buffer (heap spill only for long lines), single-op
+paths parse only the field they return. HELLO 2 connections frame
+the same verbs instead of the line fast path. Per-client
+footprint ~3.0 KB/conn measured at 50k held (was ~9 KB with the
+old inline buffer).
+
+Benchmark vs competent raw C (prebuilt lines, buffered reader,
+`-ERR` check only; SDK also validates + parses typed results),
+paired interleaved bursts, three runs: SDK matches raw within
+noise on most of 13 workloads (p50 39–44 µs both sides), wins
+several, loses get-miss and pipeline-10 by small margins in all
+three runs. Ramp 100→50,000 connections, both sides held every
+level; above 3,000 the dev VM's 4096 fd hard cap forces
+multi-process sharding on both sides (SO_REUSEPORT servers), and
+`sdk/c/bench/ci-ramp.sh` runs the true single-server 50k ramp on
+CI. Raw epoll wins ramp ops/s (one outstanding op per connection
+vs the SDK's thread-bounded concurrency); SDK p50/p99 stay far
+lower. Full tables: `sdk/c/bench/RESULTS.md`.

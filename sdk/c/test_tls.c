@@ -26,7 +26,7 @@ int main(int argc, char **argv) {
         printf("C TLS SDK: connect failed: %s\n", beat_status_str(s));
         return 1;
     }
-    char buf[257]; int found = 0;
+    char buf[4097]; int found = 0;
     CHECK(beat_ping(c) == BEAT_OK, "mtls ping");
     CHECK(beat_set(c, "sdk-tls", "secret") == BEAT_OK, "mtls set");
     CHECK(beat_get(c, "sdk-tls", buf, sizeof(buf), &found) == BEAT_OK &&
