@@ -28,11 +28,14 @@
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -define(ACCEPTORS, 64).
-%% Longest legal line: "ADDSET " + 256 + " " + 256 + CRLF = 522.
+%% Longest legal line is ~4.4k ("PUBLISH " + 256 + " " + 4096);
+%% the protocol cap is 8192 excluding the terminator.
 %% packet_size alone does not bound line packets (the driver
-%% chunks instead); beat_conn enforces the cap. Kept as a hint
-%% for OTP versions that do enforce it.
--define(PACKET_SIZE, 2048).
+%% chunks instead); beat_conn enforces the cap. The buffer must
+%% hold a whole legal line so beat_conn can tell a complete line
+%% from an over-long chunk: 16384 covers the 8192 cap + CRLF.
+-define(PACKET_SIZE, 16384).
+-define(BUFFER_SIZE, 16384).
 
 -record(state, {listen :: port() | ssl:sslsocket(),
                 transport :: gen_tcp | ssl,
@@ -96,7 +99,7 @@ listen(gen_tcp, Port, _SslOpts) ->
                          {active, false},
                          {reuseaddr, true},
                          {backlog, 65535},
-                         {buffer, 2048},
+                         {buffer, ?BUFFER_SIZE},
                          {nodelay, true}]);
 listen(ssl, Port, SslOpts) ->
     ssl:listen(Port, [binary,
@@ -105,7 +108,7 @@ listen(ssl, Port, SslOpts) ->
                       {active, false},
                       {reuseaddr, true},
                       {backlog, 65535},
-                      {buffer, 2048},
+                      {buffer, ?BUFFER_SIZE},
                       {nodelay, true} | SslOpts]).
 
 %% ------------------------------------------------------------------

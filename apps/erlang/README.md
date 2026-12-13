@@ -21,12 +21,17 @@ peers, unknown senders are dropped. See `docs/security-erlang.md`.
 
 ## Protocol (one command per line)
 
+Exact wire spec for every lane: `../../docs/protocol.md`.
+
 | Command | Reply |
 |---|---|
 | `PING` | `+PONG` |
-| `SET k v` / `GET k` / `DEL k` | `+OK` / `$v` or `$-1` / `:1` or `:0` |
-| `INCR k` | `:<n>` (G-Counter CRDT) |
-| `ADDSET k m` / `HASSET k m` | `+OK` / `:1` or `:0` (OR-Set CRDT) |
+| `SET k v` / `GET k` / `DEL k` | `+OK` / `$v` or `$-1` / `:1` or `:0` (v up to 4096 bytes) |
+| `INCR k` / `INCRBY k d` / `DECR k [d]` | `:<n>` (PN-Counter CRDT, signed) |
+| `ADDSET k m` / `HASSET k m` / `DELSET k m` | `+OK` / `:1` or `:0` / `:1` or `:0` (OR-Set CRDT) |
+| `CARD k` / `MEMBERS k` | `:<n>` / `*<n>` + sorted `$m` lines |
+| `EXPIRE k secs` / `TTL k` | `:1` or `:0` / `:<secs>`, `:-1` no expiry, `:-2` no key |
+| `PUBLISH ch msg` / `SUBSCRIBE ch` | `:<local subscribers>` / `+OK <subs>`; deliveries `! ch msg` (local node only) |
 | `CRASH` | kills only this connection's actor |
 | `QUIT` | closes the connection |
 
@@ -54,5 +59,6 @@ peers, unknown senders are dropped. See `docs/security-erlang.md`.
 |---|---|
 | `beat_kv` / `beat_kv_shard` | ETS store, WAL, snapshots / writer shards |
 | `beat_conn` / `beat_conn_sup` / `beat_acceptor` | per-connection actor, supervisor, listener |
-| `beat_gossip` / `beat_crdt` | replication / G-Counter + OR-Set |
+| `beat_gossip` / `beat_crdt` | replication / PN-Counter + OR-Set |
+| `beat_pubsub` | local PUBLISH/SUBSCRIBE registry (monitor cleanup) |
 | `beat_tls` / `beat_dist` / `beat_main` | mTLS options / named nodes / CLI |

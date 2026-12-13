@@ -27,8 +27,11 @@
 %%
 %% WAL terms are idempotent under replay over a snapshot that
 %% already contains them (crash between snapshot rename and WAL
-%% rotation): counters log the full merged map {counter, Key, Map},
-%% never a delta — a delta would double-count on re-replay.
+%% rotation): counters log the full merged PN-Counter
+%% {pncounter, Key, P, N}, never a delta — a delta would
+%% double-count on re-replay. A mutation that recreates an
+%% expired key logs {del, Key} first, so replay/merge cannot
+%% resurrect the expired namespaces underneath the new value.
 -module(beat_kv_shard).
 -behaviour(gen_server).
 
@@ -36,6 +39,9 @@
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -define(TABLE, beat_kv_store).
+-define(EXP_TABLE, beat_kv_expires).
+-define(MAX_I64, 9223372036854775807).
+-define(MIN_I64, -9223372036854775808).
 -define(BATCH_MAX, 256).
 %% Background fdatasync cadence, same 2ms window as Zig's sync thread.
 -define(SYNC_INTERVAL_MS, 2).
@@ -46,10 +52,12 @@
                 wal_path :: string(),
                 wal_fd :: file:io_device(),
                 syncer :: pid(),
-                %% reversed [{From, Reply, WalTerm, BroadcastOp | none}]
+                %% reversed [{From, Reply, [WalTerm], [BroadcastOp]}]
                 batch = [] :: list(),
                 batch_len = 0 :: non_neg_integer(),
-                %% {kv|counter|orset, Key} -> {value, V} | Map | Set | deleted
+                %% {kv|counter|orset|expire, Key} ->
+                %%   {value, V} | {P, N} | Set | {value, DeadlineMs}
+                %%   | deleted
                 overlay = #{} :: map(),
                 paused = false :: boolean(),
                 %% reversed [{From, Req}] queued while paused (snapshot)
@@ -263,8 +271,8 @@ enqueue(From, Req, S) ->
         {immediate, Reply, S2} ->
             gen_server:reply(From, Reply),
             {noreply, S2, 0};
-        {batched, Reply, WalTerm, Broadcast, S2} ->
-            Batch = [{From, Reply, WalTerm, Broadcast} | S2#state.batch],
+        {batched, Reply, WalTerms, Broadcasts, S2} ->
+            Batch = [{From, Reply, WalTerms, Broadcasts} | S2#state.batch],
             Len = S2#state.batch_len + 1,
             S3 = S2#state{batch = Batch, batch_len = Len},
             case Len >= ?BATCH_MAX of
@@ -275,9 +283,13 @@ enqueue(From, Req, S) ->
 
 compute({set, Key0, Value0}, S) ->
     Key = binary:copy(Key0), Value = binary:copy(Value0),
-    Overlay = maps:put({kv, Key}, {value, Value}, S#state.overlay),
-    {batched, ok, {set, Key, Value}, {set, Key, Value},
-     S#state{overlay = Overlay}};
+    {WasExpired, Overlay0} = fresh_overlay(Key, S),
+    %% SET clears expiry (and, via fresh_overlay, an expired
+    %% key's stale counter/set namespaces).
+    Overlay = maps:put({expire, Key}, deleted,
+                       maps:put({kv, Key}, {value, Value}, Overlay0)),
+    Terms = del_first(WasExpired, Key) ++ [{set, Key, Value}],
+    {batched, ok, Terms, Terms, S#state{overlay = Overlay}};
 compute({del, Key0}, S) ->
     Key = binary:copy(Key0),
     case exists(Key, S) of
@@ -285,26 +297,43 @@ compute({del, Key0}, S) ->
             %% Nothing to log; ETS/overlay order already decides
             %% this, and a later SET on this shard WAL-logs after
             %% any earlier one, so an immediate reply is safe.
+            %% An expired key is already absent: reply 0, stale
+            %% namespaces are cleared by the next mutation or
+            %% dropped at snapshot.
             {immediate, 0, S};
         true ->
-            Overlay = lists:foldl(
-                        fun(Type, Acc) -> maps:put({Type, Key}, deleted, Acc) end,
-                        S#state.overlay, [kv, counter, orset]),
-            {batched, 1, {del, Key}, {del, Key}, S#state{overlay = Overlay}}
+            Overlay = delete_overlay(Key, S#state.overlay),
+            {batched, 1, [{del, Key}], [{del, Key}],
+             S#state{overlay = Overlay}}
     end;
 compute({incr, Key0}, S) ->
+    compute({incrby, Key0, 1}, S);
+compute({incrby, Key0, Delta}, S) ->
     Key = binary:copy(Key0),
+    {WasExpired, Overlay0} = fresh_overlay(Key, S),
     Counter = current_counter(Key, S),
-    {NewCounter, Total} = beat_crdt:gcounter_incr(Counter, S#state.node_id),
-    Overlay = maps:put({counter, Key}, NewCounter, S#state.overlay),
-    %% Log + replicate the FULL merged map: idempotent under WAL
-    %% re-replay over a snapshot and under gossip re-delivery.
-    %% (Logging {incr, Key, Node, 1} double-counted counters when
-    %% a crash landed between snapshot rename and WAL rotation.)
-    {batched, Total, {counter, Key, NewCounter},
-     {counter, Key, NewCounter}, S#state{overlay = Overlay}};
+    {NewCounter, Total} = beat_crdt:pncounter_add(Counter,
+                                                  S#state.node_id, Delta),
+    {P, N} = NewCounter,
+    NodeEntry = max(maps:get(S#state.node_id, P, 0),
+                    maps:get(S#state.node_id, N, 0)),
+    case Total >= ?MIN_I64 andalso Total =< ?MAX_I64
+         andalso NodeEntry =< ?MAX_I64 of
+        false ->
+            %% Overflow: no WAL, no state change (spec).
+            {immediate, {error, overflow}, S};
+        true ->
+            Overlay = maps:put({counter, Key}, NewCounter, Overlay0),
+            %% Log + replicate the FULL merged PN-Counter:
+            %% idempotent under WAL re-replay over a snapshot and
+            %% under gossip re-delivery.
+            Terms = del_first(WasExpired, Key) ++
+                        [{pncounter, Key, P, N}],
+            {batched, Total, Terms, Terms, S#state{overlay = Overlay}}
+    end;
 compute({addset, Key0, Member0}, S) ->
     Key = binary:copy(Key0), Member = binary:copy(Member0),
+    {WasExpired, Overlay0} = fresh_overlay(Key, S),
     %% Tag seed includes wall-clock ms: unique_integer alone resets
     %% on VM restart, and a reused tag that a peer already removed
     %% would make the fresh add born-removed.
@@ -312,69 +341,158 @@ compute({addset, Key0, Member0}, S) ->
            {erlang:system_time(millisecond),
             erlang:unique_integer([monotonic, positive])}},
     NewSet = beat_crdt:orset_add(current_orset(Key, S), Member, Tag),
-    Overlay = maps:put({orset, Key}, NewSet, S#state.overlay),
-    {batched, ok, {addset, Key, Member, Tag}, {addset, Key, Member, Tag},
-     S#state{overlay = Overlay}};
+    Overlay = maps:put({orset, Key}, NewSet, Overlay0),
+    Terms = del_first(WasExpired, Key) ++ [{addset, Key, Member, Tag}],
+    {batched, ok, Terms, Terms, S#state{overlay = Overlay}};
+compute({delset, Key0, Member0}, S) ->
+    Key = binary:copy(Key0), Member = binary:copy(Member0),
+    Set = current_orset(Key, S),
+    case beat_crdt:orset_contains(Set, Member) of
+        false ->
+            {immediate, 0, S};
+        true ->
+            NewSet = beat_crdt:orset_remove(Set, Member),
+            Overlay = maps:put({orset, Key}, NewSet, S#state.overlay),
+            %% Log + replicate the full OR-Set state: the removal
+            %% tombstones travel with it and merge idempotently.
+            {A, R} = NewSet,
+            Terms = [{orset, Key, A, R}],
+            {batched, 1, Terms, Terms, S#state{overlay = Overlay}}
+    end;
+compute({expire, Key0, Seconds}, S) ->
+    Key = binary:copy(Key0),
+    case exists(Key, S) of
+        false ->
+            {immediate, 0, S};
+        true when Seconds =:= 0 ->
+            %% Expire-now is a delete of the whole key.
+            Overlay = delete_overlay(Key, S#state.overlay),
+            {batched, 1, [{del, Key}], [{del, Key}],
+             S#state{overlay = Overlay}};
+        true ->
+            DeadlineMs = erlang:system_time(millisecond)
+                             + Seconds * 1000,
+            Overlay = maps:put({expire, Key}, {value, DeadlineMs},
+                               S#state.overlay),
+            Terms = [{expire, Key, DeadlineMs}],
+            {batched, 1, Terms, Terms, S#state{overlay = Overlay}}
+    end;
 compute({apply_remote, Op}, S) ->
-    {WalTerm, Overlay} = apply_remote_op(Op, S),
-    {batched, ok, WalTerm, none, S#state{overlay = Overlay}}.
+    {WalTerms, Overlay} = apply_remote_op(Op, S),
+    {batched, ok, WalTerms, [], S#state{overlay = Overlay}}.
+
+%% A recreating mutation on an expired key must delete first, in
+%% the WAL and on the wire, or replay/merge resurrects the old
+%% counter/set underneath the new value.
+del_first(true, Key) -> [{del, Key}];
+del_first(false, _Key) -> [].
+
+delete_overlay(Key, Overlay) ->
+    lists:foldl(fun(Type, Acc) -> maps:put({Type, Key}, deleted, Acc) end,
+                Overlay, [kv, counter, orset, expire]).
+
+%% If the key is expired, stage deletion of every namespace so
+%% the mutation starts from a clean key. Returns whether it was
+%% expired (the caller then logs {del, Key} first).
+fresh_overlay(Key, S) ->
+    case expired(Key, S) of
+        true -> {true, delete_overlay(Key, S#state.overlay)};
+        false -> {false, S#state.overlay}
+    end.
+
+expired(Key, S) ->
+    case maps:find({expire, Key}, S#state.overlay) of
+        {ok, deleted} -> false;
+        {ok, {value, DeadlineMs}} ->
+            DeadlineMs =< erlang:system_time(millisecond);
+        error ->
+            case ets:lookup(?EXP_TABLE, Key) of
+                [{_, DeadlineMs}] ->
+                    DeadlineMs =< erlang:system_time(millisecond);
+                [] -> false
+            end
+    end.
 
 apply_remote_op({set, Key, Value}, S) ->
-    {{set, Key, Value},
-     maps:put({kv, Key}, {value, Value}, S#state.overlay)};
+    %% Remote SET clears expiry, exactly like a local SET.
+    Overlay = maps:put({expire, Key}, deleted,
+                       maps:put({kv, Key}, {value, Value},
+                                S#state.overlay)),
+    {[{set, Key, Value}], Overlay};
 apply_remote_op({del, Key}, S) ->
-    Overlay = lists:foldl(
-                fun(Type, Acc) -> maps:put({Type, Key}, deleted, Acc) end,
-                S#state.overlay, [kv, counter, orset]),
-    {{del, Key}, Overlay};
+    {[{del, Key}], delete_overlay(Key, S#state.overlay)};
 apply_remote_op({incr, Key, NodeId, Delta}, S) ->
     %% Legacy delta op (no longer produced locally; gossip sends
-    %% full counter maps). Logged as the merged map, like local INCR.
-    Counter = current_counter(Key, S),
-    New = maps:update_with(NodeId, fun(V) -> V + Delta end, Delta, Counter),
-    {{counter, Key, New},
+    %% full counter maps). Logged as the merged PN-Counter.
+    {New, _Total} = beat_crdt:pncounter_add(current_counter(Key, S),
+                                            NodeId, Delta),
+    {P, N} = New,
+    {[{pncounter, Key, P, N}],
      maps:put({counter, Key}, New, S#state.overlay)};
 apply_remote_op({counter, Key, Map}, S) ->
-    Merged = beat_crdt:gcounter_merge(current_counter(Key, S), Map),
-    {{counter, Key, Merged},
+    Merged = beat_crdt:pncounter_merge(current_counter(Key, S), Map),
+    {P, N} = Merged,
+    {[{pncounter, Key, P, N}],
      maps:put({counter, Key}, Merged, S#state.overlay)};
+apply_remote_op({pncounter, Key, P0, N0}, S) ->
+    Merged = beat_crdt:pncounter_merge(current_counter(Key, S), {P0, N0}),
+    {P, N} = Merged,
+    {[{pncounter, Key, P, N}],
+     maps:put({counter, Key}, Merged, S#state.overlay)};
+apply_remote_op({expire, Key, DeadlineMs}, S) ->
+    %% Stored even if the key is absent here: the value op may
+    %% arrive after the deadline op, and the deadline must still
+    %% apply to it. (The reverse order -- SET after EXPIRE --
+    %% clears it; gossip ordering limits are in protocol.md.)
+    {[{expire, Key, DeadlineMs}],
+     maps:put({expire, Key}, {value, DeadlineMs}, S#state.overlay)};
 apply_remote_op({addset, Key, Member, Tag}, S) ->
     NewSet = beat_crdt:orset_add(current_orset(Key, S), Member, Tag),
-    {{addset, Key, Member, Tag},
+    {[{addset, Key, Member, Tag}],
      maps:put({orset, Key}, NewSet, S#state.overlay)};
 apply_remote_op({orset, Key, Adds, Removes}, S) ->
     Merged = beat_crdt:orset_merge(current_orset(Key, S), {Adds, Removes}),
-    {{orset, Key, element(1, Merged), element(2, Merged)},
+    {[{orset, Key, element(1, Merged), element(2, Merged)}],
      maps:put({orset, Key}, Merged, S#state.overlay)}.
 
 exists(Key, S) ->
-    lists:any(fun(Type) ->
-                      case maps:find({Type, Key}, S#state.overlay) of
-                          {ok, deleted} -> false;
-                          {ok, _} -> true;
-                          error -> ets:member(?TABLE, {Type, Key})
-                      end
-              end, [kv, counter, orset]).
+    not expired(Key, S) andalso
+        lists:any(fun(Type) ->
+                          case maps:find({Type, Key}, S#state.overlay) of
+                              {ok, deleted} -> false;
+                              {ok, _} -> true;
+                              error -> ets:member(?TABLE, {Type, Key})
+                          end
+                  end, [kv, counter, orset]).
 
 current_counter(Key, S) ->
-    case maps:find({counter, Key}, S#state.overlay) of
-        {ok, deleted} -> beat_crdt:gcounter_new();
-        {ok, Map} -> Map;
-        error ->
-            case ets:lookup(?TABLE, {counter, Key}) of
-                [{_, Map}] -> Map;
-                [] -> beat_crdt:gcounter_new()
+    case expired(Key, S) of
+        true -> beat_crdt:pncounter_new();
+        false ->
+            case maps:find({counter, Key}, S#state.overlay) of
+                {ok, deleted} -> beat_crdt:pncounter_new();
+                {ok, Counter} -> beat_crdt:pncounter_normalize(Counter);
+                error ->
+                    case ets:lookup(?TABLE, {counter, Key}) of
+                        [{_, Counter}] ->
+                            beat_crdt:pncounter_normalize(Counter);
+                        [] -> beat_crdt:pncounter_new()
+                    end
             end
     end.
 
 current_orset(Key, S) ->
-    case maps:find({orset, Key}, S#state.overlay) of
-        {ok, deleted} -> beat_crdt:orset_new();
-        {ok, Set} -> Set;
-        error ->
-            case ets:lookup(?TABLE, {orset, Key}) of
-                [{_, Set}] -> Set;
-                [] -> beat_crdt:orset_new()
+    case expired(Key, S) of
+        true -> beat_crdt:orset_new();
+        false ->
+            case maps:find({orset, Key}, S#state.overlay) of
+                {ok, deleted} -> beat_crdt:orset_new();
+                {ok, Set} -> Set;
+                error ->
+                    case ets:lookup(?TABLE, {orset, Key}) of
+                        [{_, Set}] -> Set;
+                        [] -> beat_crdt:orset_new()
+                    end
             end
     end.
 
@@ -392,22 +510,25 @@ flush(S) ->
     %% file:write completing is the durability point (kernel);
     %% fdatasync follows on the syncer within ~2ms, exactly the
     %% Zig policy.
-    IoData = [frame(WalTerm) || {_From, _Reply, WalTerm, _B} <- Entries],
+    IoData = [frame(WalTerm) || {_From, _Reply, WalTerms, _B} <- Entries,
+                                 WalTerm <- WalTerms],
     case file:write(S#state.wal_fd, IoData) of
         ok -> ok;
         {error, Reason} -> error({wal_write_failed, Reason})
     end,
     S#state.syncer ! sync_needed,
     maps:foreach(fun apply_overlay/2, S#state.overlay),
-    lists:foreach(fun({From, Reply, _W, Broadcast}) ->
+    lists:foreach(fun({From, Reply, _W, Broadcasts}) ->
                           gen_server:reply(From, Reply),
-                          case Broadcast of
-                              none -> ok;
-                              Op -> beat_gossip:broadcast(Op)
-                          end
+                          lists:foreach(fun beat_gossip:broadcast/1,
+                                        Broadcasts)
                   end, Entries),
     S#state{batch = [], batch_len = 0, overlay = #{}}.
 
+apply_overlay({expire, Key}, deleted) ->
+    ets:delete(?EXP_TABLE, Key);
+apply_overlay({expire, Key}, {value, DeadlineMs}) ->
+    ets:insert(?EXP_TABLE, {Key, DeadlineMs});
 apply_overlay({Type, Key}, deleted) ->
     ets:delete(?TABLE, {Type, Key});
 apply_overlay({kv, Key}, {value, Value}) ->

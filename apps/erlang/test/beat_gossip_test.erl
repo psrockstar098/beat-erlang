@@ -51,6 +51,34 @@ two_node_replication() ->
             %% (HASSET is read-only, so polling it is safe).
             ?assertEqual(<<"+OK">>, cmd(B, <<"ADDSET backset mem2">>)),
             ?assertEqual(<<":1">>, poll_hasset(A, <<"backset">>, <<"mem2">>, 5000)),
+            %% Parity ops replicate too: PN-Counter (INCRBY/DECR),
+            %% DELSET tombstones, EXPIRE deadlines, 4096-byte
+            %% values. INCRBY pn 0 is a pollable read of the
+            %% merged total (it changes nothing).
+            ?assertEqual(<<":10">>, cmd(A, <<"INCRBY pn 10">>)),
+            ?assertEqual(<<":7">>, cmd(A, <<"DECR pn 3">>)),
+            ?assertEqual(<<":7">>,
+                         poll_cmd(B, <<"INCRBY pn 0">>, <<":7">>, 5000)),
+            ?assertEqual(<<"+OK">>, cmd(A, <<"ADDSET ds x">>)),
+            ?assertEqual(<<"+OK">>, cmd(A, <<"ADDSET ds y">>)),
+            ?assertEqual(<<":1">>, cmd(A, <<"DELSET ds x">>)),
+            %% Poll y-present then x-absent: CARD==1 alone could
+            %% pass transiently with only x replicated so far.
+            ?assertEqual(<<":1">>, poll_hasset(B, <<"ds">>, <<"y">>, 5000)),
+            ?assertEqual(<<":0">>,
+                         poll_cmd(B, <<"HASSET ds x">>, <<":0">>, 5000)),
+            ?assertEqual(<<":1">>, cmd(B, <<"CARD ds">>)),
+            ?assertEqual(<<"*1">>, cmd(B, <<"MEMBERS ds">>)),
+            ?assertEqual(<<"$y">>, recv_line(B)),
+            ?assertEqual(<<"+OK">>, cmd(A, <<"SET expk v">>)),
+            ?assertEqual(<<":1">>, cmd(A, <<"EXPIRE expk 100">>)),
+            ?assertEqual(<<"$v">>, poll_get(B, <<"expk">>, <<"$v">>, 5000)),
+            TtlB = poll_ttl(B, <<"expk">>, 5000),
+            ?assert(TtlB > 90 andalso TtlB =< 100),
+            Big = binary:copy(<<"w">>, 4096),
+            ?assertEqual(<<"+OK">>, cmd(A, <<"SET bigrep ", Big/binary>>)),
+            ?assertEqual(<<"$", Big/binary>>,
+                         poll_get(B, <<"bigrep">>, <<"$", Big/binary>>, 5000)),
             %% Unauthenticated gossip from an unknown sender must
             %% not write state or trigger a dump (strict mode:
             %% both nodes configured each other as peers).
@@ -74,12 +102,47 @@ two_node_replication() ->
 
 connect(Port) ->
     gen_tcp:connect("127.0.0.1", Port,
-                    [binary, {packet, line}, {active, false}], 5000).
+                    [binary, {packet, line}, {active, false},
+                     {buffer, 16384}, {packet_size, 16384}], 5000).
 
 cmd(Sock, Line) ->
     ok = gen_tcp:send(Sock, <<Line/binary, "\n">>),
+    recv_line(Sock).
+
+recv_line(Sock) ->
     {ok, Reply} = gen_tcp:recv(Sock, 0, 5000),
     binary:part(Reply, 0, byte_size(Reply) - 1).
+
+%% Poll any idempotent command until it returns Expected.
+poll_cmd(Sock, Line, Expected, TimeoutMs) ->
+    Deadline = erlang:monotonic_time(millisecond) + TimeoutMs,
+    poll_cmd_loop(Sock, Line, Expected, Deadline).
+
+poll_cmd_loop(Sock, Line, Expected, Deadline) ->
+    Reply = cmd(Sock, Line),
+    case Reply of
+        Expected -> Reply;
+        _ ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true ->
+                    timer:sleep(200),
+                    poll_cmd_loop(Sock, Line, Expected, Deadline);
+                false -> Reply
+            end
+    end.
+
+%% TTL until a positive remaining-seconds reply shows up.
+poll_ttl(Sock, Key, TimeoutMs) ->
+    Deadline = erlang:monotonic_time(millisecond) + TimeoutMs,
+    poll_ttl_loop(Sock, Key, Deadline).
+
+poll_ttl_loop(Sock, Key, Deadline) ->
+    <<":", Num/binary>> = cmd(Sock, <<"TTL ", Key/binary>>),
+    N = binary_to_integer(Num),
+    case N > 0 orelse erlang:monotonic_time(millisecond) >= Deadline of
+        true -> N;
+        false -> timer:sleep(200), poll_ttl_loop(Sock, Key, Deadline)
+    end.
 
 wait_listening(_Port, 0) -> {error, not_listening};
 wait_listening(Port, Tries) ->

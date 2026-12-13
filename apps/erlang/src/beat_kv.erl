@@ -23,29 +23,47 @@
 %% connection processes, and gigabytes of queued messages. That
 %% was our code handicapping Erlang, not Erlang's ceiling.
 %%
-%% ETS layout (table beat_kv_store, key = first element):
+%% ETS layout (table beat_kv_store, key = first element; the
+%% three namespaces coexist under one key -- DEL/EXPIRE act on
+%% the whole key, every other command on its own namespace):
 %%   {kv, Key}      -> Value              (SET values, binary)
-%%   {counter, Key} -> GCounter map       (INCR, beat_crdt)
+%%   {counter, Key} -> {PMap, NMap}       (PN-Counter, beat_crdt;
+%%                                         legacy G-Counter maps
+%%                                         normalise on read)
 %%   {orset, Key}   -> {Adds, Removes}    (ADDSET, beat_crdt)
+%% Expiry deadlines live in a second table (beat_kv_expires):
+%%   Key -> DeadlineMs (wall clock, so WAL/snapshot deadlines
+%%   stay meaningful across restarts). Expiration is lazy: an
+%%   expired key reads as absent everywhere and is dropped from
+%%   snapshots/dumps; the next mutation on the key clears the
+%%   stale namespaces first (see beat_kv_shard).
 %%
 %% WAL entries (framed terms in per-shard wal-<I>.log files,
 %% replayed on start; every term idempotent under re-replay over
 %% a snapshot that already contains it):
-%%   {set, Key, Value}
-%%   {del, Key}
-%%   {counter, Key, MergedMap}            (INCR + remote merge)
+%%   {set, Key, Value}                    (also clears expiry)
+%%   {del, Key}                           (all namespaces+expiry)
+%%   {counter, Key, MergedMap}            (legacy G-Counter merge)
+%%   {pncounter, Key, PMap, NMap}         (INCR/INCRBY/DECR merge)
 %%   {addset, Key, Member, Tag}
-%%   {orset, Key, MergedAdds, MergedRemoves} (remote OR-Set merge)
+%%   {orset, Key, MergedAdds, MergedRemoves} (DELSET + remote merge)
+%%   {expire, Key, DeadlineMs}
 -module(beat_kv).
 -behaviour(gen_server).
 -compile({no_auto_import, [get/1]}).
 
--export([start_link/1, get/1, set/2, del/1, incr/1, addset/2, hasset/2,
+-export([start_link/1, get/1, set/2, del/1, incr/1, incrby/2, decr/2,
+         addset/2, hasset/2, delset/2, card/1, members/1,
+         expire/2, ttl/1,
          apply_remote/1, snapshot/0, dump/0, get_node_id/0, node_id/1,
-         valid_op/1, valid_token/1, valid_node_id/1]).
+         valid_op/1, valid_token/1, valid_value/1, valid_node_id/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -define(TABLE, beat_kv_store).
+-define(EXP_TABLE, beat_kv_expires).
+%% SET values / PUBLISH messages: printable ASCII, 1-4096 bytes
+%% (keys/channels/members stay 1-256). See docs/protocol.md.
+-define(MAX_VALUE_BYTES, 4096).
 -define(SNAPSHOT_INTERVAL_MS, 60000).
 -define(DEFAULT_SHARDS, 32).
 
@@ -61,18 +79,66 @@
 start_link(DataDir) ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, DataDir, []).
 
-%% Reads: direct ETS in the caller, no process hop.
+%% Reads: direct ETS in the caller, no process hop. An expired
+%% key reads as absent in every namespace (lazy expiration).
 get(Key) ->
-    case ets:lookup(?TABLE, {kv, Key}) of
-        [{_, Value}] -> {ok, Value};
-        [] -> not_found
+    case expired(Key) of
+        true -> not_found;
+        false ->
+            case ets:lookup(?TABLE, {kv, Key}) of
+                [{_, Value}] -> {ok, Value};
+                [] -> not_found
+            end
     end.
 
 hasset(Key, Member) ->
-    case ets:lookup(?TABLE, {orset, Key}) of
-        [{_, Set}] -> beat_crdt:orset_contains(Set, Member);
+    case expired(Key) of
+        true -> false;
+        false ->
+            case ets:lookup(?TABLE, {orset, Key}) of
+                [{_, Set}] -> beat_crdt:orset_contains(Set, Member);
+                [] -> false
+            end
+    end.
+
+card(Key) -> length(members(Key)).
+
+%% Present set members, sorted bytewise ascending.
+members(Key) ->
+    case expired(Key) of
+        true -> [];
+        false ->
+            case ets:lookup(?TABLE, {orset, Key}) of
+                [{_, Set}] -> beat_crdt:orset_members(Set);
+                [] -> []
+            end
+    end.
+
+%% -2: no such key (or expired). -1: key exists, no expiry.
+%% Otherwise whole seconds remaining, rounded up so a live key
+%% never reports 0.
+ttl(Key) ->
+    case exists_any(Key) andalso not expired(Key) of
+        false -> -2;
+        true ->
+            case ets:lookup(?EXP_TABLE, Key) of
+                [] -> -1;
+                [{_, DeadlineMs}] ->
+                    Remaining = DeadlineMs - erlang:system_time(millisecond),
+                    max(1, (Remaining + 999) div 1000)
+            end
+    end.
+
+expired(Key) ->
+    case ets:lookup(?EXP_TABLE, Key) of
+        [{_, DeadlineMs}] ->
+            DeadlineMs =< erlang:system_time(millisecond);
         [] -> false
     end.
+
+exists_any(Key) ->
+    lists:any(fun(Type) -> ets:member(?TABLE, {Type, Key}) end,
+              [kv, counter, orset]).
 
 %% Mutations: routed to the key's writer shard. Infinity timeout:
 %% queueing is the backpressure (bounded by in-flight commands),
@@ -81,7 +147,17 @@ hasset(Key, Member) ->
 set(Key, Value) -> shard_call(Key, {set, Key, Value}).
 del(Key) -> shard_call(Key, {del, Key}).
 incr(Key) -> shard_call(Key, {incr, Key}).
+%% Signed delta; {error, overflow} if the result (or this node's
+%% PN half) would leave signed-64-bit range. Nothing changes then.
+incrby(Key, Delta) -> shard_call(Key, {incrby, Key, Delta}).
+%% Delta is a non-negative magnitude (validated in beat_conn).
+decr(Key, Delta) -> shard_call(Key, {incrby, Key, -Delta}).
 addset(Key, Member) -> shard_call(Key, {addset, Key, Member}).
+%% 1 if the member was present and removed, else 0.
+delset(Key, Member) -> shard_call(Key, {delset, Key, Member}).
+%% 1 if the key exists and the deadline was set (0 seconds =
+%% delete immediately), else 0.
+expire(Key, Seconds) -> shard_call(Key, {expire, Key, Seconds}).
 
 %% Apply an op received from a peer: WAL-log it, but do NOT
 %% re-broadcast (gossip is a full mesh from the origin).
@@ -111,11 +187,15 @@ apply_remote(Op) ->
 -define(MAX_ORSET_TAGS, 16384).
 
 valid_op({set, Key, Value}) ->
-    valid_token(Key) andalso valid_token(Value);
+    valid_token(Key) andalso valid_value(Value);
 valid_op({del, Key}) ->
     valid_token(Key);
 valid_op({counter, Key, Map}) ->
     valid_token(Key) andalso valid_counter(Map);
+valid_op({pncounter, Key, P, N}) ->
+    valid_token(Key) andalso valid_counter(P) andalso valid_counter(N);
+valid_op({expire, Key, DeadlineMs}) ->
+    valid_token(Key) andalso valid_i64_nonneg(DeadlineMs);
 valid_op({addset, Key, Member, Tag}) ->
     valid_token(Key) andalso valid_token(Member) andalso valid_tag(Tag);
 valid_op({orset, Key, Adds, Removes}) ->
@@ -126,6 +206,13 @@ valid_op(_Other) ->
 valid_token(T) when is_binary(T), byte_size(T) >= 1, byte_size(T) =< 256 ->
     valid_bytes(T);
 valid_token(_T) ->
+    false.
+
+%% Values/messages get the larger budget; same printable rule.
+valid_value(V) when is_binary(V), byte_size(V) >= 1,
+                    byte_size(V) =< ?MAX_VALUE_BYTES ->
+    valid_bytes(V);
+valid_value(_V) ->
     false.
 
 %% Node ids are "node-<hex>" locally; accept any printable token.
@@ -237,6 +324,9 @@ init(DataDir) ->
                          {read_concurrency, true},
                          {write_concurrency, true},
                          {decentralized_counters, true}]),
+    _ = ets:new(?EXP_TABLE, [named_table, public, set,
+                             {read_concurrency, true},
+                             {write_concurrency, true}]),
     SnapFile = filename:join(DataDir, "snapshot.term"),
     ok = load_snapshot(SnapFile),
     N = application:get_env(beat_erlang, kv_shards, ?DEFAULT_SHARDS),
@@ -286,13 +376,33 @@ do_snapshot(S) ->
     lists:foreach(fun(Name) -> ok = gen_server:call(Name, pause, infinity) end,
                   ShardNames),
     try
-        %% One pass over ETS, not three tab2list scans.
+        %% One pass over ETS, not three tab2list scans. Expired
+        %% keys are dropped here (lazy expiration's cleanup point:
+        %% the WAL rotation below then forgets them for good).
         {Kv, Counters, OrSets} =
-            ets:foldl(fun({{kv, K}, V}, {A, B, C}) -> {[{K, V} | A], B, C};
-                         ({{counter, K}, M}, {A, B, C}) -> {A, [{K, M} | B], C};
-                         ({{orset, K}, St}, {A, B, C}) -> {A, B, [{K, St} | C]}
+            ets:foldl(fun({{kv, K}, V}, {A, B, C}) ->
+                              case expired(K) of
+                                  true -> {A, B, C};
+                                  false -> {[{K, V} | A], B, C}
+                              end;
+                         ({{counter, K}, M}, {A, B, C}) ->
+                              case expired(K) of
+                                  true -> {A, B, C};
+                                  false -> {A, [{K, M} | B], C}
+                              end;
+                         ({{orset, K}, St}, {A, B, C}) ->
+                              case expired(K) of
+                                  true -> {A, B, C};
+                                  false -> {A, B, [{K, St} | C]}
+                              end
                       end, {[], [], []}, ?TABLE),
-        Term = #{kv => Kv, counters => Counters, orsets => OrSets},
+        Now = erlang:system_time(millisecond),
+        Expires = ets:foldl(fun({K, D}, Acc) when D > Now ->
+                                    [{K, D} | Acc];
+                               (_Past, Acc) -> Acc
+                            end, [], ?EXP_TABLE),
+        Term = #{kv => Kv, counters => Counters, orsets => OrSets,
+                 expires => Expires},
         Tmp = S#state.snap_file ++ ".tmp",
         {ok, Fd} = file:open(Tmp, [write, raw, binary]),
         ok = file:write(Fd, term_to_binary(Term)),
@@ -313,27 +423,57 @@ do_snapshot(S) ->
     end.
 
 build_dump() ->
-    ets:foldl(fun({{kv, K}, V}, Acc) -> [{set, K, V} | Acc];
-                 ({{counter, K}, M}, Acc) -> [{counter, K, M} | Acc];
-                 ({{orset, K}, {A, R}}, Acc) -> [{orset, K, A, R} | Acc]
-              end, [], ?TABLE).
+    Ops = ets:foldl(fun({{kv, K}, V}, Acc) ->
+                            case expired(K) of
+                                true -> Acc;
+                                false -> [{set, K, V} | Acc]
+                            end;
+                       ({{counter, K}, M}, Acc) ->
+                            case expired(K) of
+                                true -> Acc;
+                                false ->
+                                    {P, N} = beat_crdt:pncounter_normalize(M),
+                                    [{pncounter, K, P, N} | Acc]
+                            end;
+                       ({{orset, K}, {A, R}}, Acc) ->
+                            case expired(K) of
+                                true -> Acc;
+                                false -> [{orset, K, A, R} | Acc]
+                            end
+                    end, [], ?TABLE),
+    %% Future deadlines travel too, so a peer holding the key
+    %% expires it at the same wall-clock instant (clock skew and
+    %% a peer that never saw the EXPIRE can still resurrect the
+    %% key through anti-entropy -- documented in protocol.md).
+    Now = erlang:system_time(millisecond),
+    ets:foldl(fun({K, D}, Acc) when D > Now -> [{expire, K, D} | Acc];
+                 (_Past, Acc) -> Acc
+              end, Ops, ?EXP_TABLE).
 
 %% ------------------------------------------------------------------
 %% WAL replay / snapshot load (startup only, single-threaded)
 %% ------------------------------------------------------------------
 
 apply_replay({set, Key, Value}) ->
+    %% SET clears any expiry, on replay exactly as live.
+    ets:delete(?EXP_TABLE, Key),
     ets:insert(?TABLE, {{kv, Key}, Value});
 apply_replay({del, Key}) ->
+    ets:delete(?EXP_TABLE, Key),
     lists:foreach(fun(Type) -> ets:delete(?TABLE, {Type, Key}) end,
                   [kv, counter, orset]);
 apply_replay({incr, Key, NodeId, Delta}) ->
-    Counter = lookup_counter(Key),
-    New = maps:update_with(NodeId, fun(V) -> V + Delta end, Delta, Counter),
+    {New, _Total} = beat_crdt:pncounter_add(lookup_counter(Key),
+                                            NodeId, Delta),
     ets:insert(?TABLE, {{counter, Key}, New});
 apply_replay({counter, Key, Map}) ->
-    Merged = beat_crdt:gcounter_merge(lookup_counter(Key), Map),
+    Merged = beat_crdt:pncounter_merge(lookup_counter(Key), Map),
     ets:insert(?TABLE, {{counter, Key}, Merged});
+apply_replay({pncounter, Key, P, N}) ->
+    Merged = beat_crdt:pncounter_merge(lookup_counter(Key), {P, N}),
+    ets:insert(?TABLE, {{counter, Key}, Merged});
+apply_replay({expire, Key, DeadlineMs}) ->
+    ets:insert(?EXP_TABLE, {Key, DeadlineMs});
 apply_replay({addset, Key, Member, Tag}) ->
     NewSet = beat_crdt:orset_add(lookup_orset(Key), Member, Tag),
     ets:insert(?TABLE, {{orset, Key}, NewSet});
@@ -343,8 +483,8 @@ apply_replay({orset, Key, Adds, Removes}) ->
 
 lookup_counter(Key) ->
     case ets:lookup(?TABLE, {counter, Key}) of
-        [{_, Map}] -> Map;
-        [] -> beat_crdt:gcounter_new()
+        [{_, Counter}] -> beat_crdt:pncounter_normalize(Counter);
+        [] -> beat_crdt:pncounter_new()
     end.
 
 lookup_orset(Key) ->
@@ -362,12 +502,18 @@ load_snapshot(SnapFile) ->
             %% exists in this loaded module.
             case (catch binary_to_term(Bin, [safe])) of
                 #{kv := Kv, counters := Counters, orsets := OrSets} = Snap
-                  when map_size(Snap) =:= 3 ->
-                    case valid_snapshot(Kv, Counters, OrSets) of
+                  when map_size(Snap) =:= 3 orelse map_size(Snap) =:= 4 ->
+                    %% 3-key snapshots predate expiry; 4-key carry
+                    %% expires. Anything else is not ours.
+                    Expires = maps:get(expires, Snap, []),
+                    case (map_size(Snap) =:= 3 orelse
+                          maps:is_key(expires, Snap)) andalso
+                         valid_snapshot(Kv, Counters, OrSets, Expires) of
                         true ->
                             lists:foreach(fun({K, V}) -> ets:insert(?TABLE, {{kv, K}, V}) end, Kv),
-                            lists:foreach(fun({K, M}) -> ets:insert(?TABLE, {{counter, K}, M}) end, Counters),
+                            lists:foreach(fun({K, M}) -> ets:insert(?TABLE, {{counter, K}, beat_crdt:pncounter_normalize(M)}) end, Counters),
                             lists:foreach(fun({K, S}) -> ets:insert(?TABLE, {{orset, K}, S}) end, OrSets),
+                            lists:foreach(fun({K, D}) -> ets:insert(?EXP_TABLE, {K, D}) end, Expires),
                             ok;
                         false ->
                             error({snapshot_load_failed, invalid_snapshot})
@@ -379,16 +525,28 @@ load_snapshot(SnapFile) ->
         {error, Reason} -> error({snapshot_load_failed, Reason})
     end.
 
-valid_snapshot(Kv, Counters, OrSets) ->
-    valid_entries(Kv, fun({K, V}) -> valid_token(K) andalso valid_token(V);
+valid_snapshot(Kv, Counters, OrSets, Expires) ->
+    valid_entries(Kv, fun({K, V}) -> valid_token(K) andalso valid_value(V);
                          (_) -> false
                       end)
         andalso valid_entries(Counters,
-                              fun({K, M}) -> valid_token(K) andalso valid_counter(M);
+                              fun({K, {P, N}}) ->
+                                      valid_token(K) andalso
+                                      valid_counter(P) andalso
+                                      valid_counter(N);
+                                 ({K, M}) ->
+                                      %% legacy G-Counter map
+                                      valid_token(K) andalso valid_counter(M);
                                  (_) -> false
                               end)
         andalso valid_entries(OrSets,
                               fun({K, {A, R}}) -> valid_token(K) andalso valid_orset(A, R);
+                                 (_) -> false
+                              end)
+        andalso valid_entries(Expires,
+                              fun({K, D}) ->
+                                      valid_token(K) andalso
+                                      valid_i64_nonneg(D);
                                  (_) -> false
                               end).
 
@@ -517,7 +675,14 @@ valid_op_test() ->
     ?assert(valid_op({orset, <<"s">>,
                       #{<<"m">> => [{<<"node-1">>, {100, 2}}]},
                       #{{<<"node-1">>, {100, 2}} => true}})),
-    ?assertNot(valid_op({set, <<"k">>, binary:copy(<<"x">>, 257)})),
+    %% Values now allow up to 4096 bytes; 4097 is rejected.
+    ?assert(valid_op({set, <<"k">>, binary:copy(<<"x">>, 4096)})),
+    ?assertNot(valid_op({set, <<"k">>, binary:copy(<<"x">>, 4097)})),
+    ?assert(valid_op({pncounter, <<"c">>, #{<<"n">> => 3},
+                      #{<<"n">> => 1}})),
+    ?assertNot(valid_op({pncounter, <<"c">>, #{<<"n">> => -1}, #{}})),
+    ?assert(valid_op({expire, <<"k">>, 1893456000000})),
+    ?assertNot(valid_op({expire, <<"k">>, -1})),
     ?assertNot(valid_op({set, <<>>, <<"v">>})),
     ?assertNot(valid_op({set, <<"k">>, <<0>>})),
     ?assertNot(valid_op({counter, <<"c">>, #{<<"n">> => -1}})),
@@ -557,6 +722,85 @@ wal_torn_tail_truncate_test() ->
     {ok, _} = start_link(Dir),
     ?assertEqual({ok, <<"1">>}, get(<<"before">>)),
     ?assertEqual({ok, <<"2">>}, get(<<"after">>)),
+    ok = gen_server:stop(?MODULE),
+    _ = os:cmd("rm -rf " ++ Dir).
+
+%% Parity commands: DELSET/CARD/MEMBERS, INCRBY/DECR (PN-Counter,
+%% negative totals, overflow), EXPIRE/TTL (lazy expiry, SET clears,
+%% 0 = immediate), larger values, and WAL persistence of all of it.
+parity_test() ->
+    Dir = tmpdir("parity"),
+    {ok, _} = start_link(Dir),
+    %% Sets.
+    ?assertEqual(0, card(<<"s">>)),
+    ?assertEqual([], members(<<"s">>)),
+    ?assertEqual(0, delset(<<"s">>, <<"m1">>)),
+    ok = addset(<<"s">>, <<"b">>),
+    ok = addset(<<"s">>, <<"a">>),
+    ok = addset(<<"s">>, <<"a">>),
+    ?assertEqual(2, card(<<"s">>)),
+    ?assertEqual([<<"a">>, <<"b">>], members(<<"s">>)),
+    ?assertEqual(1, delset(<<"s">>, <<"a">>)),
+    ?assertEqual(0, delset(<<"s">>, <<"a">>)),
+    ?assertEqual(false, hasset(<<"s">>, <<"a">>)),
+    ?assertEqual([<<"b">>], members(<<"s">>)),
+    %% Re-add after remove wins (fresh OR-Set tag).
+    ok = addset(<<"s">>, <<"a">>),
+    ?assertEqual(true, hasset(<<"s">>, <<"a">>)),
+    %% Counters: signed deltas, negative totals, DECR magnitude.
+    ?assertEqual(10, incrby(<<"c">>, 10)),
+    ?assertEqual(7, incrby(<<"c">>, -3)),
+    ?assertEqual(5, decr(<<"c">>, 2)),
+    ?assertEqual(-5, decr(<<"c">>, 10)),
+    ?assertEqual(-4, incr(<<"c">>)),
+    ?assertEqual(0, incrby(<<"zero">>, 0)),
+    ?assertEqual(1, del(<<"zero">>)),
+    %% Overflow: rejected, value unchanged.
+    ?assertEqual(9223372036854775807,
+                 incrby(<<"big">>, 9223372036854775807)),
+    ?assertEqual({error, overflow}, incrby(<<"big">>, 1)),
+    ?assertEqual({error, overflow}, incr(<<"big">>)),
+    ?assertEqual(9223372036854775806, decr(<<"big">>, 1)),
+    %% Larger values (4096) round-trip.
+    Big = binary:copy(<<"v">>, 4096),
+    ok = set(<<"bigval">>, Big),
+    ?assertEqual({ok, Big}, get(<<"bigval">>)),
+    %% Expiry: absent key, live key, SET clears, 0 deletes now.
+    ?assertEqual(-2, ttl(<<"nope">>)),
+    ?assertEqual(0, expire(<<"nope">>, 10)),
+    ok = set(<<"temp">>, <<"x">>),
+    ?assertEqual(-1, ttl(<<"temp">>)),
+    ?assertEqual(1, expire(<<"temp">>, 100)),
+    Ttl = ttl(<<"temp">>),
+    ?assert(Ttl >= 99 andalso Ttl =< 100),
+    ok = set(<<"temp">>, <<"y">>),
+    ?assertEqual(-1, ttl(<<"temp">>)),
+    ?assertEqual(1, expire(<<"temp">>, 0)),
+    ?assertEqual(not_found, get(<<"temp">>)),
+    ?assertEqual(-2, ttl(<<"temp">>)),
+    %% Short expiry actually expires (lazy, all namespaces), and
+    %% the next mutation starts fresh instead of resurrecting.
+    ?assertEqual(3, incrby(<<"flash">>, 3)),
+    ok = addset(<<"flash">>, <<"old">>),
+    ?assertEqual(1, expire(<<"flash">>, 1)),
+    timer:sleep(1100),
+    ?assertEqual(-2, ttl(<<"flash">>)),
+    ?assertEqual([], members(<<"flash">>)),
+    ?assertEqual(0, del(<<"flash">>)),
+    ?assertEqual(1, incr(<<"flash">>)),
+    ok = addset(<<"flash">>, <<"new">>),
+    ?assertEqual([<<"new">>], members(<<"flash">>)),
+    %% Persistence: PN counter, set removal, live deadline and
+    %% the big value all survive a restart (snapshot + WAL).
+    ?assertEqual(1, expire(<<"bigval">>, 1000)),
+    ok = snapshot(),
+    ok = gen_server:stop(?MODULE),
+    {ok, _} = start_link(Dir),
+    ?assertEqual(-3, incr(<<"c">>)),
+    ?assertEqual([<<"a">>, <<"b">>], members(<<"s">>)),
+    ?assertEqual({ok, Big}, get(<<"bigval">>)),
+    Ttl2 = ttl(<<"bigval">>),
+    ?assert(Ttl2 > 900 andalso Ttl2 =< 1000),
     ok = gen_server:stop(?MODULE),
     _ = os:cmd("rm -rf " ++ Dir).
 -endif.

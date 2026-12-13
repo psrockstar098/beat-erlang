@@ -1,6 +1,7 @@
 %% @doc Top supervisor: one_for_one.
 %% Children (start order matters):
 %%   beat_kv        - ETS store + WAL + snapshots
+%%   beat_pubsub    - local PUBLISH/SUBSCRIBE registry
 %%   beat_conn_sup  - simple_one_for_one supervisor for connections
 %%   beat_gossip    - SWIM-lite UDP gossip + replication
 %%   beat_acceptor  - TCP/TLS listener + acceptor pool (LAST: no
@@ -27,6 +28,10 @@ init([]) ->
            start => {beat_kv, start_link, [DataDir]},
            restart => permanent, shutdown => 5000,
            type => worker, modules => [beat_kv]},
+    PubSub = #{id => beat_pubsub,
+               start => {beat_pubsub, start_link, []},
+               restart => permanent, shutdown => 5000,
+               type => worker, modules => [beat_pubsub]},
     ConnSup = #{id => beat_conn_sup,
                 start => {beat_conn_sup, start_link, []},
                 restart => permanent, shutdown => 5000,
@@ -39,7 +44,7 @@ init([]) ->
                start => {beat_gossip, start_link, [Port, DataDir, Peers, GossipFlag]},
                restart => permanent, shutdown => 5000,
                type => worker, modules => [beat_gossip]},
-    {ok, {SupFlags, [Kv, ConnSup, Gossip, Acceptor]}}.
+    {ok, {SupFlags, [Kv, PubSub, ConnSup, Gossip, Acceptor]}}.
 
 app_env(Key, Default) ->
     case application:get_env(beat_erlang, Key) of

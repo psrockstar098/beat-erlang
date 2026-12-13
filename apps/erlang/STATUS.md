@@ -1,11 +1,20 @@
 # Erlang reference — status
 
-Updated 2026-12-12. The OTP implementation the Zig variants are measured
+Updated 2026-12-13. The OTP implementation the Zig variants are measured
 against. Plain `erlc` + Make, no rebar3.
 
 ## State
 
-- eunit **11/11** (CI and local)
+- eunit **16/16** locally (2026-12-13; CI count was 13/13 on
+  2026-12-12 — this branch is not pushed yet)
+- Protocol parity (2026-12-13, `docs/protocol.md` is the wire spec):
+  DELSET/CARD/MEMBERS, EXPIRE/TTL (lazy expiry, wall-clock deadlines
+  in WAL/snapshot/gossip), local PUBLISH/SUBSCRIBE, INCRBY/DECR on a
+  PN-Counter (legacy G-Counter data normalises), SET/PUBLISH values
+  up to 4096 bytes, 8192-byte line cap. Two-node gossip test covers
+  replication of the new ops. Limits: pub/sub is local-node only;
+  expiry across nodes is best-effort (a peer that missed the EXPIRE
+  can resurrect via anti-entropy); per-node PN halves cap at i64.
 - Fair-fight design (2026-12-11): ETS direct reads, 32 writer shards by key
   hash, broadcast skipped when no peers. The first version funnelled
   everything through one gen_server with sync-per-mutation and collapsed

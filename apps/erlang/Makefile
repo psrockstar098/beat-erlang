@@ -23,7 +23,7 @@ $(EBIN)/beat_erlang.app: $(APP_SRC) | $(EBIN)
 test: $(EBIN)/beat_erlang.app
 	$(ERLC) -DTEST -o $(EBIN) $(SRC) $(TEST_SRC)
 	erl -noshell -pa $(EBIN) -eval \
-	  'case eunit:test([beat_kv, beat_crdt, beat_protocol_test, beat_gossip_test], [verbose]) of ok -> halt(0); _ -> halt(1) end.'
+	  'case eunit:test([beat_kv, beat_crdt, beat_pubsub, beat_protocol_test, beat_gossip_test], [verbose]) of ok -> halt(0); _ -> halt(1) end.'
 
 clean:
 	rm -rf $(EBIN)
