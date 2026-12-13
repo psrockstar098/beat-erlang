@@ -3,10 +3,10 @@
 //!
 //! Client styles, same server build, same run:
 //!   v1   line protocol, request built per op, reply parsed+checked
-//!   v2   binary frames as landed in docs/protocol.md (HELLO 2
-//!        text upgrade, then u32be argc/argv frames; NOTE this
-//!        differs from spec v2.2.1 opcode framing - no BATCH
-//!        opcode, so batch workload = pipelined frames one send)
+//!   v2   spec v2.2.1 binary framing (docs/protocol-v2.md):
+//!        direct binary HELLO frame, 8-byte opcode/flags/key_len/
+//!        body_len header, no HAS_ID, real BATCH envelope for the
+//!        batch workload (one BATCH_REPLY, MORE splits counted)
 //!   raw1 prebuilt v1 line bytes reused, replies counted by '\n'
 //!   raw2 prebuilt v2 frame bytes reused, replies counted by frame
 //!        length only (no status/value checks)
@@ -200,50 +200,96 @@ fn fmtKey(buf: []u8, prefix: []const u8, n: u64) []const u8 {
     return std.fmt.bufPrint(buf, "{s}{d}", .{ prefix, id }) catch prefix;
 }
 
-fn appendArg(out: *std.ArrayList(u8), arg: []const u8) !void {
-    var lenb: [4]u8 = undefined;
-    std.mem.writeInt(u32, &lenb, @intCast(arg.len), .big);
-    try out.appendSlice(alloc, &lenb);
-    try out.appendSlice(alloc, arg);
+// Spec v2.2.1 frame: opcode u8, flags u8, key_len u16le,
+// body_len u32le, body = key ++ args (no HAS_ID/HAS_EXT here).
+fn appendFrame(out: *std.ArrayList(u8), opcode: u8, flags: u8, key: []const u8, args: []const u8) !void {
+    var hdr: [8]u8 = undefined;
+    hdr[0] = opcode;
+    hdr[1] = flags;
+    std.mem.writeInt(u16, hdr[2..4], @intCast(key.len), .little);
+    std.mem.writeInt(u32, hdr[4..8], @intCast(key.len + args.len), .little);
+    try out.appendSlice(alloc, &hdr);
+    try out.appendSlice(alloc, key);
+    try out.appendSlice(alloc, args);
 }
 
-// Landed v2 frame: u32be payload_len, u8 argc, argc*(u32be len+bytes).
-fn appendV2Cmd(out: *std.ArrayList(u8), argv: []const []const u8) !void {
-    var payload_len: usize = 1;
-    for (argv) |a| payload_len += 4 + a.len;
-    var lenb: [4]u8 = undefined;
-    std.mem.writeInt(u32, &lenb, @intCast(payload_len), .big);
-    try out.appendSlice(alloc, &lenb);
-    try out.append(alloc, @intCast(argv.len));
-    for (argv) |a| try appendArg(out, a);
+const Op = struct {
+    const ping: u8 = 0x01;
+    const get: u8 = 0x02;
+    const set: u8 = 0x03;
+    const incr: u8 = 0x05;
+    const addset: u8 = 0x09;
+    const hasset: u8 = 0x0b;
+    const publish: u8 = 0x12;
+    const subscribe: u8 = 0x13;
+    const batch: u8 = 0x17;
+};
+
+fn memberArgs(buf: []u8, member: []const u8) []const u8 {
+    std.mem.writeInt(u16, buf[0..2], @intCast(member.len), .little);
+    @memcpy(buf[2..][0..member.len], member);
+    return buf[0 .. 2 + member.len];
 }
 
 fn appendV2Op(out: *std.ArrayList(u8), op_index: u64) !void {
     var key_buf: [64]u8 = undefined;
     var member_buf: [64]u8 = undefined;
+    var args_buf: [80]u8 = undefined;
     const val = value_buf[0..@min(value_buf.len, 64)];
     switch (cfg.workload) {
         .mixed, .ramp => switch (op_index % 6) {
-            0 => try appendV2Cmd(out, &.{"PING"}),
-            1 => try appendV2Cmd(out, &.{ "SET", fmtKey(&key_buf, "bench:", op_index), val }),
-            2 => try appendV2Cmd(out, &.{ "GET", fmtKey(&key_buf, "bench:", op_index) }),
-            3 => try appendV2Cmd(out, &.{ "INCR", fmtKey(&key_buf, "benchctr:", op_index % 1024) }),
-            4 => try appendV2Cmd(out, &.{ "ADDSET", fmtKey(&key_buf, "benchset:", op_index % 1024), std.fmt.bufPrint(&member_buf, "m{d}", .{op_index % 4096}) catch "m0" }),
-            else => try appendV2Cmd(out, &.{ "HASSET", fmtKey(&key_buf, "benchset:", op_index % 1024), std.fmt.bufPrint(&member_buf, "m{d}", .{op_index % 4096}) catch "m0" }),
+            0 => try appendFrame(out, Op.ping, 0, "", ""),
+            1 => try appendFrame(out, Op.set, 0, fmtKey(&key_buf, "bench:", op_index), val),
+            2 => try appendFrame(out, Op.get, 0, fmtKey(&key_buf, "bench:", op_index), ""),
+            3 => try appendFrame(out, Op.incr, 0, fmtKey(&key_buf, "benchctr:", op_index % 1024), ""),
+            4 => try appendFrame(out, Op.addset, 0, fmtKey(&key_buf, "benchset:", op_index % 1024), memberArgs(&args_buf, std.fmt.bufPrint(&member_buf, "m{d}", .{op_index % 4096}) catch "m0")),
+            else => try appendFrame(out, Op.hasset, 0, fmtKey(&key_buf, "benchset:", op_index % 1024), memberArgs(&args_buf, std.fmt.bufPrint(&member_buf, "m{d}", .{op_index % 4096}) catch "m0")),
         },
         .hotkey => {
-            if (op_index % 2 == 0) try appendV2Cmd(out, &.{ "INCR", "hotkey" }) else try appendV2Cmd(out, &.{ "GET", "hotkey" });
+            if (op_index % 2 == 0) try appendFrame(out, Op.incr, 0, "hotkey", "") else try appendFrame(out, Op.get, 0, "hotkey", "");
         },
         .value => {
-            if (op_index % 2 == 0) try appendV2Cmd(out, &.{ "SET", fmtKey(&key_buf, "benchval:", op_index), value_buf }) else try appendV2Cmd(out, &.{ "GET", fmtKey(&key_buf, "benchval:", op_index) });
+            if (op_index % 2 == 0) try appendFrame(out, Op.set, 0, fmtKey(&key_buf, "benchval:", op_index), value_buf) else try appendFrame(out, Op.get, 0, fmtKey(&key_buf, "benchval:", op_index), "");
         },
-        .pubsub => try appendV2Cmd(out, &.{ "PUBLISH", "benchchan", val }),
+        .pubsub => try appendFrame(out, Op.publish, 0, "benchchan", val),
         else => switch (op_index % 3) {
-            0 => try appendV2Cmd(out, &.{ "GET", fmtKey(&key_buf, "bench:", op_index) }),
-            1 => try appendV2Cmd(out, &.{ "SET", fmtKey(&key_buf, "bench:", op_index), val }),
-            else => try appendV2Cmd(out, &.{ "INCR", fmtKey(&key_buf, "benchctr:", op_index % 1024) }),
+            0 => try appendFrame(out, Op.get, 0, fmtKey(&key_buf, "bench:", op_index), ""),
+            1 => try appendFrame(out, Op.set, 0, fmtKey(&key_buf, "bench:", op_index), val),
+            else => try appendFrame(out, Op.incr, 0, fmtKey(&key_buf, "benchctr:", op_index % 1024), ""),
         },
     }
+}
+
+// One v2 round: batch workload = one BATCH envelope (flag bit 2)
+// tiling p sub-frames, answered by one BATCH_REPLY (MORE splits
+// possible); every other workload = p pipelined frames.
+fn appendV2Round(out: *std.ArrayList(u8), start_index: u64, p: usize) !void {
+    if (cfg.workload != .batch) {
+        for (0..p) |i| try appendV2Op(out, start_index + i);
+        return;
+    }
+    var subs: std.ArrayList(u8) = .empty;
+    defer subs.deinit(alloc);
+    for (0..p) |i| try appendV2Op(&subs, start_index + i);
+    try appendFrame(out, Op.batch, 0x04, "", subs.items);
+}
+
+fn v2Awaiting(p: usize) usize {
+    return if (cfg.workload == .batch) 1 else p;
+}
+
+// Direct binary HELLO (spec entry path 1): fixed 40-byte body,
+// all features supported, none required, directional limits at
+// spec maxima (frame 16 MiB, value 1 MiB, push 256 KiB).
+fn appendHello(out: *std.ArrayList(u8)) !void {
+    var body: [40]u8 = @splat(0);
+    std.mem.writeInt(u16, body[0..2], 2, .little);
+    std.mem.writeInt(u16, body[2..4], 2, .little);
+    std.mem.writeInt(u32, body[4..8], 0x3ff, .little); // features supported
+    std.mem.writeInt(u32, body[12..16], 16 * 1024 * 1024, .little);
+    std.mem.writeInt(u32, body[16..20], 1024 * 1024, .little);
+    std.mem.writeInt(u32, body[20..24], 256 * 1024, .little);
+    try appendFrame(out, 0x00, 0, "", &body);
 }
 
 fn buildRound(c: *Conn) !void {
@@ -253,24 +299,23 @@ fn buildRound(c: *Conn) !void {
     if (isRaw()) {
         try c.out.appendSlice(alloc, raw_round);
         c.round_ops = raw_round_ops;
-        c.awaiting = raw_round_ops;
+        c.awaiting = if (cfg.proto == .raw2) v2Awaiting(raw_round_ops) else raw_round_ops;
         c.op_counter += raw_round_ops;
         return;
     }
-    // batch workload: landed v2 has no BATCH opcode, so v2 batch =
-    // p frames in one send (same wire shape as pipeline, labelled
-    // as such in reports); v1 batch = p lines in one send.
-    for (0..p) |i| {
-        const idx = c.op_counter + i;
-        if (isV2()) {
-            try appendV2Op(&c.out, idx);
-        } else {
+    // batch workload: v2 = one BATCH envelope of p sub-frames;
+    // v1 has no batch verb, so v1 batch = p lines in one send.
+    if (isV2()) {
+        try appendV2Round(&c.out, c.op_counter, p);
+    } else {
+        for (0..p) |i| {
+            const idx = c.op_counter + i;
             const key_id = if (cfg.keyspace == 0) idx else idx % cfg.keyspace;
             try appendV1Op(&c.out, idx, key_id);
         }
     }
     c.round_ops = p;
-    c.awaiting = p;
+    c.awaiting = if (isV2()) v2Awaiting(p) else p;
     c.op_counter += p;
 }
 
@@ -280,14 +325,13 @@ fn buildRawRound() !void {
     if (cfg.proto == .raw1) {
         for (0..p) |i| try appendV1Op(&out, i, i % @max(cfg.keyspace, 1));
     } else {
-        for (0..p) |i| try appendV2Op(&out, i);
+        try appendV2Round(&out, 0, p);
     }
     raw_round = try out.toOwnedSlice(alloc);
     raw_round_ops = p;
 }
 
-// Landed v2 upgrade: text line, +HELLO 2 reply line, then frames.
-const hello_text = "HELLO 2\n";
+
 
 // ---------- reply parsing ----------
 // Returns replies completed in this buffer pass. Push deliveries are
@@ -295,18 +339,25 @@ const hello_text = "HELLO 2\n";
 fn parseReplies(c: *Conn) usize {
     var done: usize = 0;
     if (isV2()) {
-        // Reply frame: u32be payload_len, type byte, body.
+        // Spec reply frame: type u8, flags u8, key_len u16le,
+        // body_len u32le, optional id u32 (HAS_ID), body.
+        // PUSH (0x08) never satisfies a round; BATCH_REPLY (0x09)
+        // satisfies it only on the final (non-MORE) frame; ERROR
+        // (0x07) counts as an error and completes the round.
         while (true) {
             const avail = c.in.items.len - c.in_pos;
-            if (avail < 5) break;
-            const payload_len = std.mem.readInt(u32, c.in.items[c.in_pos..][0..4], .big);
-            const total = 4 + @as(usize, payload_len);
+            if (avail < 8) break;
+            const typ = c.in.items[c.in_pos];
+            const flags = c.in.items[c.in_pos + 1];
+            const body_len = std.mem.readInt(u32, c.in.items[c.in_pos + 4 ..][0..4], .little);
+            const total = 8 + @as(usize, if (flags & 0x02 != 0) 4 else 0) + @as(usize, body_len);
             if (avail < total) break;
-            const typ = c.in.items[c.in_pos + 4];
-            if (typ == '!') {
+            if (typ == 0x08) {
                 push_received += 1;
+            } else if (typ == 0x09) {
+                if (flags & 0x04 == 0) done += 1; // MORE bit: split continues
             } else {
-                if (!isRaw() and typ == '-') total_errors += 1;
+                if (!isRaw() and (typ == 0x07 or typ > 0x09)) total_errors += 1;
                 done += 1;
             }
             c.in_pos += total;
@@ -576,10 +627,10 @@ pub fn main(init: std.process.Init) !void {
                 if (isV2()) {
                     c.state = .hello;
                     c.out.clearRetainingCapacity();
-                    c.out.appendSlice(alloc, hello_text) catch {};
+                    appendHello(&c.out) catch {};
                     c.out_sent = 0;
                     c.awaiting = 1;
-                    hello_mode = "text HELLO 2";
+                    hello_mode = "spec binary HELLO";
                     trySend(ep, c);
                 } else {
                     // v1: held means accepted, not just handshake in
@@ -618,30 +669,37 @@ pub fn main(init: std.process.Init) !void {
                 }
                 if (c.state == .dead) continue;
                 if (c.state == .hello) {
-                    // Wait for the +HELLO 2 line; anything else = failure.
-                    if (std.mem.indexOfScalar(u8, c.in.items[c.in_pos..], '\n')) |nl| {
-                        const line = c.in.items[c.in_pos .. c.in_pos + nl];
-                        if (!std.mem.startsWith(u8, line, "+HELLO 2")) {
-                            hello_failed = true;
-                            c.state = .dead;
-                            _ = linux.close(c.fd);
-                            continue;
-                        }
-                        c.in_pos += nl + 1;
-                        if (c.in_pos == c.in.items.len) {
-                            c.in.clearRetainingCapacity();
-                            c.in_pos = 0;
-                        }
-                        if (cfg.workload == .pubsub and !c.is_pub) {
-                            c.state = .subscribing;
-                            c.out.clearRetainingCapacity();
-                            appendV2Cmd(&c.out, &.{ "SUBSCRIBE", "benchchan" }) catch {};
-                            c.out_sent = 0;
-                            c.awaiting = 1;
-                            trySend(ep, c);
-                        } else {
-                            c.state = .active;
-                            ready += 1;
+                    // Wait for one complete HELLO reply frame
+                    // (type 0x00); anything else = failure.
+                    const avail = c.in.items.len - c.in_pos;
+                    if (avail >= 8) {
+                        const typ = c.in.items[c.in_pos];
+                        const flags = c.in.items[c.in_pos + 1];
+                        const body_len = std.mem.readInt(u32, c.in.items[c.in_pos + 4 ..][0..4], .little);
+                        const total = 8 + @as(usize, if (flags & 0x02 != 0) 4 else 0) + @as(usize, body_len);
+                        if (avail >= total) {
+                            if (typ != 0x00) {
+                                hello_failed = true;
+                                c.state = .dead;
+                                _ = linux.close(c.fd);
+                                continue;
+                            }
+                            c.in_pos += total;
+                            if (c.in_pos == c.in.items.len) {
+                                c.in.clearRetainingCapacity();
+                                c.in_pos = 0;
+                            }
+                            if (cfg.workload == .pubsub and !c.is_pub) {
+                                c.state = .subscribing;
+                                c.out.clearRetainingCapacity();
+                                appendFrame(&c.out, Op.subscribe, 0, "benchchan", "") catch {};
+                                c.out_sent = 0;
+                                c.awaiting = 1;
+                                trySend(ep, c);
+                            } else {
+                                c.state = .active;
+                                ready += 1;
+                            }
                         }
                     }
                     continue;

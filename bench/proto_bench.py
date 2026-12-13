@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""BEAT protocol bench coordinator: v1 line vs v2 binary vs raw.
+"""BEAT protocol bench coordinator: v1 line vs spec v2.2.1 vs raw.
 
 Spawns the Zig load worker (bench/proto_worker.zig) in several
 processes against one server build, same run, alternating proto
@@ -201,19 +201,19 @@ def probe(port):
             result["evidence"].append(f"v1 PING -> {data!r}")
     except OSError as e:
         result["evidence"].append(f"v1 probe error {e}")
-    # Landed v2: text HELLO 2 -> +HELLO 2 line, then binary frames.
+    # Spec text upgrade: HELLO 2 -> binary HELLO reply frame.
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=3) as s:
             s.settimeout(3)
             s.sendall(b"HELLO 2\n")
             data = s.recv(4096)
-            result["v2_text_hello"] = data.startswith(b"+HELLO 2")
-            result["evidence"].append(f"v2_text_hello -> {data[:32]!r}")
+            result["v2_text_hello"] = len(data) >= 8 and data[0] == 0x00
+            result["evidence"].append(f"v2_text_hello -> {len(data)} bytes, first={data[:16]!r}")
     except OSError as e:
         result["evidence"].append(f"v2_text_hello probe error {e}")
-    # Spec v2.2.1 binary HELLO frame: divergence evidence only.
-    body = struct.pack("<HHIII", 2, 2, 0x0F, 0, 16 * 1024 * 1024)
-    body += struct.pack("<II", 1024 * 1024, 1024 * 1024) + b"\x00" * 16
+    # Spec v2.2.1 direct binary HELLO frame (40-byte fixed body).
+    body = struct.pack("<HHIIIII", 2, 2, 0x3FF, 0, 16 * 1024 * 1024,
+                       1024 * 1024, 256 * 1024) + b"\x00" * 16
     hello = struct.pack("<BBHI", 0x00, 0, 0, len(body)) + body
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=3) as s:
@@ -225,7 +225,7 @@ def probe(port):
                 f"spec_frame_hello -> {len(data)} bytes, first={data[:16]!r}")
     except OSError as e:
         result["evidence"].append(f"spec_frame_hello probe error {e}")
-    result["v2"] = result["v2_text_hello"]
+    result["v2"] = result["v2_frame_hello"]
     return result
 
 
@@ -350,8 +350,8 @@ MATRIX = [
     ("pipeline", 100, 1, 16, "concurrent 100 conns pipeline1"),
     ("pipeline", 100, 10, 16, "pipeline10 100 conns"),
     ("pipeline", 100, 100, 16, "pipeline100 100 conns"),
-    ("batch", 100, 10, 16, "batch10 100 conns (no BATCH opcode landed; all = 10 in one send)"),
-    ("batch", 100, 100, 16, "batch100 100 conns (no BATCH opcode landed; all = 100 in one send)"),
+    ("batch", 100, 10, 16, "batch10 100 conns (v2 BATCH envelope; v1/raw1 = 10 lines one send)"),
+    ("batch", 100, 100, 16, "batch100 100 conns (v2 BATCH envelope; v1/raw1 = 100 lines one send)"),
     ("mixed", 100, 1, 16, "mixed presence cycle 100 conns"),
     ("mixed", 100, 10, 16, "mixed pipeline10 100 conns"),
     ("hotkey", 100, 1, 16, "hot-key INCR/GET 100 conns"),
@@ -434,7 +434,7 @@ def main():
                 with open(a.out, "w") as f:
                     json.dump(report, f, indent=1)
         save()
-        if a.mode in ("matrix", "all"):
+        if a.mode == "matrix":
             for workload, conns, pipeline, vsize, label in MATRIX:
                 print(f"\n== {label} ==", flush=True)
                 for rep in range(a.reps):
@@ -479,6 +479,27 @@ def main():
                           f"{c['conns_per_proc']} conns", flush=True)
                     save()
                     time.sleep(1)
+        if a.mode == "all":
+            # Matrix after ramp: the 50k-200k proof is the headline;
+            # a budget timeout must never eat it for matrix cells.
+            for workload, conns, pipeline, vsize, label in MATRIX:
+                print(f"\n== {label} ==", flush=True)
+                for rep in range(a.reps):
+                    order = protos[rep % len(protos):] + protos[:rep % len(protos)]
+                    for proto, supported in order:
+                        if not supported:
+                            continue
+                        if vsize > 4096 and proto in ("v1", "raw1"):
+                            print(f"{proto}: unsupported, v1 value cap 4096B")
+                            continue
+                        c = run_cell(port, server, proto, workload, conns,
+                                     pipeline, a.duration_ms, value_size=vsize)
+                        c["label"] = label
+                        c["rep"] = rep
+                        report["cells"].append(c)
+                        print(f"rep{rep} " + fmt_cell(c), flush=True)
+                        save()
+                        time.sleep(0.3)
         # Median summary (normal text, no tables)
         print("\n=== SUMMARY (median of reps, same run only) ===")
         labels = []

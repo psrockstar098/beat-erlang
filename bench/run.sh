@@ -138,8 +138,9 @@ if [[ "$MAIN_RC" == "124" || "$MAIN_RC" == "137" ]]; then
   exit 0
 fi
 
-# Protocol bench (v1 line vs v2 binary vs raw, matrix + 50k..200k
-# idle+active ramp) on the same server build this job just built.
+# Protocol bench (v1 line vs spec v2.2.1 binary vs raw, 50k..200k
+# idle+active ramp first, then matrix) on the server build this
+# job just built (spec server 1da91d4 or later).
 # The workflow file cannot be edited (gh token lacks workflow
 # scope), so it rides this script like the ramp substitution
 # above; results land in bench/results/proto-ci.json + .log and
