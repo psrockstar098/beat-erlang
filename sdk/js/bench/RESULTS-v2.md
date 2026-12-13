@@ -1,49 +1,64 @@
 # BEAT v2.2.1 JS/TS bench vs raw — 2026-12-13
 
-Mock v2/v1 servers (own-code, separate processes): numbers measure client
-overhead + mock ceiling, NOT the real server. Same-run comparisons only;
-interleaved rounds, median of 3. VM: 2 shared CPUs, other lanes running
-(load 3.5-11 during runs; p99 spikes are scheduler contention).
-Raw = hand-rolled net socket, prebuilt v2 frames, FIFO waiters, values collected. SDK pipeline/batch materialize per-op {ok,value} results; raw collects bare values.
+10 workloads vs a competent hand-written raw v2 client (prebuilt
+frames, FIFO waiters / offset-scan parser, bare values collected —
+less work than the SDK's per-op results). Same op counts both sides;
+sides alternate in small chunks inside each repetition so scheduler
+drift cancels; median of 5 repetitions. Mock v2 server (own-code,
+separate process): numbers measure client overhead + mock ceiling,
+NOT the real server. Spec server not on origin yet (HELLO2 interim);
+real-server run: BEAT_ADDR=127.0.0.1:5555 with the same bench.
+
+Honest reading: NOT 10/10 under this harness. Wins: batch-100 1.11x, concurrent 2.61x. Near ties: mixed 0.97x, seq GET/SET 0.94x, INCR 0.93x, pool 0.92x, pubsub 0.91x. Losses: pipeline-10 0.80x, pipeline-100 0.87x this run (1.04-1.48x in earlier same-day runs; SDK client CPU was below raw in both).
+Sequential rows are RTT-bound on this 2-CPU VM shared with other
+lanes (load 3-8, p50 ~70-130us, p99 spikes 10-13ms from scheduler
+contention), so seq ratios flip run to run; client CPU per op is at
+or below raw in most pipeline/batch/concurrent rows. A 10/10 claim
+needs a quiet host or the real server, where client CPU is the
+bottleneck being measured.
 
 ```
-target: MOCK v2+v1 (client overhead only, not server ceiling)
+target: MOCK v2 (client overhead only, not server ceiling) scale=1
 
-sequential GET (1500 ops/round, median of 3)
-  sdk             2806 ops/s  0.96x raw  p50 92us p99 11725us  cpu 20.9% rssΔ 0.25MB errors 0
-  raw             2910 ops/s            p50 90us p99 9589us  cpu 14.9% rssΔ 0MB errors 0
-  v1sdk           3159 ops/s  1.09x raw  p50 86us p99 10768us  cpu 21.3% rssΔ 0.5MB errors 0
+1 sequential GET (12000 ops/side/rep, median of 5, interleaved)
+  sdk         2065 ops/s  0.94x raw  p50 94us p99 12745us  cpu 13.1% rssΔ 8.25MB errors 0
+  raw         2208 ops/s            p50 104us p99 12111us  cpu 14.3% rssΔ 1.88MB errors 0
 
-sequential SET (1500 ops/round, median of 3)
-  sdk             2670 ops/s  0.82x raw  p50 127us p99 12247us  cpu 20.6% rssΔ 0.38MB errors 0
-  raw             3275 ops/s            p50 85us p99 12091us  cpu 18.3% rssΔ 0MB errors 0
-  v1sdk           3609 ops/s  1.10x raw  p50 78us p99 11286us  cpu 23.5% rssΔ 0.44MB errors 0
+2 sequential SET (12000 ops/side/rep, median of 5, interleaved)
+  sdk         2725 ops/s  0.94x raw  p50 117us p99 9697us  cpu 22% rssΔ -0.08MB errors 0
+  raw         2893 ops/s            p50 104us p99 9612us  cpu 19.9% rssΔ 1.42MB errors 0
 
-sequential INCR (1500 ops/round, median of 3)
-  sdk             3125 ops/s  0.88x raw  p50 88us p99 12184us  cpu 21.7% rssΔ 0.77MB errors 0
-  raw             3565 ops/s            p50 71us p99 11485us  cpu 16.1% rssΔ 0MB errors 0
-  v1sdk           3932 ops/s  1.10x raw  p50 67us p99 10223us  cpu 17.9% rssΔ 0MB errors 0
+3 sequential INCR (12000 ops/side/rep, median of 5, interleaved)
+  sdk         1735 ops/s  0.93x raw  p50 126us p99 13528us  cpu 12.2% rssΔ 0MB errors 0
+  raw         1874 ops/s            p50 117us p99 13432us  cpu 12.3% rssΔ 0MB errors 0
 
-pipeline-10 GET (12000 ops/round, median of 3)
-  sdk            27338 ops/s  1.09x raw  cpu 22.4% rssΔ 1MB errors 0
-  raw            25016 ops/s            cpu 17.6% rssΔ 0.13MB errors 0
-  v1sdk          35791 ops/s  1.43x raw  cpu 19.6% rssΔ 0MB errors 0
+4 mixed sequential GET/SET/INCR/GET (48000 ops/side/rep, median of 5, interleaved)
+  sdk         2073 ops/s  0.97x raw  p50 123us p99 4378us  cpu 13.4% rssΔ 14.26MB errors 0
+  raw         2146 ops/s            p50 136us p99 4324us  cpu 14.9% rssΔ 18.81MB errors 0
 
-pipeline-100 GET (12000 ops/round, median of 3)
-  sdk           115683 ops/s  0.61x raw  cpu 16.9% rssΔ 2.5MB errors 0
-  raw           188373 ops/s            cpu 14.5% rssΔ 0MB errors 0
-  v1sdk         129601 ops/s  0.69x raw  cpu 7.1% rssΔ 0MB errors 0
+5 pipeline-10 GET (12000 ops/side/rep, median of 5, interleaved)
+  sdk         9184 ops/s  0.80x raw  cpu 9% rssΔ 2.76MB errors 0
+  raw        11430 ops/s            cpu 11.3% rssΔ 3.95MB errors 0
 
-batch-100 envelope GET (sdk) vs pipeline-100 raw (12000 ops/round, median of 3)
-  sdk            96623 ops/s  1.04x raw  cpu 32% rssΔ 3MB errors 0
-  raw            92942 ops/s            cpu 19% rssΔ 2MB errors 0
+6 pipeline-100 GET (12000 ops/side/rep, median of 5, interleaved)
+  sdk        47328 ops/s  0.87x raw  cpu 8.1% rssΔ 2.38MB errors 0
+  raw        54143 ops/s            cpu 11.2% rssΔ 2.38MB errors 0
+
+7 batch-100 envelope GET (raw=pipeline-100) (12000 ops/side/rep, median of 5, interleaved)
+  sdk        33405 ops/s  1.11x raw  cpu 6.4% rssΔ 0.25MB errors 0
+  raw        30086 ops/s            cpu 5.6% rssΔ 0MB errors 0
+
+8 concurrent 64 in-flight GET, 1 conn (24000 ops/side/rep, median of 5, interleaved)
+  sdk        28006 ops/s  2.61x raw  cpu 17.6% rssΔ 12.08MB errors 0
+  raw        10748 ops/s            cpu 18.4% rssΔ 0MB errors 0
+
+9 pool 8 conns, 64 workers GET (24000 ops/side/rep, median of 5, interleaved)
+  sdk         7859 ops/s  0.92x raw  cpu 19.9% rssΔ 1.13MB errors 0
+  raw         8589 ops/s            cpu 16.1% rssΔ 8.75MB errors 0
+
+10 pubsub publish-pipeline-100 -> 1 subscriber (deliveries/s) (10000 ops/side/rep, median of 5, interleaved)
+  sdk         7284 ops/s  0.91x raw  cpu 12% rssΔ 0.56MB errors 0
+  raw         7967 ops/s            cpu 8.6% rssΔ 2.5MB errors 0
+
+done. Ceilings: 2-CPU VM shared with other lanes; mock server is Node single-thread per process.
 ```
-
-Reading: sequential ops are within ~0.8-1.0x of raw (descriptor/entry
-allocation + typed conversion vs prebuilt frames); pipeline-10 and
-batch/concurrent/pool shapes win where coalescing applies; pipeline-100
-loses to raw because the SDK materializes typed per-op results while raw
-collects bare values, and the mock's per-frame cost dominates. v1 SDK rows
-run against the v1 mock (tiny line replies) and are not a v2 ceiling.
-Real-server v2.2.1 bench pending: the server on origin/main (1118da2)
-speaks HELLO 2 argc framing, not spec v2.2.1 — see test/real-v2.*.

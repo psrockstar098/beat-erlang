@@ -125,6 +125,13 @@ only. BATCH is an envelope with one WAL barrier, **not** a transaction.
 AUTH is refused over plaintext unless `allowInsecureAuth` (loopback dev);
 mTLS via `tls: ['ca' => ..., 'cert' => ..., 'key' => ...]`.
 
+Performance: hot ops reuse prepared frames with an inline reply scan;
+pipeline/batch reply buffers are scanned by offset (no per-frame
+copies); reused `Batch` plans are cached by version; pool hot ops
+round-robin and `runConcurrent` uses the cached plans. TCP_NODELAY is
+set via `socket_import_stream` when ext-sockets is available (not
+required).
+
 Tests: `php test/test-v2.php`. Real server:
 `BEAT_ADDR=127.0.0.1:5555 php test/real-v2.php`. Bench vs raw:
 `php bench/bench-v2.php` (see `bench/RESULTS-v2.md`).

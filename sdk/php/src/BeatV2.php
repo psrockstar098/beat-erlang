@@ -1178,7 +1178,7 @@ final class Client
                             'message' => substr($buf, $seqOff + 16,
                                 $off + $len - $seqOff - 16),
                             'gap' => $seq !== $cache[2] + 1];
-                        $this->pushCache = [$cache[0], $epoch, $seq, $cache[3]];
+                        $this->pushCache[2] = $seq;
                         if ($msg['gap'] && $this->opts['onGap']) {
                             ($this->opts['onGap'])($msg);
                         }
@@ -1485,11 +1485,20 @@ final class Client
                         $results[$i] = [false,
                             parseErrorBody(substr($buf, $p, $off - $p), $ext)];
                     } else {
-                        try {
-                            $results[$i] = [true, convertAt($expect[$i],
-                                $type, $buf, $p, $off - $p)];
-                        } catch (BeatV2Error $e) {
-                            $results[$i] = [false, $e];
+                        $code = $expect[$i];
+                        if ($code === 2 && $type === REPLY_VALUE) {
+                            $results[$i] = [true, substr($buf, $p, $off - $p)];
+                        } elseif ($code === 3 && $type === REPLY_INT) {
+                            $results[$i] = [true, readI64($buf, $p)];
+                        } elseif ($code === 1 && $type === REPLY_OK) {
+                            $results[$i] = [true, null];
+                        } else {
+                            try {
+                                $results[$i] = [true, convertAt($code,
+                                    $type, $buf, $p, $off - $p)];
+                            } catch (BeatV2Error $e) {
+                                $results[$i] = [false, $e];
+                            }
                         }
                     }
                     if ($next >= $slotCount) break;

@@ -200,6 +200,13 @@ an envelope with one WAL barrier, **not** a transaction. AUTH is refused
 over plaintext unless `allowInsecureAuth` (loopback dev); mTLS via
 `tls: {ca, cert, key, servername}`.
 
+Performance: hot ops reuse prepared frames; pipeline/batch results are
+lazy — `{ok, value}` entries materialize on first access from borrowed
+reply bytes, so completing a pipeline allocates no per-op objects and
+decodes nothing until read (entries cache; assigning `results[i]`
+replaces an entry). Writes coalesce per tick only under real
+concurrency (peak ≥16 in-flight); pool hot ops round-robin.
+
 Tests: `npm run test:v2` (golden vectors + mock). Real server:
 `BEAT_ADDR=127.0.0.1:5555 node test/real-v2.mjs`. Bench vs raw:
 `npm run bench:v2` (see `bench/RESULTS-v2.md`).

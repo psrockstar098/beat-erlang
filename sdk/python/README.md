@@ -129,6 +129,13 @@ an envelope with one WAL barrier, **not** a transaction. AUTH is refused
 over plaintext unless `allow_insecure_auth=True` (loopback dev); mTLS via
 `tls_ca`/`tls_cert`/`tls_key`.
 
+Performance: hot ops reuse prepared frames; pipeline/batch results are
+lazy — `(ok, value)` entries materialize on first access from borrowed
+reply bytes, so completing a pipeline allocates no per-op tuples and
+decodes nothing until read (entries cache; assigning `results[i]`
+replaces an entry). Asyncio writes coalesce per tick only under real
+concurrency (peak ≥16 in-flight); async pool hot ops round-robin.
+
 Tests: `python3 -m unittest test_beat_v2`. Real server:
 `BEAT_ADDR=127.0.0.1:5555 python3 test_real_v2.py`. Bench vs raw:
 `python3 bench/bench_v2.py` (see `bench/RESULTS-v2.md`).

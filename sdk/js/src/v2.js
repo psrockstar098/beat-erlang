@@ -849,10 +849,21 @@ export class ClientV2 {
       });
     }
     return new Promise((resolve, reject) => {
-      this.#pushOut({ frame, resolve, reject, quiet: false, mutation,
+      const en = { frame, resolve, reject, quiet: false, mutation,
         expect, name, written: false, settled: false, timer: null,
         meta: false, lazy: null, batch: false, batchExt: null,
-        slots: null, next: 0, id: null });
+        slots: null, next: 0, id: null };
+      // No coalescing queue to join and low concurrency: write now,
+      // skip the outbox/flush layers (pool shape).
+      if (this.#outbox.length === 0 && this.#peak < 16 && !this.#closed) {
+        en.written = true;
+        this.#pending.push(en);
+        const total = this.#pending.length - this.#head;
+        if (total > this.#peak) this.#peak = total;
+        this.#sock.write(frame);
+        return;
+      }
+      this.#pushOut(en);
     });
   }
   #enqueue(d) {

@@ -1410,6 +1410,7 @@ class ClientV2(_Base):
                 execution_state="MAYBE_COMMITTED" if mutation
                 else "NOT_EXECUTED") from e
         buf, off = self._buf, self._buf_off
+        decode = self.decode
         while True:
             if len(buf) - off >= 8:
                 typ, flags = buf[off], buf[off + 1]
@@ -1431,7 +1432,7 @@ class ClientV2(_Base):
                                 raise _proto(
                                     f"expected VALUE/NULL, got type {typ}")
                             body = buf[off + 8:off + total]
-                            return body.decode() if self.decode else body
+                            return body.decode() if decode else body
                         if expect_code == 3:
                             if typ != 2 or body_len != 8:
                                 raise _proto(
@@ -2099,10 +2100,20 @@ class AsyncClientV2(_Base):
                         en.timer.cancel()
                     self.last_meta = None
                     if not en.fut.done():
+                        code = en.expect
                         try:
-                            en.fut.set_result(_convert_at(
-                                en.expect, typ, buf, body_off, body_len,
-                                decode))
+                            if code == 2 and typ == 1:
+                                body = buf[body_off:body_off + body_len]
+                                en.fut.set_result(
+                                    body.decode() if decode else body)
+                            elif code == 1 and typ == 0:
+                                en.fut.set_result(None)
+                            elif code == 3 and typ == 2 and body_len == 8:
+                                en.fut.set_result(_i64_at(buf, body_off)[0])
+                            else:
+                                en.fut.set_result(_convert_at(
+                                    code, typ, buf, body_off, body_len,
+                                    decode))
                         except BeatV2Error as e:
                             en.fut.set_exception(e)
                             raise
