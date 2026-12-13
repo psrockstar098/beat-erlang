@@ -8,6 +8,7 @@
 //! The supervisor is told about every exit.
 
 const std = @import("std");
+const posix = std.posix;
 const net = std.Io.net;
 const kv_mod = @import("kv.zig");
 const actor_mod = @import("actor.zig");
@@ -101,6 +102,19 @@ pub fn serve(io: std.Io, store: *Store, sup: *Supervisor, port: u16, allocator: 
             std.debug.print("net: accept failed: {}\n", .{err});
             continue;
         };
+        // Same socket-buffer caps as epoll/io_uring (AI Studio
+        // Top10 Phase 2 audit: this threaded path was the one
+        // serving path with NO caps and no TCP_NODELAY, so
+        // accepted sockets kept autotuned kernel buffers —
+        // 128 KiB rcv / up to 2.5 MiB snd — and Nagle delays).
+        // 16 KiB requested = 32 KiB effective on Linux and
+        // disables autotuning; best-effort, failure keeps the
+        // defaults. Per-connection here, unlike the listen-
+        // socket inheritance the reactor paths use, because
+        // std.Io.net owns the listen socket.
+        posix.setsockopt(stream.socket.handle, posix.SOL.SOCKET, posix.SO.RCVBUF, &std.mem.toBytes(@as(c_int, 16 * 1024))) catch {};
+        posix.setsockopt(stream.socket.handle, posix.SOL.SOCKET, posix.SO.SNDBUF, &std.mem.toBytes(@as(c_int, 16 * 1024))) catch {};
+        posix.setsockopt(stream.socket.handle, posix.IPPROTO.TCP, posix.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {};
         const id = next_id.fetchAdd(1, .monotonic);
         const ctx = allocator.create(ConnCtx) catch {
             stream.close(io);
