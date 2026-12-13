@@ -554,22 +554,27 @@ protocol_version(_) -> 2.
 detach({beat_v2_client, Ref, _, _, _} = C) ->
     State = get({beat_v2, Ref}),
     Prep = get({beat_v2_prep, Ref}),
-    Last = get({beat_v2_last_wire, Ref}),
+    Last = {get({beat_v2_last_wire, Ref}), get({beat_v2_last_fast, Ref})},
     erase({beat_v2, Ref}),
     erase({beat_v2_prep, Ref}),
     erase({beat_v2_last_wire, Ref}),
+    erase({beat_v2_last_fast, Ref}),
     {C, {beat_v2_detached, State, Prep, Last}}.
 
 attach({beat_v2_client, Ref, _, _, _} = C,
-       {beat_v2_detached, State, Prep, Last}) ->
+       {beat_v2_detached, State, Prep, {LastWire, LastFast}}) ->
     put({beat_v2, Ref}, State),
     case Prep of
         undefined -> erase({beat_v2_prep, Ref});
         _ -> put({beat_v2_prep, Ref}, Prep)
     end,
-    case Last of
+    case LastWire of
         undefined -> erase({beat_v2_last_wire, Ref});
-        _ -> put({beat_v2_last_wire, Ref}, Last)
+        _ -> put({beat_v2_last_wire, Ref}, LastWire)
+    end,
+    case LastFast of
+        undefined -> erase({beat_v2_last_fast, Ref});
+        _ -> put({beat_v2_last_fast, Ref}, LastFast)
     end,
     C;
 attach({beat_v2_client, Ref, _, _, _} = C, State) ->
@@ -878,21 +883,11 @@ prep_put(Ref, Key, Val) ->
     ok.
 
 fast_call({beat_v2_client, Ref, _, _, _} = C, Op, Args) ->
-    CacheKey = {Op, Args},
-    Wire = case maps:get(CacheKey, prep_get(Ref), undefined) of
-               undefined ->
-                   case build_op(C, Op, Args, #{}, false) of
-                       {ok, W, _Cursor} ->
-                           Prep = prep_get(Ref),
-                           case map_size(Prep) >= 4096 of
-                               true -> put({beat_v2_prep, Ref},
-                                           #{CacheKey => W});
-                               false -> prep_put(Ref, CacheKey, W)
-                           end,
-                           W;
-                       {error, _} = Err -> Err
-                   end;
-               W -> W
+    %% Single-entry last-op cache first (=:= on the same args term
+    %% beats hashing {Op, Args} into the prep map every call).
+    Wire = case get({beat_v2_last_fast, Ref}) of
+               {Op, CachedArgs, W} when CachedArgs =:= Args -> W;
+               _ -> fast_call_cached(C, Ref, Op, Args)
            end,
     case Wire of
         {error, _} = E -> E;
@@ -905,6 +900,26 @@ fast_call({beat_v2_client, Ref, _, _, _} = C, Op, Args) ->
                 ok -> read_reply_fast(C);
                 {error, _} = E2 -> E2
             end
+    end.
+
+fast_call_cached(C, Ref, Op, Args) ->
+    CacheKey = {Op, Args},
+    case maps:get(CacheKey, prep_get(Ref), undefined) of
+        undefined ->
+            case build_op(C, Op, Args, #{}, false) of
+                {ok, W, _Cursor} ->
+                    Prep = prep_get(Ref),
+                    case map_size(Prep) >= 4096 of
+                        true -> put({beat_v2_prep, Ref}, #{CacheKey => W});
+                        false -> prep_put(Ref, CacheKey, W)
+                    end,
+                    put({beat_v2_last_fast, Ref}, {Op, Args, W}),
+                    W;
+                {error, _} = Err -> Err
+            end;
+        W ->
+            put({beat_v2_last_fast, Ref}, {Op, Args, W}),
+            W
     end.
 
 %% Prepared pipeline/batch wire for a repeated Cmds term of hot ops.
