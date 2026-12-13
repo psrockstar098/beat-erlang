@@ -13,7 +13,7 @@ The six required tests, per ramp level:
 | Scalability | Ramp 1k → 5k → 10k → 30k → 50k → 80k → 100k → 150k → 200k → 350k connections, cumulative (levels stay open) |
 | Concurrency | Connections held vs target; connect errors counted separately |
 | Load | Ops/sec over the measured window |
-| Performance | p50 / p99 / max round-trip latency |
+| Performance | p50 / p99 / p99.9 / max round-trip latency (histogram over every op) |
 | CPU | Server and client CPU% (100% = one core), ops per core |
 | Memory | Peak server RSS, bytes per connection vs idle baseline |
 
@@ -32,7 +32,23 @@ bash bench/run.sh run --impl erlang --failover --port 5556 --data-dir /tmp/be
 ```
 
 Workload `mixed` rotates PING/SET/GET/INCR/ADDSET/HASSET; pipeline 1 = one
-request at a time per connection (default). Measure window: 2 s per level
+request at a time per connection (default).
+
+## Open-loop latency mode
+
+The ramp above is closed-loop (next request only after the reply), which
+hides server stalls from the latency numbers — coordinated omission.
+`--rate R` (offered ops/s) or `--rate-per-conn X` (offered ops/s per held
+connection, per level) switches to intended-send scheduling: slots are
+attempted at `start + i/R` regardless of replies, and each level reports
+offered/sent/completed/late/dropped, send lag, service latency and
+corrected latency (reply − intended send), p50/p99/p99.9 from a histogram
+over every completed op. `bash bench/run-quiet-open-loop.sh` is the quiet
+proof run: 50k/100k/150k/200k held at 1 req/s/conn, 10 s/level, zig-multi
+vs Erlang, nothing else on the box. In CI it runs alone when
+`bench/quiet-open-loop.marker` is committed (one-shot trigger via
+`bench/run.sh`, since the workflow cannot be edited). Full semantics:
+`docs/bench-open-loop.md`. Measure window: 2 s per level
 below 50k, 5 s per level at 50k and above — identical for every variant,
 recorded per level as `measure_duration_s`. Results land in `bench/results/`
 as JSON + markdown, rewritten after every variant (`complete: false` until
@@ -50,7 +66,10 @@ workflows), the compare runs first on a fresh kernel, and the separate
 - **Connect errors vs measure errors** are split: failing to accept is a
   different failure from failing under load.
 - **Latency at pipeline 1 is queueing arithmetic** (held ÷ ops/s). Compare
-  throughput, errors, CPU, and bytes/conn first.
+  throughput, errors, CPU, and bytes/conn first. For a latency claim, use
+  the open-loop corrected p99/p99.9 and check send-lag p99 (the load
+  generator grading itself) plus dropped — drops mean the offered rate
+  exceeded what the held connections could carry.
 - **Client CPU near saturation** means the load generator is the limit, not
   the server. Client and server share the machine.
 - **Compare within one run only.** CI runner variance is 20–40% between runs.

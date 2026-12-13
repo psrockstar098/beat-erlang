@@ -35,13 +35,35 @@
 // connections (--source-ips / --source-ip-base to override), which
 // is what makes 50k+ from one machine possible at all.
 //
+// Open-loop mode (--rate R offered ops/s, or --rate-per-conn X for
+// R = X * held target per level) fixes the closed-loop coordinated
+// omission: requests are scheduled at intended send times
+// (start + i/R) whether or not earlier replies have arrived, so a
+// server stall shows up as latency instead of silently reducing
+// the offered load. Per level it reports offered / sent /
+// completed / late (send lag > --late-ms) / dropped (no idle
+// connection, stale beyond --max-lag-ms, or send error), send lag
+// (actual - intended), service latency (reply - actual send, the
+// legacy p50_ms/p99_ms fields) and corrected latency
+// (reply - intended). All latencies go through a log-bucket
+// histogram (0.5% buckets, every completed op counted, no
+// reservoir sample), so p99.9 is measured, not sampled away.
+// Closed-loop remains the default for comparability with earlier
+// runs; its corrected latency equals service latency by
+// construction and is labelled load_mode=closed_loop.
+//
 // Usage:
 //   bench compare [--ramp A,B,C] [--connections N] [--duration S]
 //                 [--workload mixed|ping] [--pipeline N]
+//                 [--rate R | --rate-per-conn X]
+//                 [--late-ms M] [--max-lag-ms M]
 //   bench run --impl zig|erlang|dryrun [--ramp A,B,C]
 //             [--connections N] [--duration S] [--port P]
 //             --data-dir D [--workload W] [--workers W] [--vm] [--uring]
 //             [--kill-test] [--failover] [--out FILE]
+//             [--rate R | --rate-per-conn X] [--late-ms M]
+//             [--max-lag-ms M]  (open-loop; with --connections and
+//             no --ramp, runs as a single held level)
 //   bench dryrun-server --port P --data-dir D   (reference server)
 //
 // Exit codes: 0 ok, 2 impl not built / bad arguments, 1 harness error.
@@ -86,7 +108,6 @@
 namespace {
 
 constexpr long kMaxConnections = 1000000;
-constexpr size_t kLatencySampleCap = 200000;
 
 // ------------------------------------------------------------------ utils
 
@@ -1357,6 +1378,15 @@ struct ClientOptions {
   std::string workload = "mixed";
   int pipeline = 1;         // outstanding requests per connection
   int client_threads = 0;   // 0 = CPU count
+  double rate = 0;          // open-loop offered ops/s; 0 = closed-loop
+  double rate_per_conn = 0; // open-loop offered ops/s per held conn
+  double late_ms = 10;      // send lag above this counts as late
+  double max_lag_ms = 1000; // slots staler than this are dropped
+
+  bool open_loop() const { return rate > 0 || rate_per_conn > 0; }
+  double rate_for(long held_target) const {
+    return rate > 0 ? rate : rate_per_conn * (double)held_target;
+  }
   std::vector<std::string> source_ips;  // bind round-robin if non-empty
   int source_ip_base = 0;   // 127.<base>.x.y when auto-generating
 
@@ -1391,9 +1421,14 @@ struct Conn {
   std::string inbuf;
   std::string outbuf;
   size_t out_off = 0;
-  std::deque<double> stamps;  // queue time of each outstanding command
-  uint32_t interest = 0;      // current epoll mask
+  struct Stamp {
+    double intended;  // scheduled send time (open-loop); = sent if closed
+    double sent;      // actual queue-to-socket attempt time
+  };
+  std::deque<Stamp> stamps;  // one per outstanding command
+  uint32_t interest = 0;     // current epoll mask
   bool dead = false;
+  bool idle_listed = false;  // open-loop idle deque membership
 
   size_t awaiting() const { return stamps.size(); }
   bool out_pending() const { return out_off < outbuf.size(); }
@@ -1900,33 +1935,115 @@ struct RampClient {
 
 // ------------------------------------------------------- ramp: measure
 
+// Log-bucket latency histogram: bucket i covers
+// (1.005^i, 1.005^(i+1)] microseconds, percentiles return the
+// bucket upper bound (<=0.5% high). Every op is counted, unlike
+// the old 200k reservoir sample, which could not resolve p99.9
+// at 50k+ ops/s. Memory is a few thousand counters per histogram.
+struct LatencyHistogram {
+  static constexpr double kRatio = 1.005;
+  std::vector<unsigned long long> buckets;
+  unsigned long long count = 0;
+  double sum_ms = 0;
+  double max_ms = -1;
+
+  void add(double ms) {
+    if (ms < 0) ms = 0;
+    ++count;
+    sum_ms += ms;
+    if (ms > max_ms) max_ms = ms;
+    double us = ms * 1000.0;
+    size_t idx = us <= 1.0
+                     ? 0
+                     : (size_t)(std::log(us) / std::log(kRatio));
+    if (idx >= buckets.size()) buckets.resize(idx + 1, 0);
+    buckets[idx] += 1;
+  }
+  void merge(const LatencyHistogram& other) {
+    if (other.buckets.size() > buckets.size())
+      buckets.resize(other.buckets.size(), 0);
+    for (size_t i = 0; i < other.buckets.size(); ++i)
+      buckets[i] += other.buckets[i];
+    count += other.count;
+    sum_ms += other.sum_ms;
+    if (other.max_ms > max_ms) max_ms = other.max_ms;
+  }
+  // -1 when empty. p in (0,1]; rank = ceil(p*count).
+  double percentile(double p) const {
+    if (count == 0) return -1;
+    unsigned long long target =
+        (unsigned long long)std::ceil(p * (double)count);
+    if (target < 1) target = 1;
+    unsigned long long seen = 0;
+    for (size_t i = 0; i < buckets.size(); ++i) {
+      seen += buckets[i];
+      if (seen >= target)
+        return round_to(std::exp((double)(i + 1) * std::log(kRatio)) /
+                            1000.0,
+                        3);
+    }
+    return round_to(max_ms, 3);
+  }
+  double mean() const {
+    return count ? round_to(sum_ms / (double)count, 3) : -1;
+  }
+};
+
+// Emit <prefix>p50_ms/p99_ms/p99_9_ms/max_ms/mean_ms (prefix may
+// be "" for the legacy service-latency field names).
+void hist_fields(Json& j, const std::string& prefix,
+                 const LatencyHistogram& h) {
+  auto put = [&](const char* name, double v) {
+    j.set(prefix + name, v < 0 ? Json() : Json(v));
+  };
+  put("p50_ms", h.percentile(0.50));
+  put("p99_ms", h.percentile(0.99));
+  put("p99_9_ms", h.percentile(0.999));
+  put("max_ms", h.max_ms < 0 ? -1 : round_to(h.max_ms, 3));
+  put("mean_ms", h.mean());
+}
+
 struct MeasureStats {
-  long ops = 0;
-  double latency_sum_ms = 0;
-  double latency_max_ms = -1;
-  std::vector<double> sample;
+  long ops = 0;  // completed replies
+  LatencyHistogram service;    // reply - actual send
+  LatencyHistogram corrected;  // reply - intended send
+  LatencyHistogram send_lag;   // actual - intended send (sent only)
+  long offered = 0;            // scheduled slots (open-loop)
+  long sent = 0;
+  long late_sends = 0;         // send lag > late_ms
+  long dropped_no_idle = 0;    // no connection below pipeline depth
+  long dropped_stale = 0;      // lag > max_lag_ms, or past deadline
+  long dropped_send_error = 0;
+  long completed_after_deadline = 0;
   ErrorCounts errors;
   long in_flight = 0;
   long held_after = 0;
+  long dropped() const {
+    return dropped_no_idle + dropped_stale + dropped_send_error;
+  }
 };
 
 struct MeasureShared {
   ClientOptions opts;
+  double start = 0;
   double deadline = 0;
   double drain_deadline = 0;
+  double rate = 0;  // effective offered ops/s for this level
+  int threads = 1;
   std::atomic<bool> server_dead{false};
 };
 
 // Queue one command on conn; try to flush immediately. Returns false
 // on send error (errno in err_out).
 bool queue_command(Conn& conn, const ClientOptions& opts, int ep,
-                   int& err_out) {
+                   int& err_out, double intended = -1) {
   std::string cmd =
       workload_command(conn.worker_id, conn.step, opts.workload);
   conn.step += 1;
   conn.outbuf += cmd;
   conn.outbuf += '\n';
-  conn.stamps.push_back(now_s());
+  double sent = now_s();
+  conn.stamps.push_back({intended >= 0 ? intended : sent, sent});
   err_out = 0;
   while (conn.out_pending()) {
     ssize_t n = ::send(conn.fd, conn.outbuf.data() + conn.out_off,
@@ -1956,45 +2073,126 @@ bool queue_command(Conn& conn, const ClientOptions& opts, int ep,
 }
 
 void measure_worker(std::vector<Conn*> partition, MeasureShared& shared,
-                    MeasureStats& stats) {
+                    MeasureStats& stats, int thread_index) {
   int ep = ::epoll_create1(0);
-  std::mt19937_64 rng(20261211);
   long alive_conns = 0;
+  const bool open = shared.rate > 0;
+  std::deque<Conn*> idle;  // open-loop: conns below pipeline depth
   for (Conn* conn : partition) {
     conn->inbuf.clear();
     conn->outbuf.clear();
     conn->out_off = 0;
     conn->stamps.clear();
     conn->dead = false;
+    conn->idle_listed = false;
     epoll_event ev{};
     ev.events = EPOLLIN;
     ev.data.ptr = conn;
     ::epoll_ctl(ep, EPOLL_CTL_ADD, conn->fd, &ev);
     conn->interest = EPOLLIN;
     ++alive_conns;
+    if (open) {
+      idle.push_back(conn);
+      conn->idle_listed = true;
+    }
   }
 
   auto remove_conn = [&](Conn* conn) {
     if (conn->dead) return;
     conn->dead = true;
+    conn->idle_listed = false;  // stale idle entries are skipped
     ::epoll_ctl(ep, EPOLL_CTL_DEL, conn->fd, nullptr);
     ::close(conn->fd);
     conn->fd = -1;
     --alive_conns;
   };
+  auto mark_idle = [&](Conn* conn) {
+    if (open && !conn->dead && !conn->idle_listed &&
+        (int)conn->awaiting() < shared.opts.pipeline) {
+      idle.push_back(conn);
+      conn->idle_listed = true;
+    }
+  };
 
-  // Initial commands on every connection (unconditional).
-  for (Conn* conn : partition) {
-    for (int k = 0; k < shared.opts.pipeline; ++k) {
+  // Open-loop schedule: this thread owns global slots
+  // thread_index, thread_index+threads, ...; slot i is intended
+  // at start + i/rate, for every i with intended < deadline.
+  // Slots are attempted at their intended time regardless of
+  // replies (that is the coordinated-omission fix); a slot with
+  // no idle connection, or staler than max_lag_ms when the
+  // client finally reaches it, is dropped and counted, never
+  // silently merged into a later send.
+  long next_slot = thread_index;
+  auto next_intended = [&]() {
+    return shared.start + (double)next_slot / shared.rate;
+  };
+  if (open) {
+    double window = shared.deadline - shared.start;
+    long total_slots = (long)std::ceil(shared.rate * window - 1e-9);
+    for (long i = thread_index; i < total_slots; i += shared.threads)
+      stats.offered += 1;
+  }
+  auto send_due_slots = [&]() {
+    double now = now_s();
+    while (next_intended() <= now && next_intended() < shared.deadline) {
+      double intended = next_intended();
+      next_slot += shared.threads;
+      double lag_ms = (now - intended) * 1000.0;
+      if (lag_ms > shared.opts.max_lag_ms) {
+        stats.dropped_stale += 1;
+        continue;
+      }
+      Conn* conn = nullptr;
+      while (!idle.empty()) {
+        Conn* cand = idle.front();
+        idle.pop_front();
+        cand->idle_listed = false;
+        if (!cand->dead &&
+            (int)cand->awaiting() < shared.opts.pipeline) {
+          conn = cand;
+          break;
+        }
+      }
+      if (!conn) {
+        stats.dropped_no_idle += 1;
+        continue;
+      }
       int err = 0;
-      if (!queue_command(*conn, shared.opts, ep, err)) {
+      if (!queue_command(*conn, shared.opts, ep, err, intended)) {
         auto [side, cat] =
             classify_error(err, "measure", !shared.server_dead.load());
         stats.errors.add(side, cat);
+        stats.dropped_send_error += 1;
         remove_conn(conn);
-        break;
+        continue;
+      }
+      stats.sent += 1;
+      double actual_lag_ms =
+          (conn->stamps.back().sent - intended) * 1000.0;
+      stats.send_lag.add(actual_lag_ms);
+      if (actual_lag_ms > shared.opts.late_ms) stats.late_sends += 1;
+      mark_idle(conn);  // pipeline > 1: still has room
+      now = now_s();
+    }
+  };
+
+  if (!open) {
+    // Closed-loop initial commands on every connection.
+    for (Conn* conn : partition) {
+      for (int k = 0; k < shared.opts.pipeline; ++k) {
+        int err = 0;
+        if (!queue_command(*conn, shared.opts, ep, err)) {
+          auto [side, cat] =
+              classify_error(err, "measure", !shared.server_dead.load());
+          stats.errors.add(side, cat);
+          remove_conn(conn);
+          break;
+        }
+        stats.sent += 1;
+        stats.send_lag.add(0);
       }
     }
+    stats.offered = stats.sent;  // grows with top-ups below
   }
 
   std::vector<epoll_event> events(4096);
@@ -2016,7 +2214,12 @@ void measure_worker(std::vector<Conn*> partition, MeasureShared& shared,
     }
     if (now >= shared.deadline && awaiting_cached == 0) break;
 
-    int timeout_ms = (int)(std::min(0.1, std::max(0.0, shared.drain_deadline - now)) * 1000);
+    double wait_s =
+        std::min(0.1, std::max(0.0, shared.drain_deadline - now));
+    if (open && now < shared.deadline &&
+        next_intended() < shared.deadline)
+      wait_s = std::min(wait_s, std::max(0.0, next_intended() - now));
+    int timeout_ms = (int)(wait_s * 1000);
     int n = ::epoll_wait(ep, events.data(), (int)events.size(), timeout_ms);
     if (shared.server_dead.load() && n <= 0) break;
     if (n < 0) {
@@ -2095,32 +2298,33 @@ void measure_worker(std::vector<Conn*> partition, MeasureShared& shared,
             break;
           }
           if (!conn->stamps.empty()) {
-            double latency_ms = (now_s() - conn->stamps.front()) * 1000;
+            double done = now_s();
+            Conn::Stamp stamp = conn->stamps.front();
             conn->stamps.pop_front();
             stats.ops += 1;
-            stats.latency_sum_ms += latency_ms;
-            stats.latency_max_ms =
-                std::max(stats.latency_max_ms, latency_ms);
-            if (stats.sample.size() < kLatencySampleCap) {
-              stats.sample.push_back(latency_ms);
-            } else {
-              std::uniform_int_distribution<long> dist(0, stats.ops - 1);
-              long idx = dist(rng);
-              if (idx < (long)kLatencySampleCap)
-                stats.sample[(size_t)idx] = latency_ms;
-            }
+            stats.service.add((done - stamp.sent) * 1000.0);
+            stats.corrected.add((done - stamp.intended) * 1000.0);
+            if (done >= shared.deadline)
+              stats.completed_after_deadline += 1;
           }
-          // Top up outstanding commands while before the deadline.
-          while ((int)conn->awaiting() < shared.opts.pipeline &&
-                 now_s() < shared.deadline) {
-            int err = 0;
-            if (!queue_command(*conn, shared.opts, ep, err)) {
-              auto [side, cat] = classify_error(
-                  err, "measure", !shared.server_dead.load());
-              stats.errors.add(side, cat);
-              remove_conn(conn);
-              conn_failed = true;
-              break;
+          if (open) {
+            mark_idle(conn);
+          } else {
+            // Closed-loop top-up while before the deadline.
+            while ((int)conn->awaiting() < shared.opts.pipeline &&
+                   now_s() < shared.deadline) {
+              int err = 0;
+              if (!queue_command(*conn, shared.opts, ep, err)) {
+                auto [side, cat] = classify_error(
+                    err, "measure", !shared.server_dead.load());
+                stats.errors.add(side, cat);
+                remove_conn(conn);
+                conn_failed = true;
+                break;
+              }
+              stats.sent += 1;
+              stats.offered += 1;
+              stats.send_lag.add(0);
             }
           }
           if (conn_failed) break;
@@ -2133,8 +2337,19 @@ void measure_worker(std::vector<Conn*> partition, MeasureShared& shared,
         }
       }
     }
+    // Replies above freed connections first, so a slot due now
+    // is not dropped for a connection that just became idle.
+    if (open && now_s() < shared.deadline) send_due_slots();
   }
 
+  if (open) {
+    // Slots never attempted because the window ended (worker
+    // behind, or server died) are stale drops, so
+    // offered == sent + dropped always holds.
+    long accounted = stats.sent + stats.dropped();
+    if (stats.offered > accounted)
+      stats.dropped_stale += stats.offered - accounted;
+  }
   for (Conn* conn : partition) {
     if (!conn->dead) {
       stats.in_flight += (long)conn->awaiting();
@@ -2144,17 +2359,11 @@ void measure_worker(std::vector<Conn*> partition, MeasureShared& shared,
       conn->out_off = 0;
       conn->inbuf.clear();
       conn->interest = 0;
+      conn->idle_listed = false;
     }
   }
   stats.held_after = alive_conns;
   ::close(ep);
-}
-
-double percentile_ms(std::vector<double>& sorted_sample, double p) {
-  if (sorted_sample.empty()) return -1;
-  size_t idx = std::min(sorted_sample.size() - 1,
-                        (size_t)(p * (double)(sorted_sample.size() - 1)));
-  return round_to(sorted_sample[idx], 3);
 }
 
 // Idle baseline: server RSS + CPU with 0 connections, sampled over a
@@ -2248,8 +2457,13 @@ Json run_ramp(Server& server, const std::vector<long>& levels,
     // Shorter measure below 50k (see header): low levels connect
     // fast and saturate quickly; the full window is spent where
     // the ceiling actually is. Same schedule for every impl.
+    // Open-loop keeps the full window at every level: cutting it
+    // would cut the offered load the operator asked for.
     double level_duration =
-        target < 50000 ? std::min(duration, 2.0) : duration;
+        (!opts.open_loop() && target < 50000)
+            ? std::min(duration, 2.0)
+            : duration;
+    double level_rate = opts.rate_for(target);
     server.reset_max_rss();
     server.poll_rss();
     Json rss_before = server.current_rss_mb();
@@ -2271,15 +2485,23 @@ Json run_ramp(Server& server, const std::vector<long>& levels,
       for (size_t i = 0; i < client.conns.size(); ++i)
         partitions[i % threads].push_back(client.conns[i].get());
       std::vector<MeasureStats> per_thread(threads);
-      double started = now_s();
+      // Small lead-in so every worker thread is inside its loop
+      // before slot 0 is intended; without it thread-start skew
+      // would be billed as send lag on the first slots.
+      double started = now_s() + (level_rate > 0 ? 0.25 : 0.0);
+      shared.start = started;
+      shared.rate = level_rate;
+      shared.threads = threads;
       shared.deadline = started + level_duration;
       shared.drain_deadline =
           shared.deadline +
-          std::min(2.0, std::max(0.25, level_duration));
+          (level_rate > 0
+               ? std::min(5.0, std::max(1.0, level_duration))
+               : std::min(2.0, std::max(0.25, level_duration)));
       std::vector<std::thread> workers;
       for (int t = 0; t < threads; ++t)
         workers.emplace_back(measure_worker, partitions[t],
-                             std::ref(shared), std::ref(per_thread[t]));
+                             std::ref(shared), std::ref(per_thread[t]), t);
       // Monitor: RSS polling + server-death flag for workers.
       double last_poll = 0;
       bool any_alive = true;
@@ -2303,11 +2525,16 @@ Json run_ramp(Server& server, const std::vector<long>& levels,
       MeasureStats total;
       for (auto& s : per_thread) {
         total.ops += s.ops;
-        total.latency_sum_ms += s.latency_sum_ms;
-        total.latency_max_ms =
-            std::max(total.latency_max_ms, s.latency_max_ms);
-        total.sample.insert(total.sample.end(), s.sample.begin(),
-                            s.sample.end());
+        total.service.merge(s.service);
+        total.corrected.merge(s.corrected);
+        total.send_lag.merge(s.send_lag);
+        total.offered += s.offered;
+        total.sent += s.sent;
+        total.late_sends += s.late_sends;
+        total.dropped_no_idle += s.dropped_no_idle;
+        total.dropped_stale += s.dropped_stale;
+        total.dropped_send_error += s.dropped_send_error;
+        total.completed_after_deadline += s.completed_after_deadline;
         total.errors.merge(s.errors);
         total.in_flight += s.in_flight;
         total.held_after += s.held_after;
@@ -2327,24 +2554,41 @@ Json run_ramp(Server& server, const std::vector<long>& levels,
         total.held_after = 0;
       }
       measure_errors = total.errors;
-      std::sort(total.sample.begin(), total.sample.end());
-      double ops_sec = elapsed > 0 ? round_to(total.ops / elapsed, 1) : 0;
+      // Open-loop ops_sec is completions per offered window, not
+      // per wall clock including drain; closed-loop keeps the
+      // legacy wall-clock denominator.
+      double ops_sec =
+          level_rate > 0
+              ? round_to(total.ops / level_duration, 1)
+              : (elapsed > 0 ? round_to(total.ops / elapsed, 1) : 0);
       measure.set("held_before_measure", Json(held_after_connect));
       measure.set("held_after_measure", Json(total.held_after));
+      measure.set("load_mode",
+                  Json(level_rate > 0 ? "open_loop" : "closed_loop"));
+      measure.set("offered_rate", Json(level_rate));
+      measure.set("offered", Json(total.offered));
+      measure.set("sent", Json(total.sent));
+      measure.set("completed", Json(total.ops));
+      measure.set("late", Json(total.late_sends));
+      measure.set("late_sends", Json(total.late_sends));
+      measure.set("late_threshold_ms", Json(opts.late_ms));
+      measure.set("dropped", Json(total.dropped()));
+      measure.set("dropped_no_idle", Json(total.dropped_no_idle));
+      measure.set("dropped_stale", Json(total.dropped_stale));
+      measure.set("dropped_send_error",
+                  Json(total.dropped_send_error));
+      measure.set("completed_after_deadline",
+                  Json(total.completed_after_deadline));
       measure.set("ops_total", Json(total.ops));
       measure.set("ops_sec", Json(ops_sec));
-      double p50 = percentile_ms(total.sample, 0.50);
-      double p99 = percentile_ms(total.sample, 0.99);
-      measure.set("p50_ms", p50 < 0 ? Json() : Json(p50));
-      measure.set("p99_ms", p99 < 0 ? Json() : Json(p99));
-      measure.set("max_ms", total.latency_max_ms < 0
-                                ? Json()
-                                : Json(round_to(total.latency_max_ms, 3)));
-      measure.set("mean_ms", total.ops ? Json(round_to(total.latency_sum_ms /
-                                                           total.ops,
-                                                       3))
-                                       : Json());
-      measure.set("latency_sample_size", Json(total.sample.size()));
+      hist_fields(measure, "", total.service);
+      hist_fields(measure, "service_", total.service);
+      hist_fields(measure, "corrected_", total.corrected);
+      hist_fields(measure, "send_lag_", total.send_lag);
+      measure.set("latency_sample_size",
+                  Json((long long)total.service.count));
+      measure.set("latency_histogram_bucket_ratio",
+                  Json(LatencyHistogram::kRatio));
       measure.set("errors", total.errors.as_dict());
       measure.set("in_flight_at_end", Json(in_flight));
       measure.set("duration_s", Json(round_to(elapsed, 3)));
@@ -2355,13 +2599,29 @@ Json run_ramp(Server& server, const std::vector<long>& levels,
     } else {
       measure.set("held_before_measure", Json(client.held()));
       measure.set("held_after_measure", Json(client.held()));
+      measure.set("load_mode",
+                  Json(level_rate > 0 ? "open_loop" : "closed_loop"));
+      measure.set("offered_rate", Json(level_rate));
+      measure.set("offered", Json(0L));
+      measure.set("sent", Json(0L));
+      measure.set("completed", Json(0L));
+      measure.set("late", Json(0L));
+      measure.set("late_sends", Json(0L));
+      measure.set("late_threshold_ms", Json(opts.late_ms));
+      measure.set("dropped", Json(0L));
+      measure.set("dropped_no_idle", Json(0L));
+      measure.set("dropped_stale", Json(0L));
+      measure.set("dropped_send_error", Json(0L));
+      measure.set("completed_after_deadline", Json(0L));
       measure.set("ops_total", Json(0L));
       measure.set("ops_sec", Json(0L));
-      measure.set("p50_ms", Json());
-      measure.set("p99_ms", Json());
-      measure.set("max_ms", Json());
-      measure.set("mean_ms", Json());
+      hist_fields(measure, "", LatencyHistogram());
+      hist_fields(measure, "service_", LatencyHistogram());
+      hist_fields(measure, "corrected_", LatencyHistogram());
+      hist_fields(measure, "send_lag_", LatencyHistogram());
       measure.set("latency_sample_size", Json(0L));
+      measure.set("latency_histogram_bucket_ratio",
+                  Json(LatencyHistogram::kRatio));
       measure.set("errors", ErrorCounts().as_dict());
       measure.set("in_flight_at_end", Json(0L));
       measure.set("duration_s", Json(0L));
@@ -2476,6 +2736,7 @@ struct FixedShared {
   ClientOptions opts;
   double deadline = 0;
   std::atomic<long> ops{0};
+  std::atomic<long> sent{0};
   std::atomic<long> errors{0};
   std::atomic<long> connected_now{0};
   std::atomic<long> connected_peak{0};
@@ -2491,7 +2752,7 @@ struct FixedSlot {
 };
 
 void fixed_worker(std::vector<long> worker_ids, FixedShared& shared,
-                  std::vector<double>& latencies) {
+                  LatencyHistogram& latencies) {
   int ep = ::epoll_create1(0);
   std::vector<FixedSlot> slots(worker_ids.size());
   for (size_t i = 0; i < slots.size(); ++i) {
@@ -2611,6 +2872,7 @@ void fixed_worker(std::vector<long> worker_ids, FixedShared& shared,
             op_failed(slot);
             break;
           }
+          shared.sent += 1;
         }
         if (slot.state == FixedSlot::Connected &&
             slot.conn.awaiting() == 0 && now >= shared.deadline) {
@@ -2618,8 +2880,9 @@ void fixed_worker(std::vector<long> worker_ids, FixedShared& shared,
           slot.state = FixedSlot::Done;
         } else if (!slot.conn.stamps.empty()) {
           next_timer =
-              std::min(next_timer, slot.conn.stamps.front() + 5.0);
-          if (now >= slot.conn.stamps.front() + 5.0) op_failed(slot);
+              std::min(next_timer, slot.conn.stamps.front().sent + 5.0);
+          if (now >= slot.conn.stamps.front().sent + 5.0)
+            op_failed(slot);
         }
       }
     }
@@ -2717,8 +2980,8 @@ void fixed_worker(std::vector<long> worker_ids, FixedShared& shared,
             break;
           }
           if (!slot->conn.stamps.empty()) {
-            latencies.push_back((now_s() - slot->conn.stamps.front()) *
-                                1000);
+            latencies.add((now_s() - slot->conn.stamps.front().sent) *
+                          1000);
             slot->conn.stamps.pop_front();
             shared.ops += 1;
           }
@@ -2740,7 +3003,7 @@ Json run_fixed(Server& server, long connections, double duration,
   std::vector<std::vector<long>> partitions(threads);
   for (long i = 0; i < connections; ++i)
     partitions[i % threads].push_back(i);
-  std::vector<std::vector<double>> per_thread_lat(threads);
+  std::vector<LatencyHistogram> per_thread_lat(threads);
 
   double server_cpu0 = 0, server_cpu1 = 0;
   bool have_server_cpu = server.cpu_s(server_cpu0);
@@ -2772,27 +3035,36 @@ Json run_fixed(Server& server, long connections, double duration,
   have_server_cpu = have_server_cpu && server.cpu_s(server_cpu1);
   server.poll_rss();
 
-  std::vector<double> lat;
-  for (auto& v : per_thread_lat) lat.insert(lat.end(), v.begin(), v.end());
-  std::sort(lat.begin(), lat.end());
-  double sum = 0;
-  for (double v : lat) sum += v;
+  LatencyHistogram lat;
+  for (auto& v : per_thread_lat) lat.merge(v);
   long ops = shared.ops.load();
   double ops_sec = elapsed > 0 ? round_to(ops / elapsed, 1) : 0;
-  double p50 = percentile_ms(lat, 0.50);
-  double p99 = percentile_ms(lat, 0.99);
 
   Json j = Json::object();
   j.set("idle_baseline", idle);
   j.set("connections_requested", Json(connections));
   j.set("connections_held", Json(shared.connected_peak.load()));
+  // Fixed mode is closed-loop (open-loop --rate routes through
+  // the ramp path as a single held level; see run_impl).
+  j.set("load_mode", Json("closed_loop"));
+  j.set("offered_rate", Json(0.0));
+  j.set("offered", Json(shared.sent.load()));
+  j.set("sent", Json(shared.sent.load()));
+  j.set("completed", Json(ops));
+  j.set("late", Json(0L));
+  j.set("late_sends", Json(0L));
+  j.set("dropped", Json(0L));
   j.set("ops_total", Json(ops));
   j.set("ops_sec", Json(ops_sec));
-  j.set("p50_ms", p50 < 0 ? Json() : Json(p50));
-  j.set("p99_ms", p99 < 0 ? Json() : Json(p99));
-  j.set("max_ms", lat.empty() ? Json() : Json(round_to(lat.back(), 3)));
-  j.set("mean_ms",
-        lat.empty() ? Json() : Json(round_to(sum / (double)lat.size(), 3)));
+  hist_fields(j, "", lat);
+  hist_fields(j, "service_", lat);
+  hist_fields(j, "corrected_", lat);
+  LatencyHistogram zero_lag;
+  for (long i = 0; i < shared.sent.load(); ++i) zero_lag.add(0);
+  hist_fields(j, "send_lag_", zero_lag);
+  j.set("latency_sample_size", Json((long long)lat.count));
+  j.set("latency_histogram_bucket_ratio",
+        Json(LatencyHistogram::kRatio));
   j.set("errors", Json(shared.errors.load()));
   j.set("server_max_rss_mb", server.max_rss_mb());
   j.set("server_rss_after_mb", last_rss);
@@ -2987,17 +3259,25 @@ std::pair<Json, int> run_impl(const BenchConfig& cfg, const RunOptions& o,
                   o.has_workers, extra_args);
     server.start(ready_timeout);
     try {
-      if (!o.ramp.empty()) {
-        Json ramp = run_ramp(server, o.ramp, o.duration, client, fd_limit);
+      // Open-loop needs held connections to schedule against, so
+      // --rate with --connections and no --ramp is a single-level
+      // ramp (same JSON shape as a ramp level), not fixed mode's
+      // reconnect churn.
+      std::vector<long> ramp = o.ramp;
+      if (ramp.empty() && client.open_loop()) ramp = {o.connections};
+      if (!ramp.empty()) {
+        Json ramp_result =
+            run_ramp(server, ramp, o.duration, client, fd_limit);
         result = Json::object();
         result.set("mode", Json("ramp"));
         result.set("impl", Json(o.impl));
         result.set("workload", Json(o.workload));
         Json levels = Json::array();
-        for (long l : o.ramp) levels.arr.push_back(Json(l));
+        for (long l : ramp) levels.arr.push_back(Json(l));
         result.set("requested_levels", levels);
         result.set("duration_per_level_s", Json(o.duration));
-        for (const auto& kv : ramp.obj) result.set(kv.first, kv.second);
+        for (const auto& kv : ramp_result.obj)
+          result.set(kv.first, kv.second);
       } else {
         Json load = run_fixed(server, o.connections, o.duration, client);
         result = Json::object();
@@ -3026,6 +3306,12 @@ std::pair<Json, int> run_impl(const BenchConfig& cfg, const RunOptions& o,
                  Json(o.has_workers ? o.workers : "auto (server default)"));
   }
   result.set("harness", Json("cpp"));
+  result.set("load_mode",
+             Json(client.open_loop() ? "open_loop" : "closed_loop"));
+  result.set("rate", Json(client.rate));
+  result.set("rate_per_conn", Json(client.rate_per_conn));
+  result.set("late_ms", Json(client.late_ms));
+  result.set("max_lag_ms", Json(client.max_lag_ms));
   result.set("pipeline", Json(client.pipeline));
   result.set("client_threads", Json(client.threads()));
   Json source_ips = Json::array();
@@ -3070,11 +3356,16 @@ std::vector<std::string> ramp_md_lines(
       "Ramp levels: " + level_list + "; measured " +
           fmt_py(std::min(duration, 2.0)) +
           "s per level below 50k, " + fmt_py(duration) +
-          "s per level at 50k and above (same schedule for every "
-          "impl); workload: " + workload +
+          "s per level at 50k and above, open-loop keeps the full "
+          "window at every level (same schedule for every impl; "
+          "per-level measure_duration_s is the record); workload: " +
+          workload +
           ". Connections are cumulative: connections opened for one "
           "level stay open for the next. Both impls use identical "
-          "parameters and run sequentially.",
+          "parameters and run sequentially. Latency columns are "
+          "service latency (reply - actual send) unless marked "
+          "Corr (reply - intended send, open-loop); p99.9 comes "
+          "from a 0.5%-bucket histogram over every completed op.",
       "",
   };
   for (const auto& [label, result] : results) {
@@ -3095,11 +3386,14 @@ std::vector<std::string> ramp_md_lines(
       lines.push_back("");
     }
     lines.push_back(
-        "| Target | Held | Ops/sec | p50 | p99 | Connect errors | "
-        "Measure errors | Server max RSS | Server CPU | Client CPU | "
-        "Ops/core | Bytes/conn | Limiting factor |");
+        "| Target | Held | Ops/sec | p50 | p99 | p99.9 | Corr p99 | "
+        "Corr p99.9 | Send-lag p99 | Offered | Completed | Late | "
+        "Dropped | Connect errors | Measure errors | Server max RSS | "
+        "Server CPU | Client CPU | Ops/core | Bytes/conn | "
+        "Limiting factor |");
     lines.push_back(
-        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|");
+        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+        "---:|---:|---:|---:|---:|---:|---:|---:|---|");
     if (const Json* lv = result.get("levels")) {
       for (const Json& level : lv->arr) {
         lines.push_back(
@@ -3108,6 +3402,14 @@ std::vector<std::string> ramp_md_lines(
             fmt_json(level.get("ops_sec")) + " | " +
             fmt_json(level.get("p50_ms"), " ms") + " | " +
             fmt_json(level.get("p99_ms"), " ms") + " | " +
+            fmt_json(level.get("p99_9_ms"), " ms") + " | " +
+            fmt_json(level.get("corrected_p99_ms"), " ms") + " | " +
+            fmt_json(level.get("corrected_p99_9_ms"), " ms") + " | " +
+            fmt_json(level.get("send_lag_p99_ms"), " ms") + " | " +
+            fmt_json(level.get("offered")) + " | " +
+            fmt_json(level.get("completed")) + " | " +
+            fmt_json(level.get("late")) + " | " +
+            fmt_json(level.get("dropped")) + " | " +
             std::to_string(error_total(level.get("connect_errors"))) +
             " | " + std::to_string(error_total(level.get("errors"))) +
             " | " + fmt_json(level.get("server_max_rss_mb"), " MB") +
@@ -3188,6 +3490,14 @@ std::vector<std::string> load_md_lines(
   row("Ops/sec", "ops_sec");
   row("p50 latency", "p50_ms", " ms");
   row("p99 latency", "p99_ms", " ms");
+  row("p99.9 latency", "p99_9_ms", " ms");
+  row("Corrected p99 latency", "corrected_p99_ms", " ms");
+  row("Corrected p99.9 latency", "corrected_p99_9_ms", " ms");
+  row("Send-lag p99", "send_lag_p99_ms", " ms");
+  row("Offered", "offered");
+  row("Completed", "completed");
+  row("Late sends", "late");
+  row("Dropped", "dropped");
   row("Max latency", "max_ms", " ms");
   row("Mean latency", "mean_ms", " ms");
   row("Errors", "errors");
@@ -3299,6 +3609,13 @@ int compare_main(const BenchConfig& cfg, const RunOptions& base) {
                     ? Json()
                     : Json(std::min(base.duration, 2.0)));
     payload.set("workload", Json(base.workload));
+    payload.set("load_mode", Json(base.client.open_loop()
+                                      ? "open_loop"
+                                      : "closed_loop"));
+    payload.set("rate", Json(base.client.rate));
+    payload.set("rate_per_conn", Json(base.client.rate_per_conn));
+    payload.set("late_ms", Json(base.client.late_ms));
+    payload.set("max_lag_ms", Json(base.client.max_lag_ms));
     payload.set("complete", Json(complete));
     Json results_json = Json::object();
     for (const auto& [label, result] : results)
@@ -3386,13 +3703,21 @@ int compare_main(const BenchConfig& cfg, const RunOptions& base) {
       if (const Json* lv = result.get("levels")) {
         for (const Json& level : lv->arr) {
           std::printf(
-              "   target %s: held %s, %s ops/s, p99 %s ms, connect "
-              "errors %ld, measure errors %ld, RSS %s MB, server CPU "
-              "%s%%, client CPU %s%%, %s B/conn\n",
+              "   target %s: held %s, %s ops/s, p99 %s ms, p99.9 %s "
+              "ms, corr p99.9 %s ms, offered %s completed %s late %s "
+              "dropped %s, connect errors %ld, measure errors %ld, "
+              "RSS %s MB, server CPU %s%%, client CPU %s%%, %s "
+              "B/conn\n",
               fmt_json(level.get("target_connections")).c_str(),
               fmt_json(level.get("connections_held")).c_str(),
               fmt_json(level.get("ops_sec")).c_str(),
               fmt_json(level.get("p99_ms")).c_str(),
+              fmt_json(level.get("p99_9_ms")).c_str(),
+              fmt_json(level.get("corrected_p99_9_ms")).c_str(),
+              fmt_json(level.get("offered")).c_str(),
+              fmt_json(level.get("completed")).c_str(),
+              fmt_json(level.get("late")).c_str(),
+              fmt_json(level.get("dropped")).c_str(),
               error_total(level.get("connect_errors")),
               error_total(level.get("errors")),
               fmt_json(level.get("server_max_rss_mb")).c_str(),
@@ -3402,9 +3727,10 @@ int compare_main(const BenchConfig& cfg, const RunOptions& base) {
         }
       }
     } else {
-      std::printf("   %s ops/s, p99 %s ms, errors %s\n",
+      std::printf("   %s ops/s, p99 %s ms, p99.9 %s ms, errors %s\n",
                   fmt_json(result.get("ops_sec")).c_str(),
                   fmt_json(result.get("p99_ms")).c_str(),
+                  fmt_json(result.get("p99_9_ms")).c_str(),
                   fmt_json(result.get("errors")).c_str());
     }
     std::fflush(stdout);
@@ -3534,6 +3860,8 @@ const char* kUsage =
     "  bench compare [--ramp A,B,C] [--connections N] [--duration S]\n"
     "                [--workload mixed|ping] [--pipeline N]\n"
     "                [--client-threads N] [--source-ips ip1,ip2]\n"
+    "                [--rate R | --rate-per-conn X] [--late-ms M]\n"
+    "                [--max-lag-ms M]  (open-loop offered load)\n"
     "                (default ramp: 50000,100000,200000, 5 s/level)\n"
     "  bench run --impl zig|erlang|dryrun [--ramp A,B,C]\n"
     "            [--connections N] [--duration S] [--port P]\n"
@@ -3541,6 +3869,8 @@ const char* kUsage =
     "            [--kill-test] [--failover] [--out FILE]\n"
     "            [--pipeline N] [--client-threads N] [--source-ips ...]\n"
     "            [--source-ip-base N]  (127.<base>.x.y auto aliases)\n"
+    "            [--rate R | --rate-per-conn X] [--late-ms M]\n"
+    "            [--max-lag-ms M]\n"
     "  bench dryrun-server --port P --data-dir D\n";
 
 bool fill_common_options(const Args& args, RunOptions& o, std::string& err) {
@@ -3580,6 +3910,39 @@ bool fill_common_options(const Args& args, RunOptions& o, std::string& err) {
       return false;
     }
     o.client.client_threads = (int)v;
+  }
+  if (args.has("rate") && args.has("rate-per-conn")) {
+    err = "--rate and --rate-per-conn are mutually exclusive";
+    return false;
+  }
+  if (args.has("rate")) {
+    if (!parse_double(args.get("rate"), o.client.rate) ||
+        o.client.rate <= 0 || o.client.rate > 10000000) {
+      err = "--rate must be in (0, 10000000] offered ops/s";
+      return false;
+    }
+  }
+  if (args.has("rate-per-conn")) {
+    if (!parse_double(args.get("rate-per-conn"),
+                      o.client.rate_per_conn) ||
+        o.client.rate_per_conn <= 0 || o.client.rate_per_conn > 1000) {
+      err = "--rate-per-conn must be in (0, 1000]";
+      return false;
+    }
+  }
+  if (args.has("late-ms")) {
+    if (!parse_double(args.get("late-ms"), o.client.late_ms) ||
+        o.client.late_ms < 0) {
+      err = "--late-ms must be >= 0";
+      return false;
+    }
+  }
+  if (args.has("max-lag-ms")) {
+    if (!parse_double(args.get("max-lag-ms"), o.client.max_lag_ms) ||
+        o.client.max_lag_ms <= 0) {
+      err = "--max-lag-ms must be > 0";
+      return false;
+    }
   }
   if (args.has("source-ip-base")) {
     long v;
@@ -3755,6 +4118,13 @@ int main(int argc, char** argv) {
   }
   o.kill_test = args.has("kill-test");
   o.failover = args.has("failover");
+  if ((o.kill_test || o.failover) && o.client.open_loop()) {
+    std::fprintf(stderr,
+                 "error: --rate/--rate-per-conn do not apply to "
+                 "--kill-test/--failover\n%s",
+                 kUsage);
+    return 2;
+  }
   if (!args.has("connections") && o.ramp.empty() && !o.kill_test &&
       !o.failover)
     o.connections = 50000;  // minimum headline level

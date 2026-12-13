@@ -67,6 +67,36 @@ if [[ "$IS_CI_COMPARE" != "1" ]]; then
   exec "$BIN" "$@"
 fi
 
+# Quiet open-loop trigger (no workflow edit possible): when the
+# checkout carries bench/quiet-open-loop.marker (or the env var
+# is set), this CI job runs ONLY bench/run-quiet-open-loop.sh —
+# no headline compare, protocol bench, or 500k attempts before
+# it, so the latency numbers are measured on a quiet box instead
+# of through TIME_WAIT/conntrack pollution. The marker is a
+# one-shot trigger: remove it after the run so normal pushes go
+# back to the headline compare below. Failure handling matches
+# the protocol bench: the summary/log/json in bench/results are
+# the evidence and must reach the artifact upload (which has no
+# if: always()), so a failed impl is logged loudly here and in
+# the summary instead of failing the step and losing the
+# numbers; no summary at all still fails the step.
+if [[ -f "$HERE/quiet-open-loop.marker" || "${BEAT_QUIET_OPEN_LOOP:-}" == "1" ]]; then
+  echo "quiet open-loop marker present: running ONLY bench/run-quiet-open-loop.sh" >&2
+  cat "$HERE/quiet-open-loop.marker" >&2 2>/dev/null || true
+  bash "$HERE/run-quiet-open-loop.sh"
+  QUIET_RC=$?
+  echo "quiet open-loop rc=$QUIET_RC" >&2
+  if [[ -f "$HERE/results/quiet-open-loop-summary.md" ]]; then
+    cat "$HERE/results/quiet-open-loop-summary.md"
+    if [[ "$QUIET_RC" != "0" ]]; then
+      echo "quiet open-loop FAILED (rc=$QUIET_RC); summary above is the record, exiting 0 so the artifact uploads" >&2
+    fi
+    exit 0
+  fi
+  echo "quiet open-loop produced no summary; failing the step" >&2
+  exit 1
+fi
+
 # Substitute the full headline ramp for the workflow's hardcoded one.
 ARGS=()
 for a in "$@"; do
