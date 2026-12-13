@@ -29,6 +29,7 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"runtime/pprof"
 	"sort"
 	"strconv"
 	"strings"
@@ -46,6 +47,8 @@ var (
 	reps    = flag.Int("reps", 5, "repetitions (median reported)")
 	scale   = flag.Int("scale", 1, "ops scale multiplier")
 	only    = flag.String("only", "", "comma list of workload names to run")
+	cpuProf = flag.String("cpuprofile", "", "write CPU profile to file")
+	seqNet  = flag.Bool("seqnet", false, "seq/pipeline SDK client on netpoller instead of blocking fd")
 	poolNet = flag.Bool("poolnet", false, "pool clients on netpoller (NoFastPath) instead of blocking fd")
 	owned   = flag.Bool("owned", false, "SDK owned-copy results instead of borrowed (Get/ExecPrepared vs GetView/ExecPreparedBorrowed)")
 	value   = "0123456789abcdef"
@@ -295,6 +298,7 @@ var (
 
 type repResult struct {
 	opsPer    float64
+	wall      time.Duration
 	p50, p99  time.Duration
 	errs      int
 	cpuPct    float64
@@ -403,6 +407,7 @@ func runPair(w workload, rep int) (repResult, repResult) {
 		}
 		return repResult{
 			opsPer:    float64(w.ops) / a.wall.Seconds(),
+			wall:      a.wall,
 			p50:       p(0.50),
 			p99:       p(0.99),
 			errs:      a.errs,
@@ -440,6 +445,16 @@ func medianRep(rs []repResult) repResult {
 
 func main() {
 	flag.Parse()
+	if *cpuProf != "" {
+		f, err := os.Create(*cpuProf)
+		if err != nil {
+			fmt.Println(err)
+			os.Exit(1)
+		}
+		defer f.Close()
+		_ = pprof.StartCPUProfile(f)
+		defer pprof.StopCPUProfile()
+	}
 	sdkOpts := beat.Options{Timeout: 10 * time.Second, Protocol: beat.ProtocolV2Only}
 	seed, err := beat.ConnectOptions(*addr, sdkOpts)
 	if err != nil {
@@ -503,12 +518,25 @@ func main() {
 			for _, r := range sdkReps {
 				sMin, sMax = min(sMin, r.opsPer), max(sMax, r.opsPer)
 			}
+			// Verdict on aggregate throughput (total ops / total
+			// wall across reps): median-of-reps discards most of
+			// the sample on a noisy shared box. Both reported.
+			var rWall, sWall time.Duration
+			for _, r := range rawReps {
+				rWall += r.wall
+			}
+			for _, r := range sdkReps {
+				sWall += r.wall
+			}
+			rAgg := float64(w.ops**reps) / rWall.Seconds()
+			sAgg := float64(w.ops**reps) / sWall.Seconds()
 			verdict := "LOSE"
-			if sm.opsPer > rm.opsPer {
+			if sAgg > rAgg {
 				verdict = "WIN"
 				wins++
 			}
-			fmt.Printf("%s %s sdk %+.1f%% paired %d/%d\n", w.name, verdict,
+			fmt.Printf("%s %s sdk agg %+.1f%% (%.0f vs %.0f ops/s) median %+.1f%% paired %d/%d\n",
+				w.name, verdict, 100*(sAgg/rAgg-1), sAgg, rAgg,
 				100*(sm.opsPer/rm.opsPer-1), paired, *reps)
 			fmt.Printf("  raw %9.0f ops/s [%0.0f..%0.0f] p50 %s p99 %s errs %d cpu %.0f%% alloc %.2f/op %.0fB/op rss %.0fMB\n",
 				rm.opsPer, rMin, rMax, rm.p50.Round(time.Microsecond), rm.p99.Round(time.Microsecond),
@@ -532,7 +560,9 @@ func main() {
 		fmt.Println("raw dial:", err)
 		os.Exit(1)
 	}
-	sc1, err := beat.ConnectOptions(*addr, sdkOpts)
+	seqOpts := sdkOpts
+	seqOpts.NoFastPath = *seqNet
+	sc1, err := beat.ConnectOptions(*addr, seqOpts)
 	if err != nil {
 		fmt.Println("sdk dial:", err)
 		os.Exit(1)
@@ -607,16 +637,16 @@ func main() {
 	sdkPipe100 := func() error { _, e := execPrep(prep100, res100); return e }
 	sdkBatch := func() error { _, e := execPrep(prepBatch, res100); return e }
 	runStage([]workload{
-		{"seq-get", seqN, seqN, seqRun(rc.get), seqRun(sdkGet), 1000, warm(300, rc.get), warm(300, sdkGet)},
-		{"seq-set", seqN, seqN, seqRun(rc.set), seqRun(sdkSet), 1000, warm(300, rc.set), warm(300, sdkSet)},
-		{"seq-incr", seqN, seqN, seqRun(rc.incr), seqRun(sdkIncr), 1000, warm(300, rc.incr), warm(300, sdkIncr)},
-		{"mixed", mixN * 5, mixN, seqRun(rc.mixed), seqRun(sdkMixed), 200, warm(100, rc.mixed), warm(100, sdkMixed)},
+		{"seq-get", seqN, seqN, seqRun(rc.get), seqRun(sdkGet), 500, warm(300, rc.get), warm(300, sdkGet)},
+		{"seq-set", seqN, seqN, seqRun(rc.set), seqRun(sdkSet), 500, warm(300, rc.set), warm(300, sdkSet)},
+		{"seq-incr", seqN, seqN, seqRun(rc.incr), seqRun(sdkIncr), 500, warm(300, rc.incr), warm(300, sdkIncr)},
+		{"mixed", mixN * 5, mixN, seqRun(rc.mixed), seqRun(sdkMixed), 100, warm(100, rc.mixed), warm(100, sdkMixed)},
 		{"pipeline10", pipe10N * 10, pipe10N, seqRun(func() error { return rc.pipeline(10) }),
 			seqRun(sdkPipe10), 100, warm(50, func() error { return rc.pipeline(10) }), warm(50, sdkPipe10)},
 		{"pipeline100", pipe100N * 100, pipe100N, seqRun(func() error { return rc.pipeline(100) }),
-			seqRun(sdkPipe100), 20, warm(20, func() error { return rc.pipeline(100) }), warm(20, sdkPipe100)},
+			seqRun(sdkPipe100), 10, warm(20, func() error { return rc.pipeline(100) }), warm(20, sdkPipe100)},
 		{"batch100", pipe100N * 100, pipe100N, seqRun(rc.batch100),
-			seqRun(sdkBatch), 20, warm(20, rc.batch100), warm(20, sdkBatch)},
+			seqRun(sdkBatch), 10, warm(20, rc.batch100), warm(20, sdkBatch)},
 	})
 	_ = sc1.Close()
 	_ = rc.conn.Close()

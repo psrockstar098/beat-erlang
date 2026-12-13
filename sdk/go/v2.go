@@ -1813,6 +1813,72 @@ func (c *Client) execEncodedV2(cmds []Cmd, buf []byte, envelope bool, results []
 			results[i] = Result{DurabilityAchieved: -1}
 			continue
 		}
+		// Fast decode: a complete simple reply already buffered
+		// is scanned in place (no frame struct, no call layers).
+		// Anything else (PUSH, ERROR, ARRAY/MAP, partial, HAS_ID,
+		// malformed) falls through to the general path, which
+		// re-reads the same bytes and validates fully.
+		if c.inHi-c.inLo >= 8 {
+			buf := c.inBuf[c.inLo:c.inHi]
+			typ, flags := buf[0], buf[1]
+			bodyLen := int(binary.LittleEndian.Uint32(buf[4:8]))
+			if flags&0xEB == 0 && uint32(bodyLen) <= c.hello.MaxFrameBody && // no QUIET/HAS_ID/reserved
+				8+bodyLen <= len(buf) && typ <= replyNull {
+				body := buf[8 : 8+bodyLen]
+				r := &results[i]
+				*r = Result{DurabilityAchieved: -1}
+				ok := true
+				if flags&flagHasExt != 0 {
+					if len(body) < 2 {
+						ok = false
+					} else {
+						extLen := int(binary.LittleEndian.Uint16(body))
+						if extLen < 2 || extLen > len(body) {
+							ok = false
+						} else {
+							fr := frame{extRaw: body[:extLen]}
+							fr.scanReplyExt(r)
+							body = body[extLen:]
+						}
+					}
+				}
+				if ok {
+					switch typ {
+					case replyOK:
+						r.Found = true
+					case replyValue:
+						if len(cmds) > 1 || borrowed {
+							r.Found = true
+							arena.add(i, body)
+						} else {
+							ok = false // single owned copy: general path
+						}
+					case replyInt:
+						if len(body) != 8 {
+							ok = false
+						} else {
+							r.Total = int64(binary.LittleEndian.Uint64(body))
+							r.Found = r.Total != 0
+						}
+					case replyBool:
+						if len(body) != 1 || body[0] > 1 {
+							ok = false
+						} else {
+							r.Bool = body[0] == 1
+							r.Found = r.Bool
+						}
+					case replyNull:
+					}
+				}
+				if ok {
+					c.inLo += 8 + bodyLen
+					if c.inLo == c.inHi {
+						c.inLo, c.inHi = 0, 0
+					}
+					continue
+				}
+			}
+		}
 		f, err := c.readReplyV221()
 		if err != nil {
 			c.closed = true

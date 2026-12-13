@@ -52,14 +52,18 @@ func Subscribe(ctx context.Context, addr string, opts Options, channel string, p
 		errCh:   make(chan error, 1),
 		done:    make(chan struct{}),
 	}
-	if opts.OnPush == nil {
-		// Deliver straight to Messages(): no intermediate queue hop.
-		// Blocking here is backpressure on the reader goroutine.
-		opts.OnPush = func(p Push) {
-			select {
-			case s.msgs <- Message{Channel: p.Channel, Message: p.Payload}:
-			case <-s.done:
-			}
+	// Deliver straight to Messages(): no intermediate queue hop.
+	// Blocking here is backpressure on the reader goroutine. A
+	// user OnPush handler still runs (after the Messages send).
+	userOnPush := opts.OnPush
+	opts.OnPush = func(p Push) {
+		select {
+		case s.msgs <- Message{Channel: p.Channel, Message: p.Payload}:
+		case <-s.done:
+			return
+		}
+		if userOnPush != nil {
+			userOnPush(p)
 		}
 	}
 	c, err := ConnectContext(ctx, addr, opts)
