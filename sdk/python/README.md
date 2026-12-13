@@ -98,3 +98,37 @@ BEAT_ADDR=127.0.0.1:5555 python3 bench/bench.py --ramp    # bench + conn ramp
 
 Install: copy `beat.py` onto your path, or `pip install .`
 (`pyproject.toml`, no dependencies).
+
+## Protocol v2.2.1 (`beat_v2`)
+
+Binary framing per the v2.2.1 spec (8-byte header, HELLO negotiation with
+directional limits, BATCH envelope, QUIET, PUSH with per-channel seq/epoch,
+extension TLVs for durability L0–L3 / deadline / idempotency, structured
+errors). Stdlib only, sync `ClientV2`/`PoolV2` and asyncio
+`AsyncClientV2`/`AsyncPoolV2`. The v1 client above is unchanged;
+`connect_auto` falls back to it only with `allow_v1_fallback=True` (never
+silently with an auth token).
+
+```python
+from beat_v2 import ClientV2, BatchV2, idempotency_key
+
+c = ClientV2.connect(addr="127.0.0.1:5555", decode="utf8")
+c.set("greeting", "hello")                 # binary-safe, up to 1MiB
+v = c.get("greeting")                      # "hello" | None (bytes by default)
+c.set("k", "v", durability=3)              # L3 WAL_FSYNCED ack
+c.incrby("visits", 1, idempotency_key=idempotency_key())
+results = c.batch(BatchV2().get("greeting").incr("visits"))
+sub = c.subscribe("news")
+msg = sub.poll(timeout=5)                  # {channel, seq, epoch, message, gap}
+```
+
+Errors are `BeatV2Error`/`ServerErrorV2` with `code`, `code_name`,
+`execution_state`, `maybe_committed`, `retryable`, `details`. Mutations are
+never auto-retried; reconnect redials + HELLO + resubscribes only. BATCH is
+an envelope with one WAL barrier, **not** a transaction. AUTH is refused
+over plaintext unless `allow_insecure_auth=True` (loopback dev); mTLS via
+`tls_ca`/`tls_cert`/`tls_key`.
+
+Tests: `python3 -m unittest test_beat_v2`. Real server:
+`BEAT_ADDR=127.0.0.1:5555 python3 test_real_v2.py`. Bench vs raw:
+`python3 bench/bench_v2.py` (see `bench/RESULTS-v2.md`).
