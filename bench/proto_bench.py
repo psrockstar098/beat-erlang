@@ -354,8 +354,10 @@ MATRIX = [
     ("pipeline", 100, 1, 16, "concurrent 100 conns pipeline1"),
     ("pipeline", 100, 10, 16, "pipeline10 100 conns"),
     ("pipeline", 100, 100, 16, "pipeline100 100 conns"),
+    ("pipeline", 100, 1000, 16, "pipeline1000 100 conns"),
     ("batch", 100, 10, 16, "batch10 100 conns (v2 BATCH envelope; v1/raw1 = 10 lines one send)"),
     ("batch", 100, 100, 16, "batch100 100 conns (v2 BATCH envelope; v1/raw1 = 100 lines one send)"),
+    ("batch", 100, 1000, 16, "batch1000 100 conns (v2 BATCH envelope; v1/raw1 = 1000 lines one send)"),
     ("mixed", 100, 1, 16, "mixed presence cycle 100 conns"),
     ("mixed", 100, 10, 16, "mixed pipeline10 100 conns"),
     ("hotkey", 100, 1, 16, "hot-key INCR/GET 100 conns"),
@@ -400,6 +402,12 @@ def main():
     ap.add_argument("--out", default="")
     ap.add_argument("--zig", default=os.path.expanduser("~/.local/bin/zig"))
     ap.add_argument("--label", default="")
+    ap.add_argument("--cells", default="",
+                    help="comma-separated label prefixes; only matching matrix cells run")
+    ap.add_argument("--matrix-conns", type=int, default=0,
+                    help="cap matrix connection counts (small-host runs); 0 = as listed")
+    ap.add_argument("--fresh-server-per-cell", action="store_true",
+                    help="restart the server with a fresh data dir before every matrix cell")
     a = ap.parse_args()
 
     build_worker(a.zig)
@@ -438,8 +446,21 @@ def main():
                 with open(a.out, "w") as f:
                     json.dump(report, f, indent=1)
         save()
+        matrix = MATRIX
+        if a.cells:
+            wanted = [w.strip() for w in a.cells.split(",") if w.strip()]
+            matrix = [c for c in MATRIX if any(c[4].startswith(w) for w in wanted)]
+        if a.matrix_conns:
+            matrix = [(w, min(c, a.matrix_conns) if w not in ("seq", "pubsub") else c,
+                       pl, vs, lb) for (w, c, pl, vs, lb) in matrix]
+        def fresh_server():
+            nonlocal server
+            if a.fresh_server_per_cell and server is not None:
+                server.stop()
+                server = Server(a.server_bin, port, a.workers)
+                server.wait_ready()
         if a.mode == "matrix":
-            for workload, conns, pipeline, vsize, label in MATRIX:
+            for workload, conns, pipeline, vsize, label in matrix:
                 print(f"\n== {label} ==", flush=True)
                 for rep in range(a.reps):
                     order = protos[rep % len(protos):] + protos[:rep % len(protos)]
@@ -449,6 +470,7 @@ def main():
                         if vsize > 4096 and proto in ("v1", "raw1"):
                             print(f"{proto}: unsupported, v1 value cap 4096B")
                             continue
+                        fresh_server()
                         c = run_cell(port, server, proto, workload, conns,
                                      pipeline, a.duration_ms, value_size=vsize)
                         c["label"] = label
@@ -486,7 +508,7 @@ def main():
         if a.mode == "all":
             # Matrix after ramp: the 50k-200k proof is the headline;
             # a budget timeout must never eat it for matrix cells.
-            for workload, conns, pipeline, vsize, label in MATRIX:
+            for workload, conns, pipeline, vsize, label in matrix:
                 print(f"\n== {label} ==", flush=True)
                 for rep in range(a.reps):
                     order = protos[rep % len(protos):] + protos[:rep % len(protos)]
@@ -496,6 +518,7 @@ def main():
                         if vsize > 4096 and proto in ("v1", "raw1"):
                             print(f"{proto}: unsupported, v1 value cap 4096B")
                             continue
+                        fresh_server()
                         c = run_cell(port, server, proto, workload, conns,
                                      pipeline, a.duration_ms, value_size=vsize)
                         c["label"] = label

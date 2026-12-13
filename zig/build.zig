@@ -198,6 +198,27 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
 
+    // In-process deep-pipeline/batch frame bench (server per-op
+    // CPU + allocs/op, no network): zig build frame-bench -- [ops]
+    const frame_bench_mod = b.createModule(.{
+        .root_source_file = b.path("src/frame_bench.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = common_imports,
+    });
+    const frame_bench = b.addExecutable(.{
+        .name = "frame-bench",
+        .root_module = frame_bench_mod,
+    });
+    linkDeps(frame_bench, have_openssl, lsm_backend, have_ngtcp2, have_dpdk);
+    const frame_bench_cmd = b.addRunArtifact(frame_bench);
+    if (b.option([]const u8, "frame-bench-ops", "Ops per rep for frame-bench")) |ops| {
+        frame_bench_cmd.addArg(ops);
+    }
+    const frame_bench_step = b.step("frame-bench", "Run in-process v1/v2/batch frame bench");
+    frame_bench_step.dependOn(&frame_bench_cmd.step);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     const run_step = b.step("run", "Run the beat-zig server");
