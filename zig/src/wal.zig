@@ -104,6 +104,21 @@
 //! chunks (no whole-file size cap) and stops that file at its
 //! first corrupt / truncated line.
 //!
+//! Durability levels (protocol v2 L0-L3) map onto this file
+//! exactly: L0 APPLIED_MEMORY = in-memory commit only, L1
+//! WAL_BUFFERED = append() returned (record in a stripe's
+//! pending buffer), L2 WAL_WRITTEN = flushForReplies()
+//! returned (record written to the kernel; survives SIGKILL),
+//! L3 WAL_FSYNCED = flushAndSync() returned (fdatasync done;
+//! survives power loss). Transports currently barrier every
+//! reply batch to at least L2 and L3 batches to fdatasync, so
+//! an L0/L1 request is over-delivered and reported as achieved
+//! L2 (protocol_v2 achievedDurability) — ack-correct, but L0/L1
+//! get no latency benefit until replies can be split by level
+//! without the achieved-level TLV lying. Verified 2026-12-13
+//! (AI Studio Top10 Phase 2): no path acks above the barrier
+//! it actually ran; flush failure closes/exits before ack.
+//!
 //! Snapshots never truncate the WAL (snapshot.zig), striped or
 //! not: recovery is snapshot, then full WAL replay in per-key
 //! order over it. There is no WAL reset path to keep in sync
@@ -161,6 +176,12 @@ const StripeSync = struct {
 const SyncState = struct {
     stripes: [stripe_count]StripeSync,
     closing: std.atomic.Value(bool) = .init(false),
+    /// fdatasync failures in the background sync thread. A
+    /// failed sync is never credited (synced_seq does not
+    /// advance) and is retried next tick; this counter makes
+    /// the failure visible instead of silent. L3 callers get
+    /// the error directly from flushAndSync either way.
+    sync_errors: std.atomic.Value(u64) = .init(0),
 };
 
 /// One stripe: an independent append buffer + flush machine
@@ -194,6 +215,12 @@ const Stripe = struct {
     // event loop reads this unlocked in flushForReplies (fast
     // path). Counts records appended but not yet written.
     pending_records: std.atomic.Value(usize) = .init(0),
+    /// Bytes appended but not yet written, mirror of
+    /// pending_bytes_count. Record-count admission alone
+    /// (protocol_v2 wal_pending_cap) does not bound memory: one
+    /// B2 record can carry 32 MiB. pendingBytes() exposes the
+    /// byte bound for admission/stats.
+    pending_bytes: std.atomic.Value(usize) = .init(0),
     /// Bumped (with a futex wake) whenever a batch write finishes
     /// or fails, so waiting flushers re-check the written seq.
     /// The wake syscall is skipped when no flusher is waiting:
@@ -209,14 +236,17 @@ const Stripe = struct {
     /// is a plain atomic store, not a contended fetchAdd RMW.
     appended_count: u64 = 0,
     pending_count: usize = 0,
+    pending_bytes_count: usize = 0,
     written_count: u64 = 0,
 
-    fn noteAppendedLocked(self: *Stripe) void {
+    fn noteAppendedLocked(self: *Stripe, record_len: usize) void {
         self.pending_buf_records += 1;
         self.appended_count += 1;
         self.appended_seq.store(self.appended_count, .release);
         self.pending_count += 1;
         self.pending_records.store(self.pending_count, .release);
+        self.pending_bytes_count += record_len;
+        self.pending_bytes.store(self.pending_bytes_count, .release);
     }
 
     /// Buffer one record payload given as parts. The record is
@@ -250,7 +280,7 @@ const Stripe = struct {
             defer self.mutex.unlock();
             try self.pending.ensureUnusedCapacity(allocator, record_len);
             self.pending.appendSliceAssumeCapacity(stack_buf[0..record_len]);
-            self.noteAppendedLocked();
+            self.noteAppendedLocked(record_len);
             return;
         }
 
@@ -268,7 +298,7 @@ const Stripe = struct {
         @memcpy(dest[1..17], &sum);
         dest[17] = '\n';
         self.pending.items.len = start + record_len;
-        self.noteAppendedLocked();
+        self.noteAppendedLocked(record_len);
     }
 
     fn wakeFlushWaiters(self: *Stripe) void {
@@ -371,6 +401,8 @@ const Stripe = struct {
                 self.sync.written_seq.store(self.written_count, .release);
                 self.pending_count -= batch_records;
                 self.pending_records.store(self.pending_count, .release);
+                self.pending_bytes_count -= batch.len;
+                self.pending_bytes.store(self.pending_bytes_count, .release);
                 self.spare.clearRetainingCapacity();
                 self.spare_records = 0;
                 self.flush_err = null;
@@ -547,8 +579,16 @@ pub const Wal = struct {
             for (&state.stripes) |*stripe| {
                 const written = stripe.written_seq.load(.acquire);
                 if (written == stripe.synced_seq.load(.monotonic)) continue;
-                stripe.file.dataSync() catch continue;
-                stripe.synced_seq.store(written, .release);
+                stripe.file.dataSync() catch {
+                    _ = state.sync_errors.fetchAdd(1, .monotonic);
+                    continue;
+                };
+                // fetchMax, never store: a concurrent L3
+                // flushAndSync may already have credited a
+                // newer sequence; regressing synced_seq would
+                // only cause a spurious re-sync, but the
+                // monotonic invariant is free to keep exact.
+                _ = stripe.synced_seq.fetchMax(written, .release);
             }
         }
     }
@@ -756,6 +796,24 @@ pub const Wal = struct {
         return total;
     }
 
+    /// Bytes appended but not yet written to the kernel, all
+    /// stripes. The byte companion to pendingRecords: a single
+    /// binary record can be 32 MiB, so record count alone does
+    /// not bound WAL buffer memory under a stalled disk.
+    pub fn pendingBytes(self: *const Wal) usize {
+        var total: usize = 0;
+        for (&self.stripes) |*stripe| {
+            total += stripe.pending_bytes.load(.monotonic);
+        }
+        return total;
+    }
+
+    /// Background fdatasync failures so far (never credited;
+    /// retried every tick). Zero on a healthy disk.
+    pub fn syncErrors(self: *const Wal) u64 {
+        return self.sync_state.sync_errors.load(.monotonic);
+    }
+
     /// Durability barrier: write every stripe's buffered
     /// records to the kernel. After this returns, a SIGKILL of
     /// this process cannot lose any record appended before the
@@ -831,7 +889,7 @@ pub const Wal = struct {
                 if (first_err == null) first_err = err;
                 continue;
             };
-            stripe.sync.synced_seq.store(
+            _ = stripe.sync.synced_seq.fetchMax(
                 stripe.sync.written_seq.load(.monotonic),
                 .release,
             );
@@ -857,7 +915,7 @@ pub const Wal = struct {
                 if (first_err == null) first_err = err;
                 continue;
             };
-            stripe.sync.synced_seq.store(
+            _ = stripe.sync.synced_seq.fetchMax(
                 stripe.sync.written_seq.load(.monotonic),
                 .release,
             );
@@ -865,7 +923,14 @@ pub const Wal = struct {
         if (first_err) |err| return err;
     }
 
+    /// L3 barrier. Serialized with flushForReplies on
+    /// flush_mutex: without it, concurrent L3 barriers (one
+    /// per reactor) each fdatasync every stripe and race the
+    /// synced_seq credit. Appends never take this mutex, and
+    /// flushToKernel's helping semantics stay underneath.
     pub fn flushAndSync(self: *Wal) !void {
+        self.flush_mutex.lock();
+        defer self.flush_mutex.unlock();
         try self.flushAndSyncLocked();
         self.last_sync_ms = sys.milliNow();
     }
@@ -1572,4 +1637,41 @@ test "wal: binary B2 records replay byte-exact beside text records" {
     try testing.expectEqualSlices(u8, bin1, ctx.seen.items[1]);
     try testing.expectEqualSlices(u8, big, ctx.seen.items[2]);
     try testing.expectEqualStrings("DEL tk", ctx.seen.items[3]);
+}
+
+test "wal: pendingBytes tracks append/flush; flushAndSync is the L3 barrier" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/wal.log", .{tmp.sub_path});
+    defer alloc.free(path);
+
+    var wal = try Wal.open(alloc, path);
+    defer wal.close();
+    try testing.expectEqual(@as(usize, 0), wal.pendingBytes());
+    try testing.expectEqual(@as(u64, 0), wal.syncErrors());
+
+    // L1: appended = buffered only, bytes accounted, unsynced.
+    try wal.appendSetStripe(2, "k1", "v1");
+    try wal.appendBinaryStripe(2, &@as([1000]u8, @splat(0x78)));
+    const buffered = wal.pendingBytes();
+    try testing.expect(buffered > 1000);
+    try testing.expectEqual(@as(usize, 2), wal.pendingRecords());
+    try testing.expect(wal.hasUnsynced());
+
+    // L2: written to kernel, byte/record queues drained. The
+    // background sync thread may or may not have fdatasynced
+    // yet, so hasUnsynced is not asserted here.
+    try wal.flushForReplies();
+    try testing.expectEqual(@as(usize, 0), wal.pendingBytes());
+    try testing.expectEqual(@as(usize, 0), wal.pendingRecords());
+
+    // L3: fdatasync credited before return — nothing unsynced,
+    // and a second L3 with no new appends is a clean no-op.
+    try wal.appendSetStripe(2, "k2", "v2");
+    try wal.flushAndSync();
+    try testing.expect(!wal.hasUnsynced());
+    try wal.flushAndSync();
+    try testing.expect(!wal.hasUnsynced());
+    try testing.expectEqual(@as(u64, 0), wal.syncErrors());
 }
