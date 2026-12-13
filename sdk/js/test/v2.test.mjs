@@ -306,3 +306,40 @@ test("correlation id opt-in round-trips", () => withMock({}, async (port) => {
   assert.equal(r.value, "v"); assert.equal(r.id, 777);
   await c.close();
 }));
+
+test("lazy pipeline/batch results: array semantics, held values, errors", () =>
+  withMock({}, async (port) => {
+    const c = await ClientV2.connect({ port, decode: "utf8" });
+    await c.set("k", "v");
+    const r = await c.pipeline(new BatchV2().get("k").incr("n").get("missing"));
+    assert.ok(Array.isArray(r));
+    assert.equal(r.length, 3);
+    // Later traffic must not disturb borrowed reply bytes.
+    for (let i = 0; i < 50; i++) await c.get("k");
+    assert.deepEqual(r, [{ ok: true, value: "v" }, { ok: true, value: 1 },
+      { ok: true, value: null }]);
+    assert.deepEqual([...r].map((x) => x.value), ["v", 1, null]);
+    assert.equal(JSON.parse(JSON.stringify(r))[0].value, "v");
+    r[0] = { ok: false, error: new Error("x") };
+    assert.equal(r[0].ok, false);
+    const b = await c.batch(new BatchV2().get("k").get("k"));
+    assert.deepEqual(b.map((x) => x.value), ["v", "v"]);
+    // Per-op server error materializes as {ok:false,error}.
+    await c.setCtr("max", 9223372036854775807n);
+    const e = await c.pipeline(new BatchV2().incr("max")); // OVERFLOW
+    assert.equal(e[0].ok, false);
+    assert.ok(e[0].error instanceof BeatV2Error);
+    await c.close();
+  }));
+
+test("int replies: safe-range Number, beyond-safe BigInt", () =>
+  withMock({}, async (port) => {
+    const c = await ClientV2.connect({ port });
+    await c.setCtr("big", 9007199254740991n);
+    assert.equal(await c.incr("big"), 9007199254740992n);
+    await c.setCtr("neg", -9007199254740991n);
+    assert.equal(await c.decrBy("neg", 1), -9007199254740992n);
+    await c.setCtr("small", 41);
+    assert.equal(await c.incr("small"), 42);
+    await c.close();
+  }));

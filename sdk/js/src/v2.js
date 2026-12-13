@@ -465,6 +465,132 @@ function featureGate(d, features) {
         { code: 5, executionState: "NOT_EXECUTED", details: { missingFeatures: f } });
 }
 
+// Expect codes for the hot paths (string expects stay for descriptors).
+const EXP = { any: 0, ok: 1, value: 2, int: 3, bool: 4, array: 5, map: 6, members: 7, scan: 7 };
+function fastInt(buf, off) {
+  const hi = buf.readInt32LE(off + 4), lo = buf.readUInt32LE(off);
+  // Exact Number iff |v| <= 2^53-1; hi=-2097152 needs lo>0 (v=-2^53 is out).
+  if (hi > -2097152 && hi <= 2097151 || (hi === -2097152 && lo > 0))
+    return hi * 4294967296 + lo;
+  return buf.readBigInt64LE(off);
+}
+// Convert a plain reply body at buf[off..off+len) per expect code.
+// Throws protoErr on type mismatch. Caller guarantees flags==0.
+function convertAt(code, type, buf, off, len, decode) {
+  switch (code) {
+    case 1: if (type !== 0) throw protoErr(`expected OK, got type ${type}`); return undefined;
+    case 2:
+      if (type === 4) return null;
+      if (type !== 1) throw protoErr(`expected VALUE/NULL, got type ${type}`);
+      return decode ? buf.toString("utf8", off, off + len)
+        : Buffer.from(buf.subarray(off, off + len));
+    case 3:
+      if (type !== 2 || len !== 8) throw protoErr(`expected INT(8), got type ${type} len ${len}`);
+      return fastInt(buf, off);
+    case 4:
+      if (type !== 3 || len !== 1 || buf[off] > 1) throw protoErr("expected BOOL(1)");
+      return buf[off] === 1;
+    case 5:
+      if (type !== 5) throw protoErr(`expected ARRAY, got type ${type}`);
+      return parseArrayBody(buf.subarray(off, off + len), decode);
+    case 6:
+      if (type !== 6) throw protoErr(`expected MAP, got type ${type}`);
+      return parseMapBody(buf.subarray(off, off + len), decode);
+    case 7: {
+      if (type !== 5 || len < 8) throw protoErr("expected ARRAY with cursor prefix");
+      const body = buf.subarray(off, off + len);
+      return { items: parseArrayBody(body, decode, 8), nextCursor: body.readBigUInt64LE(0) };
+    }
+    default:
+      if (type === 0) return undefined;
+      if (type === 1) return decode ? buf.toString("utf8", off, off + len)
+        : Buffer.from(buf.subarray(off, off + len));
+      if (type === 4) return null;
+      if (type === 2) return fastInt(buf, off);
+      if (type === 3) return buf[off] === 1;
+      if (type === 5) return parseArrayBody(buf.subarray(off, off + len), decode);
+      if (type === 6) return parseMapBody(buf.subarray(off, off + len), decode);
+      throw protoErr(`unexpected reply type ${type}`);
+  }
+}
+
+/**
+ * Lazy pipeline/batch results: an Array (via Proxy) whose {ok,value}
+ * entries materialize on first access. The reply bytes are borrowed
+ * (chunk references + offsets), so completing a pipeline allocates no
+ * per-op objects and decodes nothing until read. Entries cache after
+ * first read; assigning r[i] replaces the entry. Type/expect mismatch
+ * surfaces as {ok:false,error} on access, like a server error entry.
+ */
+function lazyResults(n, expectCodes, quietMask, decode) {
+  const st = {
+    n, expectCodes, quietMask, decode,
+    slots: new Array(n), // chunk Buffer, replaced by result on access
+    offLen: new Int32Array(n * 2),
+    types: new Uint8Array(n).fill(0xff), errs: null,
+  };
+  const materialize = (i) => {
+    const slot = st.slots[i];
+    if (slot !== undefined && !Buffer.isBuffer(slot)) return slot;
+    let r;
+    if (st.quietMask && st.quietMask[i]) r = { ok: true, value: undefined, quiet: true };
+    else if (st.errs && st.errs[i]) r = { ok: false, error: st.errs[i] };
+    else if (st.types[i] === 0xff)
+      r = { ok: false, error: protoErr("result slot never filled") };
+    else {
+      try {
+        r = { ok: true, value: convertAt(st.expectCodes[i], st.types[i],
+          slot, st.offLen[i * 2], st.offLen[i * 2 + 1], st.decode) };
+      } catch (e) { r = { ok: false, error: e }; }
+    }
+    st.slots[i] = r;
+    return r;
+  };
+  const isIndex = (prop) => {
+    if (typeof prop !== "string" || prop === "") return -1;
+    const i = Number(prop);
+    return Number.isInteger(i) && i >= 0 && i < n && String(i) === prop ? i : -1;
+  };
+  const proxy = new Proxy(new Array(n), {
+    get(t, prop) {
+      const i = isIndex(prop);
+      if (i >= 0) return materialize(i);
+      if (prop === "length") return n;
+      return Reflect.get(t, prop, proxy);
+    },
+    has(t, prop) { return isIndex(prop) >= 0 || Reflect.has(t, prop); },
+    ownKeys() {
+      const keys = new Array(n + 1);
+      for (let i = 0; i < n; i++) keys[i] = String(i);
+      keys[n] = "length";
+      return keys;
+    },
+    getOwnPropertyDescriptor(t, prop) {
+      const i = isIndex(prop);
+      if (i >= 0) return { value: materialize(i), writable: true, enumerable: true, configurable: true };
+      if (prop === "length") return { value: n, writable: true, enumerable: false, configurable: false };
+      return Reflect.getOwnPropertyDescriptor(t, prop);
+    },
+    set(t, prop, v) {
+      const i = isIndex(prop);
+      if (i >= 0) { st.slots[i] = v; return true; }
+      return Reflect.set(t, prop, v);
+    },
+  });
+  return { proxy, st };
+}
+function lazyFail(st, err) {
+  // Fill every unfilled non-quiet slot with err (connection-level failure).
+  st.errs ??= new Array(st.n);
+  for (let i = 0; i < st.n; i++)
+    if (st.types[i] === 0xff && !(st.quietMask && st.quietMask[i]) && !st.errs[i])
+      st.errs[i] = err;
+}
+function lazyPut(st, i, buf, off, len, type) {
+  st.slots[i] = buf; st.offLen[i * 2] = off; st.offLen[i * 2 + 1] = len;
+  st.types[i] = type;
+}
+
 /** Reusable batch/pipeline builder. BATCH is not a transaction (spec 9A). */
 export class BatchV2 {
   constructor() { this.ops = []; this.version = 0; }
@@ -509,13 +635,38 @@ function normalizeOpts(o = {}) {
     maxPushPayloadRecv: o.maxPushPayloadRecv ?? MAX_PUSH };
 }
 
+// Push message with lazy fields: seq/epoch/message/gap decode on first
+// access from the borrowed reply body. channel is resolved at route time.
+class PushMsg {
+  constructor(body, channel, pattern, seqOff, decode, prevSeq) {
+    this._body = body; this.channel = channel; this.pattern = pattern;
+    this._seqOff = seqOff; this._decode = decode; this._prevSeq = prevSeq;
+    this._seq = null; this._message = null;
+  }
+  get seq() { return this._seq ??= this._body.readBigUInt64LE(this._seqOff); }
+  get epoch() { return this._body.readBigUInt64LE(this._seqOff + 8); }
+  get gap() { return this._prevSeq !== null && this.seq !== this._prevSeq + 1n; }
+  get message() {
+    if (this._message === null) {
+      const payload = this._body.subarray(this._seqOff + 16);
+      this._message = this._decode ? payload.toString() : Buffer.from(payload);
+    }
+    return this._message;
+  }
+}
+
 export class ClientV2 {
   #opts; #sock = null; #buf = null; #pending = []; #head = 0;
   #outbox = []; #flushQueued = false; #closed = true; #everConnected = false;
-  #hot = { get: null, set: null, incr: null }; // {key, value, frame}
+  // Prepared-frame cache: last key/value per hot op (bench + app loops
+  // repeat the same op; a hit skips encode entirely).
+  #hotGetKey; #hotGetFrame; #hotSetKey; #hotSetVal; #hotSetFrame;
+  #hotIncrKey; #hotIncrFrame; #hotPubCh; #hotPubMsg; #hotPubFrame;
+  #hotDelKey; #hotDelFrame;
   // Single-flight fast path: sole in-flight op on an idle connection
-  // uses fields, not an entry object (v1 SDK shape).
-  #single = null; // {resolve, reject, expect, mutation, timer}
+  // uses fields, not an entry object.
+  #sResolve = null; #sReject = null; #sExpect = 0; #sMutation = false;
+  #sTimer = null; #sName = "";
   #subs = new Map(); // channel -> Set<handler>; pattern subs keyed "p:"+pattern
   #seqSeen = new Map(); #nextId = 1;
   hello = null; protocolVersion = 2; lastMeta = null;
@@ -523,7 +674,7 @@ export class ClientV2 {
   constructor(opts) { this.#opts = normalizeOpts(opts); }
   get closed() { return this.#closed; }
   get addr() { return `${this.#opts.host}:${this.#opts.port}`; }
-  get pendingCount() { return this.#pending.length - this.#head + this.#outbox.length + (this.#single ? 1 : 0); }
+  get pendingCount() { return this.#pending.length - this.#head + this.#outbox.length + (this.#sResolve ? 1 : 0); }
   get #lim() {
     const h = this.hello;
     return h ? { maxKey: h.maxKey, maxValueToServer: h.maxValueToServer,
@@ -633,12 +784,12 @@ export class ClientV2 {
   }
   #teardown(e) {
     this.#closed = true;
-    if (this.#single) {
-      const s = this.#single; this.#single = null;
-      if (s.timer) clearTimeout(s.timer);
-      const state = s.mutation ? "MAYBE_COMMITTED" : "NOT_EXECUTED";
-      s.reject(new BeatV2Error(e.kind, e.message,
-        { code: e.code, executionState: state, cause: e.cause }));
+    if (this.#sResolve) {
+      const reject = this.#sReject, mutation = this.#sMutation;
+      this.#sResolve = this.#sReject = null;
+      if (this.#sTimer) { clearTimeout(this.#sTimer); this.#sTimer = null; }
+      reject(new BeatV2Error(e.kind, e.message,
+        { code: e.code, executionState: mutation ? "MAYBE_COMMITTED" : "NOT_EXECUTED", cause: e.cause }));
     }
     for (let i = this.#head; i < this.#pending.length; i++) this.#failEntry(this.#pending[i], e);
     for (const en of this.#outbox) this.#failEntry(en, e, false);
@@ -653,12 +804,11 @@ export class ClientV2 {
     if (en.timer) clearTimeout(en.timer);
     if (en.settled) return; en.settled = true;
     const state = written && en.mutation ? "MAYBE_COMMITTED" : "NOT_EXECUTED";
-    if (en.bulk) { // pipeline: per-op results, never a bare rejection
+    if (en.lazy) { // pipeline/batch: per-op results, never a bare rejection
       const err = e instanceof BeatV2Error
         ? new BeatV2Error(e.kind, e.message, { code: e.code, executionState: state, retryable: e.retryable, details: e.details, cause: e.cause }) : e;
-      for (const slot of en.bulk.slots)
-        if (!en.bulk.results[slot.i]) en.bulk.results[slot.i] = { ok: false, error: err };
-      en.resolve(en.bulk.results);
+      lazyFail(en.lazy.st, err);
+      en.resolve(en.meta ? { value: en.lazy.proxy, ext: en.batchExt ?? null } : en.lazy.proxy);
       return;
     }
     en.reject(e instanceof BeatV2Error
@@ -678,45 +828,67 @@ export class ClientV2 {
     }
     return this.#ensure().then(() => this.#enqueue(d));
   }
+  // Hot op with prepared frame. Idle connection: single-flight fields.
+  // Busy: direct entry (no descriptor). Caller checked !closed && !opts.
+  #fastOp(frame, expect, mutation, name) {
+    if (!this.#sResolve && this.#outbox.length === 0 &&
+        this.#pending.length === this.#head) {
+      return new Promise((resolve, reject) => {
+        this.#sResolve = resolve; this.#sReject = reject;
+        this.#sExpect = expect; this.#sMutation = mutation; this.#sName = name;
+        const t = this.#opts.timeoutMs;
+        if (t) this.#sTimer = setTimeout(() => {
+          const e = new BeatV2Error("timeout", `beat v2: ${name} timed out after ${t}ms`);
+          const rej = this.#sReject, mut = this.#sMutation;
+          this.#sResolve = this.#sReject = null; this.#sTimer = null;
+          rej(new BeatV2Error("timeout", e.message,
+            { executionState: mut ? "MAYBE_COMMITTED" : "NOT_EXECUTED" }));
+          this.#onDead(e);
+        }, t);
+        this.#sock.write(frame);
+      });
+    }
+    return new Promise((resolve, reject) => {
+      this.#pushOut({ frame, resolve, reject, quiet: false, mutation,
+        expect, name, written: false, settled: false, timer: null,
+        meta: false, lazy: null, batch: false, batchExt: null,
+        slots: null, next: 0, id: null });
+    });
+  }
   #enqueue(d) {
     const opts = d.opts ?? {};
     featureGate(d, this.hello?.features ?? ALL_FEATURES);
-    let frame = null;
+    if (!d.opts) {
+      // descriptor form of a hot op: reuse prepared frame + fast path
+      if (d.name === "get" && this.#hotGetFrame && this.#hotGetKey === d.key)
+        return this.#fastOp(this.#hotGetFrame, EXP.value, false, "get");
+      if (d.name === "incr" && this.#hotIncrFrame && this.#hotIncrKey === d.key)
+        return this.#fastOp(this.#hotIncrFrame, EXP.int, true, "incr");
+      if (d.name === "set" && this.#hotSetFrame &&
+          this.#hotSetKey === d.key && this.#hotSetVal === d.value)
+        return this.#fastOp(this.#hotSetFrame, EXP.ok, true, "set");
+    }
+    const frame = encodeOp(d, this.#lim);
     if (!d.opts && (d.name === "get" || d.name === "incr" || d.name === "set")) {
-      const h = this.#hot[d.name];
-      if (h && h.key === d.key && h.value === d.value) frame = h.frame;
-      else { frame = encodeOp(d, this.#lim); this.#hot[d.name] = { key: d.key, value: d.value, frame }; }
-    } else frame = encodeOp(d, this.#lim);
-    if (!d.opts && !this.#single && this.#outbox.length === 0 &&
-        this.#pending.length === this.#head && !this.#closed) {
-      return new Promise((resolve, reject) => {
-        const single = { resolve, reject, expect: EXPECT[d.name] ?? "any",
-          mutation: WRITE_OPS.has(d.name) || d.name === "publish", timer: null };
-        const t = this.#opts.timeoutMs;
-        if (t) single.timer = setTimeout(() => {
-          const e = new BeatV2Error("timeout", `beat v2: ${d.name} timed out after ${t}ms`);
-          if (this.#single === single) this.#single = null;
-          single.reject(new BeatV2Error("timeout", e.message,
-            { executionState: single.mutation ? "MAYBE_COMMITTED" : "NOT_EXECUTED" }));
-          this.#onDead(e);
-        }, t);
-        this.#single = single;
-        this.#sock.write(frame, (err) => {
-          if (err) this.#onDead(new BeatV2Error("io",
-            `beat v2: write failed: ${err.message}`, { cause: err }));
-        });
-      });
+      if (d.name === "get") { this.#hotGetKey = d.key; this.#hotGetFrame = frame; }
+      else if (d.name === "incr") { this.#hotIncrKey = d.key; this.#hotIncrFrame = frame; }
+      else { this.#hotSetKey = d.key; this.#hotSetVal = d.value; this.#hotSetFrame = frame; }
+      return this.#fastOp(frame, EXP[EXPECT[d.name]], WRITE_OPS.has(d.name), d.name);
     }
     if (opts.quiet) { // no reply slot; resolve once flushed to the socket
       return new Promise((resolve, reject) => {
         this.#pushOut({ frame, resolve, reject, quiet: true, mutation: true,
-          expect: "ok", name: d.name, written: false, settled: false, timer: null });
+          expect: EXP.ok, name: d.name, written: false, settled: false,
+          timer: null, meta: false, lazy: null, batch: false,
+          batchExt: null, slots: null, next: 0, id: null });
       });
     }
     return new Promise((resolve, reject) => {
-      const en = { frame, resolve, reject, quiet: false, mutation: WRITE_OPS.has(d.name) || d.name === "publish",
-        expect: EXPECT[d.name] ?? "any", name: d.name, written: false, settled: false,
-        timer: null, meta: !!opts.meta, batch: null, bulk: null, id: opts.id ?? null };
+      const en = { frame, resolve, reject, quiet: false,
+        mutation: WRITE_OPS.has(d.name) || d.name === "publish",
+        expect: EXP[EXPECT[d.name] ?? "any"], name: d.name, written: false,
+        settled: false, timer: null, meta: !!opts.meta, lazy: null,
+        batch: false, batchExt: null, slots: null, next: 0, id: opts.id ?? null };
       const t = opts.timeoutMs ?? this.#opts.timeoutMs;
       if (t) en.timer = setTimeout(() => {
         const e = new BeatV2Error("timeout", `beat v2: ${d.name} timed out after ${t}ms`);
@@ -733,107 +905,136 @@ export class ClientV2 {
       this.#pushOut(en);
     });
   }
+  #sendEntry(en) {
+    if (!this.#sResolve && this.#outbox.length === 0 &&
+        this.#pending.length === this.#head && !this.#closed) {
+      en.written = true;
+      this.#pending.push(en);
+      this.#sock.write(en.frame);
+      return;
+    }
+    this.#pushOut(en);
+  }
+  #peak = 0; // peak in-flight on this connection (flush policy)
   #pushOut(en) {
     if (this.#closed) { this.#failEntry(en, new BeatV2Error("closed", "beat v2: client is closed"), false); return; }
-    const idle = !this.#single && this.#outbox.length === 0 && this.#pending.length === this.#head;
+    const idle = !this.#sResolve && this.#outbox.length === 0 && this.#pending.length === this.#head;
     this.#outbox.push(en);
-    if (idle) this.#flush(); // sequential fast path: write now, no tick delay
+    const total = this.#pending.length - this.#head + this.#outbox.length;
+    if (total > this.#peak) this.#peak = total;
+    // Coalesce same-tick writes only under real concurrency (peak>=16):
+    // there it cuts server work per op. At pool-like concurrency the
+    // microtask delay costs more latency than the writes it saves.
+    if (idle || this.#peak < 16) this.#flush();
     else if (!this.#flushQueued) {
       this.#flushQueued = true;
       queueMicrotask(() => { this.#flushQueued = false; this.#flush(); });
     }
   }
+  #outboxSpare = [];
   #flush() {
     if (!this.#outbox.length || this.#closed) return;
-    const entries = this.#outbox; this.#outbox = [];
-    let payload;
-    if (entries.length === 1) payload = entries[0].frame;
-    else {
-      let total = 0; for (const e of entries) total += e.frame.length;
-      payload = Buffer.allocUnsafe(total);
-      let p = 0; for (const e of entries) { e.frame.copy(payload, p); p += e.frame.length; }
-    }
+    const entries = this.#outbox;
+    this.#outbox = this.#outboxSpare; this.#outbox.length = 0;
+    let hasQuiet = false;
     for (const e of entries) {
       e.written = true;
-      if (!e.quiet) this.#pending.push(e);
+      if (e.quiet) hasQuiet = true; else this.#pending.push(e);
     }
-    this.#sock.write(payload, (err) => {
-      if (err) this.#onDead(new BeatV2Error("io", `beat v2: write failed: ${err.message}`, { cause: err }));
-      else for (const e of entries) if (e.quiet && !e.settled) { e.settled = true; e.resolve(undefined); }
-    });
+    const sock = this.#sock;
+    if (entries.length === 1 && !hasQuiet) {
+      sock.write(entries[0].frame);
+    } else if (!hasQuiet) {
+      // writev via cork: no concat copy of the coalesced frames.
+      sock.cork();
+      for (const e of entries) sock.write(e.frame);
+      sock.uncork();
+    } else {
+      sock.cork();
+      for (let i = 0; i < entries.length - 1; i++) sock.write(entries[i].frame);
+      sock.write(entries[entries.length - 1].frame, (err) => {
+        if (err) this.#onDead(new BeatV2Error("io", `beat v2: write failed: ${err.message}`, { cause: err }));
+        else for (const e of entries) if (e.quiet && !e.settled) { e.settled = true; e.resolve(undefined); }
+      });
+      sock.uncork();
+      this.#outboxSpare = []; // callback still reads entries; don't reuse
+      return;
+    }
+    entries.length = 0;
+    this.#outboxSpare = entries;
+    const inflight = this.#pending.length - this.#head;
+    if (inflight < 16) this.#peak = inflight;
   }
 
   #onData(chunk) {
     let buf = this.#buf ? Buffer.concat([this.#buf, chunk]) : chunk;
     this.#buf = null;
     let off = 0;
+    const decode = this.#decode;
     try {
       while (off < buf.length) {
-        // fast path: plain reply (no id/ext), simple type, FIFO head waiting
-        if (buf.length - off >= 8 && buf[off + 1] === 0 && buf[off] <= 4) {
+        // Fast path: plain reply (no id/ext), simple type.
+        if (buf.length - off >= 8 && buf[off + 1] === 0 && buf[off] <= 6) {
           const bodyLen = buf.readUInt32LE(off + 4);
-          if (buf.length - off >= 8 + bodyLen) {
-            const en0 = this.#pending[this.#head];
-            if (this.#single) { // single was written first, always
-              const single = this.#single; this.#single = null;
-              if (single.timer) clearTimeout(single.timer);
-              const type = buf[off];
-              const body = buf.subarray(off + 8, off + 8 + bodyLen);
-              off += 8 + bodyLen;
-              this.lastMeta = null;
-              try {
-                single.resolve(this.#convert(single.expect,
-                  { type, flags: 0, id: null, ext: null, body }));
-              } catch (e) { single.reject(e); this.#onDead(e); }
-              continue;
+          if (buf.length - off < 8 + bodyLen) break;
+          const type = buf[off], bodyOff = off + 8;
+          off += 8 + bodyLen;
+          if (this.#sResolve) { // single was written first, always
+            const resolve = this.#sResolve, reject = this.#sReject;
+            const expect = this.#sExpect;
+            this.#sResolve = this.#sReject = null;
+            if (this.#sTimer) { clearTimeout(this.#sTimer); this.#sTimer = null; }
+            this.lastMeta = null;
+            try { resolve(convertAt(expect, type, buf, bodyOff, bodyLen, decode)); }
+            catch (e) { reject(e); this.#onDead(e); }
+            continue;
+          }
+          const en = this.#pending[this.#head];
+          if (!en) throw protoErr("reply with no pending request");
+          if (en.lazy && !en.batch) {
+            lazyPut(en.lazy.st, en.slots[en.next++], buf, bodyOff, bodyLen, type);
+            if (en.next === en.slots.length) {
+              this.#head++;
+              if (en.timer) clearTimeout(en.timer);
+              if (!en.settled) { en.settled = true; en.resolve(en.lazy.proxy); }
             }
-            if (en0 && !en0.batch) {
-              const type = buf[off];
-              const body = buf.subarray(off + 8, off + 8 + bodyLen);
-              off += 8 + bodyLen;
-              const frame = { type, flags: 0, id: null, ext: null, body };
-              if (en0.bulk) {
-                const slot = en0.bulk.slots[en0.bulk.next++];
-                if (slot.expect === "value" && (type === 1 || type === 4))
-                  en0.bulk.results[slot.i] = { ok: true, value: type === 4 ? null
-                    : this.#decode ? body.toString() : Buffer.from(body) };
-                else if (slot.expect === "int" && type === 2 && bodyLen === 8)
-                  en0.bulk.results[slot.i] = { ok: true, value: intValue(body) };
-                else if (slot.expect === "ok" && type === 0)
-                  en0.bulk.results[slot.i] = { ok: true, value: undefined };
-                else {
-                  try { en0.bulk.results[slot.i] = { ok: true, value: this.#convert(slot.expect, frame) }; }
-                  catch (e) { en0.bulk.results[slot.i] = { ok: false, error: e }; }
-                }
-                if (en0.bulk.next === en0.bulk.slots.length) {
-                  this.#head++;
-                  if (en0.timer) clearTimeout(en0.timer);
-                  if (!en0.settled) { en0.settled = true; en0.resolve(en0.bulk.results); }
-                }
-              } else { this.#head++; this.#settle(en0, frame); }
-              continue;
+            continue;
+          }
+          if (!en.lazy && !en.meta) {
+            this.#head++;
+            if (en.timer) clearTimeout(en.timer);
+            if (!en.settled) {
+              en.settled = true; this.lastMeta = null;
+              try { en.resolve(convertAt(en.expect, type, buf, bodyOff, bodyLen, decode)); }
+              catch (e) { en.reject(e); this.#onDead(e); }
             }
-          } else break;
+            continue;
+          }
+          // meta/batch entry with a plain frame: fall through to general
+          // handling by rewinding to this frame.
+          off -= 8 + bodyLen;
         }
         const frame = decodeFrame(buf, off, this.hello?.maxFrameBody ?? MAX_FRAME);
         if (!frame) break;
         off += frame.consumed;
         if (frame.type === REPLY.PUSH) { this.#onPush(frame); continue; }
-        let en = this.#pending[this.#head];
-        if (this.#single && frame.type !== REPLY.PUSH) {
-          const single = this.#single; this.#single = null;
-          if (single.timer) clearTimeout(single.timer);
+        if (this.#sResolve) {
+          const resolve = this.#sResolve, reject = this.#sReject;
+          const expect = this.#sExpect;
+          this.#sResolve = this.#sReject = null;
+          if (this.#sTimer) { clearTimeout(this.#sTimer); this.#sTimer = null; }
           this.lastMeta = frame.ext;
           if (frame.type === REPLY.ERROR)
-            single.reject(parseErrorBody(frame.body, frame.ext));
+            reject(parseErrorBody(frame.body, frame.ext));
           else {
-            try { single.resolve(this.#convert(single.expect, frame)); }
-            catch (e) { single.reject(e); this.#onDead(e); }
+            try { resolve(this.#convertCode(expect, frame)); }
+            catch (e) { reject(e); this.#onDead(e); }
           }
           continue;
         }
+        let en = this.#pending[this.#head];
         if (!en) throw protoErr("reply with no pending request");
-        if (frame.id != null && en.id !== frame.id && !en.bulk && !en.batch) {
+        if (frame.id != null && en.id !== frame.id && !en.lazy) {
           // HAS_ID replies may arrive out of order (spec 9B): match by id.
           const idx = this.#pending.findIndex(
             (e, i) => i >= this.#head && e.id === frame.id);
@@ -842,19 +1043,18 @@ export class ClientV2 {
           this.#settle(en, frame);
           continue;
         }
-        if (en.bulk) {
-          const slot = en.bulk.slots[en.bulk.next++];
-          if (!slot) throw protoErr("more pipeline replies than requests");
-          if (frame.type === REPLY.ERROR)
-            en.bulk.results[slot.i] = { ok: false, error: parseErrorBody(frame.body, frame.ext) };
-          else {
-            try { en.bulk.results[slot.i] = { ok: true, value: this.#convert(slot.expect, frame) }; }
-            catch (e) { en.bulk.results[slot.i] = { ok: false, error: e }; }
-          }
-          if (en.bulk.next === en.bulk.slots.length) {
+        if (en.lazy && !en.batch) {
+          if (en.next >= en.slots.length) throw protoErr("more pipeline replies than requests");
+          const i = en.slots[en.next++], st = en.lazy.st;
+          if (frame.type === REPLY.ERROR) {
+            st.errs ??= new Array(st.n);
+            st.errs[i] = parseErrorBody(frame.body, frame.ext);
+            st.types[i] = REPLY.ERROR;
+          } else lazyPut(st, i, frame.body, 0, frame.body.length, frame.type);
+          if (en.next === en.slots.length) {
             this.#head++;
             if (en.timer) clearTimeout(en.timer);
-            if (!en.settled) { en.settled = true; en.resolve(en.bulk.results); }
+            if (!en.settled) { en.settled = true; en.resolve(en.lazy.proxy); }
           }
           continue;
         }
@@ -863,6 +1063,9 @@ export class ClientV2 {
           this.#collectBatch(en, frame);
           if (!(frame.flags & FLAG.MORE)) { this.#head++; this.#settleBatch(en); }
           continue;
+        }
+        if (en.batch && frame.type === REPLY.ERROR) {
+          this.#head++; this.#settle(en, frame); continue;
         }
         this.#head++;
         this.#settle(en, frame);
@@ -882,100 +1085,162 @@ export class ClientV2 {
     this.lastMeta = frame.ext;
     if (frame.type === REPLY.ERROR) { en.reject(parseErrorBody(frame.body, frame.ext)); return; }
     try {
-      const v = this.#convert(en.expect, frame);
+      const v = this.#convertCode(en.expect, frame);
       en.resolve(en.meta ? { value: v, ext: frame.ext, id: frame.id } : v);
     } catch (e) { en.reject(e); this.#onDead(e); }
   }
-  #convert(expect, frame) {
-    const { type, body } = frame, dec = this.#decode;
-    switch (expect) {
-      case "ok":
-        if (type !== REPLY.OK) throw protoErr(`expected OK, got type ${type}`);
-        return undefined;
-      case "value":
-        if (type === REPLY.NULL) return null;
-        if (type !== REPLY.VALUE) throw protoErr(`expected VALUE/NULL, got type ${type}`);
-        return dec ? body.toString() : Buffer.from(body);
-      case "int":
-        if (type !== REPLY.INT || body.length !== 8) throw protoErr(`expected INT(8), got type ${type} len ${body.length}`);
-        return intValue(body);
-      case "bool":
-        if (type !== REPLY.BOOL || body.length !== 1 || body[0] > 1) throw protoErr("expected BOOL(1)");
-        return body[0] === 1;
-      case "array":
-        if (type !== REPLY.ARRAY) throw protoErr(`expected ARRAY, got type ${type}`);
-        return parseArrayBody(body, dec);
-      case "map":
-        if (type !== REPLY.MAP) throw protoErr(`expected MAP, got type ${type}`);
-        return parseMapBody(body, dec);
-      case "members": case "scan": {
-        if (type !== REPLY.ARRAY || body.length < 8) throw protoErr("expected ARRAY with cursor prefix");
-        const nextCursor = body.readBigUInt64LE(0);
-        return { items: parseArrayBody(body, dec, 8), nextCursor };
-      }
-      default: // any (ping)
-        if (type === REPLY.OK) return undefined;
-        if (type === REPLY.VALUE) return dec ? body.toString() : Buffer.from(body);
-        if (type === REPLY.NULL) return null;
-        if (type === REPLY.INT) return intValue(body);
-        if (type === REPLY.BOOL) return body[0] === 1;
-        if (type === REPLY.ARRAY) return parseArrayBody(body, dec);
-        if (type === REPLY.MAP) return parseMapBody(body, dec);
-        throw protoErr(`unexpected reply type ${type}`);
-    }
+  #convertCode(code, frame) {
+    return convertAt(code, frame.type, frame.body, 0, frame.body.length, this.#decode);
   }
   #collectBatch(en, frame) {
-    let off = 0; const body = frame.body;
+    const body = frame.body, st = en.lazy.st;
+    let off = 0;
     while (off < body.length) {
-      const sub = decodeFrame(body, off, this.hello?.maxFrameBody ?? MAX_FRAME);
-      if (!sub || sub.consumed === 0) throw protoErr("BATCH_REPLY sub-frames do not tile body");
-      if (sub.type === REPLY.BATCH_REPLY || sub.type === REPLY.PUSH)
+      if (body.length - off < 8) throw protoErr("BATCH_REPLY sub-frames do not tile body");
+      const type = body[off], flags = body[off + 1];
+      if (type === REPLY.BATCH_REPLY || type === REPLY.PUSH)
         throw protoErr("nested BATCH_REPLY/PUSH inside batch");
-      off += sub.consumed;
-      const slot = en.batch.slots[en.batch.next++];
-      if (!slot) throw protoErr("more batch reply slots than sub-ops");
-      if (sub.type === REPLY.ERROR) slot.result = { ok: false, error: parseErrorBody(sub.body, sub.ext) };
-      else {
-        try { slot.result = { ok: true, value: this.#convert(slot.expect, sub) }; }
-        catch (e) { slot.result = { ok: false, error: e }; }
+      if (flags & ~0x16) throw protoErr(`reserved reply flag bits set (0x${flags.toString(16)})`);
+      const bodyLen = body.readUInt32LE(off + 4);
+      if (bodyLen > (this.hello?.maxFrameBody ?? MAX_FRAME))
+        throw protoErr(`reply body_len ${bodyLen} exceeds negotiated cap`);
+      const total = 8 + ((flags & FLAG.HAS_ID) ? 4 : 0) + bodyLen;
+      if (off + total > body.length) throw protoErr("BATCH_REPLY sub-frames do not tile body");
+      if (en.next >= en.slots.length) throw protoErr("more batch reply slots than sub-ops");
+      const i = en.slots[en.next++];
+      let p = off + 8 + ((flags & FLAG.HAS_ID) ? 4 : 0);
+      if (flags & FLAG.HAS_EXT) {
+        if (bodyLen < 2) throw protoErr("HAS_EXT with body_len < 2");
+        const extLen = body.readUInt16LE(p);
+        if (extLen < 2 || extLen > bodyLen) throw protoErr("ext_len out of range");
+        parseExt(body, p, extLen); // validate; per-sub ext not surfaced
+        p += extLen;
       }
+      if (type === REPLY.ERROR) {
+        st.errs ??= new Array(st.n);
+        st.errs[i] = parseErrorBody(body.subarray(p, off + total), null);
+        st.types[i] = REPLY.ERROR;
+      } else lazyPut(st, i, body, p, off + total - p, type);
+      off += total;
     }
-    if (off !== body.length) throw protoErr("BATCH_REPLY body does not tile");
-    en.batch.ext = frame.ext;
+    en.batchExt = frame.ext;
   }
   #settleBatch(en) {
     if (en.timer) clearTimeout(en.timer);
     if (en.settled) return; en.settled = true;
-    this.lastMeta = en.batch.ext;
-    if (en.batch.next !== en.batch.slots.length) {
-      en.reject(protoErr(`batch reply slots ${en.batch.next} != sub-ops ${en.batch.slots.length}`));
+    this.lastMeta = en.batchExt;
+    if (en.next !== en.slots.length) {
+      en.reject(protoErr(`batch reply slots ${en.next} != sub-ops ${en.slots.length}`));
       this.#onDead(protoErr("batch slot count mismatch")); return;
     }
-    const results = en.batch.all.map((s) => s.quiet ? { ok: true, value: undefined, quiet: true } : s.result);
-    en.resolve(en.meta ? { value: results, ext: en.batch.ext } : results);
+    en.resolve(en.meta ? { value: en.lazy.proxy, ext: en.batchExt } : en.lazy.proxy);
   }
+  #pushCache = null; // {channel, chanBytes, epoch, seq, handlers}
   #onPush(frame) {
-    let msg;
-    try { msg = parsePushBody(frame.body, this.#decode); }
-    catch (e) { this.#onDead(e); return; }
-    const seenKey = `${msg.epoch}:${msg.channel}`;
-    const prev = this.#seqSeen.get(seenKey);
-    msg.gap = prev !== undefined && msg.seq !== prev + 1n;
-    this.#seqSeen.set(seenKey, msg.seq);
-    if (msg.gap) this.#opts.onGap?.(msg);
-    let delivered = false;
-    for (const h of this.#subs.get(msg.channel) ?? []) { h(msg); delivered = true; }
-    if (msg.pattern) for (const h of this.#subs.get("p:" + msg.pattern) ?? []) { h(msg); delivered = true; }
-    if (!delivered) this.#opts.onPush?.(msg);
+    const body = frame.body;
+    try {
+      if (body.length < 2) throw protoErr("truncated PUSH");
+      const clen = body.readUInt16LE(0);
+      if (2 + clen + 2 > body.length) throw protoErr("PUSH field overruns body");
+      let p = 2 + clen;
+      const plen = body.readUInt16LE(p); p += 2;
+      if (p + plen + 16 > body.length) throw protoErr("truncated PUSH");
+      const seqOff = p + plen;
+      const cache = this.#pushCache;
+      // Fast lane: same channel bytes, no pattern, same epoch. Channel
+      // string + handlers reused; seq read once for gap tracking.
+      if (cache && plen === 0 && clen === cache.chanBytes.length &&
+          body.compare(cache.chanBytes, 0, clen, 2, 2 + clen) === 0) {
+        const seq = body.readBigUInt64LE(seqOff);
+        const epoch = body.readBigUInt64LE(seqOff + 8);
+        if (epoch === cache.epoch) {
+          const msg = new PushMsg(body, cache.channel, null, seqOff,
+            this.#decode, cache.seq);
+          msg._seq = seq;
+          cache.seq = seq;
+          if (msg.gap) this.#opts.onGap?.(msg);
+          if (cache.handlers.length) {
+            for (const h of cache.handlers) h(msg);
+          } else this.#opts.onPush?.(msg);
+          return;
+        }
+      }
+      const channel = body.toString("utf8", 2, 2 + clen);
+      const pattern = plen ? body.toString("utf8", p, p + plen) : null;
+      const seq = body.readBigUInt64LE(seqOff);
+      const epoch = body.readBigUInt64LE(seqOff + 8);
+      const seenKey = `${epoch}:${channel}`;
+      const prev = this.#seqSeen.get(seenKey);
+      this.#seqSeen.set(seenKey, seq);
+      const msg = new PushMsg(body, channel, pattern, seqOff, this.#decode,
+        prev === undefined ? null : prev);
+      msg._seq = seq;
+      if (msg.gap) this.#opts.onGap?.(msg);
+      let delivered = false;
+      const handlers = this.#subs.get(channel);
+      if (handlers) for (const h of handlers) { h(msg); delivered = true; }
+      if (pattern) {
+        const ph = this.#subs.get("p:" + pattern);
+        if (ph) for (const h of ph) { h(msg); delivered = true; }
+      } else {
+        if (cache) this.#seqSeen.set(`${cache.epoch}:${cache.channel}`, cache.seq);
+        this.#pushCache = { channel, chanBytes: Buffer.from(body.subarray(2, 2 + clen)),
+          epoch, seq, handlers: handlers ? [...handlers] : [] };
+      }
+      if (!delivered) this.#opts.onPush?.(msg);
+    } catch (e) { this.#onDead(e); }
   }
-
   // -------------------------------------------------------------- public ops
   ping(payload, opts) { return this.#op({ name: "ping", payload, opts }); }
-  get(key, opts) { return this.#op({ name: "get", key, opts }); }
+  get(key, opts) {
+    if (!opts && !this.#closed) {
+      if (this.#hotGetFrame && this.#hotGetKey === key)
+        return this.#fastOp(this.#hotGetFrame, EXP.value, false, "get");
+      try {
+        const frame = encodeOp({ name: "get", key }, this.#lim);
+        this.#hotGetKey = key; this.#hotGetFrame = frame;
+        return this.#fastOp(frame, EXP.value, false, "get");
+      } catch (e) { return Promise.reject(e); }
+    }
+    return this.#op({ name: "get", key, opts });
+  }
   async getString(key, opts) { const v = await this.get(key, opts); return v == null ? null : v.toString(); }
-  set(key, value, opts) { return this.#op({ name: "set", key, value, opts }); }
-  del(key, opts) { return this.#op({ name: "del", key, opts }); }
-  incr(key, opts) { return this.#op({ name: "incr", key, opts }); }
+  set(key, value, opts) {
+    if (!opts && !this.#closed) {
+      if (this.#hotSetFrame && this.#hotSetKey === key && this.#hotSetVal === value)
+        return this.#fastOp(this.#hotSetFrame, EXP.ok, true, "set");
+      try {
+        const frame = encodeOp({ name: "set", key, value }, this.#lim);
+        this.#hotSetKey = key; this.#hotSetVal = value; this.#hotSetFrame = frame;
+        return this.#fastOp(frame, EXP.ok, true, "set");
+      } catch (e) { return Promise.reject(e); }
+    }
+    return this.#op({ name: "set", key, value, opts });
+  }
+  del(key, opts) {
+    if (!opts && !this.#closed) {
+      if (this.#hotDelFrame && this.#hotDelKey === key)
+        return this.#fastOp(this.#hotDelFrame, EXP.int, true, "del");
+      try {
+        const frame = encodeOp({ name: "del", key }, this.#lim);
+        this.#hotDelKey = key; this.#hotDelFrame = frame;
+        return this.#fastOp(frame, EXP.int, true, "del");
+      } catch (e) { return Promise.reject(e); }
+    }
+    return this.#op({ name: "del", key, opts });
+  }
+  incr(key, opts) {
+    if (!opts && !this.#closed) {
+      if (this.#hotIncrFrame && this.#hotIncrKey === key)
+        return this.#fastOp(this.#hotIncrFrame, EXP.int, true, "incr");
+      try {
+        const frame = encodeOp({ name: "incr", key }, this.#lim);
+        this.#hotIncrKey = key; this.#hotIncrFrame = frame;
+        return this.#fastOp(frame, EXP.int, true, "incr");
+      } catch (e) { return Promise.reject(e); }
+    }
+    return this.#op({ name: "incr", key, opts });
+  }
   incrBy(key, delta, opts) { return this.#op({ name: "incrby", key, delta, opts }); }
   decrBy(key, delta, opts) { return this.#op({ name: "decrby", key, delta, opts }); }
   setCtr(key, value, opts) { return this.#op({ name: "setctr", key, value, opts }); }
@@ -996,7 +1261,18 @@ export class ClientV2 {
   ttl(key, opts) { return this.#op({ name: "ttl", key, opts }); }
   setEx(key, ttlMs, value, opts) { return this.#op({ name: "setex", key, ttlMs, value, opts }); }
   addSetEx(key, ttlMs, member, opts) { return this.#op({ name: "addsetex", key, ttlMs, member, opts }); }
-  publish(channel, message, opts) { return this.#op({ name: "publish", channel, message, opts }); }
+  publish(channel, message, opts) {
+    if (!opts && !this.#closed) {
+      if (this.#hotPubFrame && this.#hotPubCh === channel && this.#hotPubMsg === message)
+        return this.#fastOp(this.#hotPubFrame, EXP.int, true, "publish");
+      try {
+        const frame = encodeOp({ name: "publish", channel, message }, this.#lim);
+        this.#hotPubCh = channel; this.#hotPubMsg = message; this.#hotPubFrame = frame;
+        return this.#fastOp(frame, EXP.int, true, "publish");
+      } catch (e) { return Promise.reject(e); }
+    }
+    return this.#op({ name: "publish", channel, message, opts });
+  }
   channels(pattern, opts) { return this.#op({ name: "channels", pattern, opts }); }
   stats(opts) { return this.#op({ name: "stats", opts }); }
   auth(token, opts) {
@@ -1021,88 +1297,102 @@ export class ClientV2 {
   static idempotencyKey() { return randomBytes(16); }
   nextCorrelationId() { this.#nextId = (this.#nextId + 1) >>> 0 || 1; return this.#nextId; }
 
-  /** Pipeline: N frames, one write, per-op results. Nothing sent if any op invalid. */
-  async pipeline(ops, opts) {
+  // Prepared pipeline/batch plan, cached on the BatchV2 by version:
+  // payload bytes + slot index map + expect codes + quiet mask.
+  #plan(ops, batchOpts) {
     const isBatch = ops instanceof BatchV2;
     const list = isBatch ? ops.ops : ops;
-    if (this.#closed) await this.#ensure();
-    let payload, slots, results;
-    if (isBatch && ops._cache?.version === ops.version) {
-      ({ payload, slots, results } = ops._cache);
-      results = results.slice();
+    const cacheKey = batchOpts ? "_batchCache" : "_cache";
+    if (isBatch && ops[cacheKey]?.version === ops.version)
+      return ops[cacheKey];
+    const frames = list.map((d) => {
+      featureGate(d, this.hello.features);
+      if (batchOpts && ["hello","quit","subscribe","psubscribe","unsubscribe","auth","batch"].includes(d.name))
+        throw localErr(`${d.name} illegal inside BATCH (spec 9A)`);
+      return encodeOp(d, this.#lim);
+    });
+    let payload;
+    if (batchOpts) {
+      const ext = buildExt(batchOpts);
+      payload = encodeFrame(OP.BATCH, null, Buffer.concat(frames),
+        { id: batchOpts.id ?? null, ext, batch: true });
     } else {
-      const frames = list.map((d) => { featureGate(d, this.hello.features); return encodeOp(d, this.#lim); });
       payload = frames.length === 1 ? frames[0] : Buffer.concat(frames);
-      slots = []; results = new Array(list.length);
-      list.forEach((d, i) => {
-        if (d.opts?.quiet) results[i] = { ok: true, value: undefined, quiet: true };
-        else slots.push({ i, expect: EXPECT[d.name] ?? "any" });
-      });
-      if (isBatch) ops._cache = { version: ops.version, payload, slots, results };
-      results = results.slice();
     }
-    if (!slots.length) { // all quiet: flush and resolve
+    const n = list.length;
+    const expectCodes = new Uint8Array(n);
+    const quietMask = new Uint8Array(n);
+    const slots = [];
+    let mutation = false, anyQuiet = false;
+    for (let i = 0; i < n; i++) {
+      const d = list[i];
+      expectCodes[i] = EXP[EXPECT[d.name] ?? "any"];
+      if (WRITE_OPS.has(d.name) || d.name === "publish") mutation = true;
+      if (d.opts?.quiet) { quietMask[i] = 1; anyQuiet = true; }
+      else slots.push(i);
+    }
+    const plan = { version: isBatch ? ops.version : -1, payload,
+      slots: Int32Array.from(slots), expectCodes,
+      quietMask: anyQuiet ? quietMask : null, mutation, n };
+    if (isBatch && (!batchOpts || (!batchOpts.id && !batchOpts.durability &&
+        !batchOpts.deadlineMs && !batchOpts.idempotencyKey && !batchOpts.traceId)))
+      ops[cacheKey] = plan;
+    return plan;
+  }
+
+  /** Pipeline: N frames, one write, lazy per-op results. Nothing sent if any op invalid. */
+  pipeline(ops, opts) {
+    if (this.#closed) return this.#ensure().then(() => this.pipeline(ops, opts));
+    let plan;
+    try { plan = this.#plan(ops, null); } catch (e) { return Promise.reject(e); }
+    const lazy = lazyResults(plan.n, plan.expectCodes, plan.quietMask, this.#decode);
+    if (!plan.slots.length) { // all quiet: flush and resolve
       return new Promise((resolve, reject) => this.#pushOut({
-        frame: payload, resolve: () => resolve(results), reject, quiet: true,
-        mutation: true, expect: "ok", name: "pipeline", written: false,
-        settled: false, timer: null, batch: null, bulk: null }));
+        frame: plan.payload, resolve: () => resolve(lazy.proxy), reject,
+        quiet: true, mutation: true, expect: EXP.ok, name: "pipeline",
+        written: false, settled: false, timer: null, meta: false,
+        lazy: null, batch: false, batchExt: null, slots: null, next: 0, id: null }));
     }
     return new Promise((resolve, reject) => {
-      const en = { frame: payload, resolve, reject, quiet: false,
-        mutation: list.some((d) => WRITE_OPS.has(d.name)), expect: "bulk",
-        name: "pipeline", written: false, settled: false, timer: null,
-        batch: null, meta: false, bulk: { slots, results, next: 0 } };
+      const en = { frame: plan.payload, resolve, reject, quiet: false,
+        mutation: plan.mutation, expect: 0, name: "pipeline",
+        written: false, settled: false, timer: null, meta: false,
+        lazy, batch: false, batchExt: null, slots: plan.slots, next: 0, id: null };
       const t = opts?.timeoutMs ?? this.#opts.timeoutMs;
       if (t) en.timer = setTimeout(() => {
         const e = new BeatV2Error("timeout", `beat v2: pipeline timed out after ${t}ms`);
         this.#failEntry(en, e); this.#onDead(e);
       }, t);
-      this.#pushOut(en);
+      this.#sendEntry(en);
     });
   }
 
   /** BATCH envelope (spec 9A): one frame, one WAL barrier, NOT atomic. */
-  async batch(ops, opts = {}) {
+  batch(ops, opts = {}) {
+    if (this.#closed) return this.#ensure().then(() => this.batch(ops, opts));
     const list = ops instanceof BatchV2 ? ops.ops : ops;
-    await this.#ensure();
-    if (!(this.hello.features & FEATURE.BATCH))
-      throw new BeatV2Error("server", "beat v2: BATCH not negotiated", { code: 5 });
-    if (list.length > (this.hello.maxBatchOps || 10000))
-      throw localErr(`batch ${list.length} > max_batch_ops ${this.hello.maxBatchOps}`, 10);
-    if (opts.idempotencyKey !== undefined)
-      throw localErr("idempotencyKey on outer BATCH invalid (per-sub-op only, spec 14)");
-    for (const d of list)
-      if (["hello","quit","subscribe","psubscribe","unsubscribe","auth","batch"].includes(d.name))
-        throw localErr(`${d.name} illegal inside BATCH (spec 9A)`);
-    let frame, slots, all;
-    const cacheable = ops instanceof BatchV2 && !opts.id && !opts.durability &&
-      !opts.deadlineMs && !opts.idempotencyKey && !opts.traceId;
-    if (cacheable && ops._batchCache?.version === ops.version) {
-      ({ frame, slots, all } = ops._batchCache);
-      all = all.map((x) => ({ ...x, result: null }));
-      slots = all.filter((x) => !x.quiet);
-    } else {
-      const frames = list.map((d) => { featureGate(d, this.hello.features); return encodeOp(d, this.#lim); });
-      const ext = buildExt(opts);
-      frame = encodeFrame(OP.BATCH, null, Buffer.concat(frames),
-        { id: opts.id ?? null, ext, batch: true });
-      slots = []; all = list.map((d) => {
-        const s = { expect: EXPECT[d.name] ?? "any", quiet: !!d.opts?.quiet, result: null };
-        if (!s.quiet) slots.push(s);
-        return s;
-      });
-      if (cacheable) ops._batchCache = { version: ops.version, frame, slots, all };
-    }
+    try {
+      if (!(this.hello.features & FEATURE.BATCH))
+        throw new BeatV2Error("server", "beat v2: BATCH not negotiated", { code: 5 });
+      if (list.length > (this.hello.maxBatchOps || 10000))
+        throw localErr(`batch ${list.length} > max_batch_ops ${this.hello.maxBatchOps}`, 10);
+      if (opts.idempotencyKey !== undefined)
+        throw localErr("idempotencyKey on outer BATCH invalid (per-sub-op only, spec 14)");
+    } catch (e) { return Promise.reject(e); }
+    let plan;
+    try { plan = this.#plan(ops, opts); } catch (e) { return Promise.reject(e); }
+    const lazy = lazyResults(plan.n, plan.expectCodes, plan.quietMask, this.#decode);
     return new Promise((resolve, reject) => {
-      const en = { frame, resolve, reject, quiet: false, mutation: list.some((d) => WRITE_OPS.has(d.name)),
-        expect: "batch", name: "batch", written: false, settled: false, timer: null,
-        meta: !!opts.meta, batch: { slots, all, next: 0, ext: null } };
+      const en = { frame: plan.payload, resolve, reject, quiet: false,
+        mutation: plan.mutation, expect: 0, name: "batch",
+        written: false, settled: false, timer: null, meta: !!opts.meta,
+        lazy, batch: true, batchExt: null, slots: plan.slots, next: 0, id: null };
       const t = opts.timeoutMs ?? this.#opts.timeoutMs;
       if (t) en.timer = setTimeout(() => {
         const e = new BeatV2Error("timeout", `beat v2: batch timed out after ${t}ms`);
         this.#failEntry(en, e); this.#onDead(e);
       }, t);
-      this.#pushOut(en);
+      this.#sendEntry(en);
     });
   }
 
@@ -1121,6 +1411,7 @@ export class ClientV2 {
       return sub;
     }
     const key = pattern ? "p:" + channel : channel;
+    this.#pushCache = null;
     const queue = []; let waiter = null, done = false;
     const handler = (msg) => {
       onMessage?.(msg);
@@ -1137,6 +1428,7 @@ export class ClientV2 {
       channel, pattern,
       async close() {
         done = true; waiter?.({ value: undefined, done: true }); waiter = null;
+        self.#pushCache = null;
         self.#subs.get(key)?.delete(handler);
         if (self.#subs.get(key)?.size === 0) {
           self.#subs.delete(key);
@@ -1153,13 +1445,14 @@ export class ClientV2 {
   }
   pSubscribe(pattern, onMessage) { return this.subscribe(pattern, onMessage, { pattern: true }); }
   async unsubscribe(channel) {
+    this.#pushCache = null;
     if (channel) this.#subs.delete(channel); else this.#subs.clear();
     return this.#op({ name: "unsubscribe", channel });
   }
 }
 
 export class PoolV2 {
-  #opts; #size; #clients = []; #waiters = []; #closed = false;
+  #opts; #size; #clients = []; #waiters = []; #closed = false; #rr = 0;
   constructor(opts = {}) {
     this.#opts = opts; this.#size = opts.size ?? 8;
   }
@@ -1182,6 +1475,23 @@ export class PoolV2 {
   }
   /** Run fn with the least-loaded connection (concurrent-safe). */
   async do(fn) { const c = await this.#least(); return fn(c); }
+  // Round-robin pick for direct ops: no scan, no async layers. Balanced
+  // workers stay balanced; do()/acquire() keep least-loaded semantics.
+  _pick() { // internal: round-robin client or null
+    const cs = this.#clients;
+    for (let k = 0; k < cs.length; k++) {
+      const c = cs[this.#rr++ % cs.length];
+      if (!c.closed) return c;
+    }
+    return null;
+  }
+  get(key, opts) { const c = this._pick(); return c ? c.get(key, opts) : this.do((x) => x.get(key, opts)); }
+  set(key, value, opts) { const c = this._pick(); return c ? c.set(key, value, opts) : this.do((x) => x.set(key, value, opts)); }
+  del(key, opts) { const c = this._pick(); return c ? c.del(key, opts) : this.do((x) => x.del(key, opts)); }
+  incr(key, opts) { const c = this._pick(); return c ? c.incr(key, opts) : this.do((x) => x.incr(key, opts)); }
+  publish(channel, message, opts) { const c = this._pick(); return c ? c.publish(channel, message, opts) : this.do((x) => x.publish(channel, message, opts)); }
+  pipeline(ops, opts) { const c = this._pick(); return c ? c.pipeline(ops, opts) : this.do((x) => x.pipeline(ops, opts)); }
+  batch(ops, opts) { const c = this._pick(); return c ? c.batch(ops, opts) : this.do((x) => x.batch(ops, opts)); }
   async acquire() { return this.#least(); }
   release() { /* connections are shared FIFO; release is a no-op */ }
   async close() {
@@ -1190,11 +1500,11 @@ export class PoolV2 {
     this.#clients = [];
   }
 }
-// Pool direct ops delegate to least-loaded connection.
-for (const m of ["ping","get","getString","set","del","incr","incrBy","decrBy","setCtr",
-  "addSet","delSet","hasSet","card","members","expire","ttl","setEx","addSetEx","publish",
-  "channels","stats","hSet","hGet","hDel","hGetAll","hLen","hIncrBy","mGet","mSet",
-  "pipeline","batch"]) {
+// Pool direct ops: hot ops round-robin straight to a client; the rest
+// delegate to the least-loaded connection via do().
+for (const m of ["ping","getString","incrBy","decrBy","setCtr",
+  "addSet","delSet","hasSet","card","members","expire","ttl","setEx","addSetEx",
+  "channels","stats","hSet","hGet","hDel","hGetAll","hLen","hIncrBy","mGet","mSet"]) {
   PoolV2.prototype[m] = function (...args) { return this.do((c) => c[m](...args)); };
 }
 

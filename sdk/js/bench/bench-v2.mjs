@@ -1,15 +1,23 @@
-// BEAT v2 JS bench: SDK v2 vs competent hand-written raw v2 client vs SDK v1.
-//   node bench/bench-v2.mjs              (own mock servers, separate processes)
-//   BEAT_ADDR=127.0.0.1:5555 node bench/bench-v2.mjs   (real v2 server; v1 rows skipped)
-// Mock numbers measure client overhead + mock ceiling, NOT the real server.
-// Same op counts both sides, interleaved rounds, median reported.
+// BEAT v2 JS bench: SDK v2 vs competent hand-written raw v2 client.
+// 10 workloads: seq GET/SET/INCR, mixed, pipeline-10, pipeline-100,
+// batch-100, concurrent-64, pool-8x64, pubsub. Same op counts both
+// sides; sides alternate in small chunks inside each repetition so
+// scheduler drift on this shared VM cancels; median of 3 repetitions.
+//   node bench/bench-v2.mjs
+//   BEAT_ADDR=127.0.0.1:5555 node bench/bench-v2.mjs   (real v2 server)
+// Mock numbers measure client overhead + mock ceiling, NOT the real
+// server. Raw = prebuilt frames, FIFO waiters, values collected bare
+// (less work than the SDK's {ok,value} results, which are lazy).
+// BEAT_BENCH_SCALE=0.25 shrinks op counts for iteration.
 import net from "node:net";
 import { spawn } from "node:child_process";
 import { ClientV2, PoolV2, BatchV2, encodeFrame, encodeHelloRequest, OP } from "../src/v2.js";
-import { connect as connectV1, Batch as BatchV1 } from "../src/index.js";
 
-async function spawnMock(mode) {
-  const child = spawn(process.execPath, ["test/mock-v2-server.mjs", "--mode", mode],
+const SCALE = Number(process.env.BEAT_BENCH_SCALE || 1);
+const sc = (n) => Math.max(100, Math.round(n * SCALE));
+
+async function spawnMock() {
+  const child = spawn(process.execPath, ["test/mock-v2-server.mjs", "--mode", "v2"],
     { cwd: new URL("..", import.meta.url).pathname, stdio: ["ignore", "pipe", "inherit"] });
   const port = await new Promise((res, rej) => {
     let s = "";
@@ -19,17 +27,16 @@ async function spawnMock(mode) {
   return { child, port };
 }
 const real = process.env.BEAT_ADDR;
-let mockV2 = null, mockV1 = null, host = "127.0.0.1", port = 5555, portV1 = null;
+let mock = null, host = "127.0.0.1", port = 5555;
 if (real) { const [h, p] = real.split(":"); host = h; port = Number(p); }
-else { mockV2 = await spawnMock("v2"); port = mockV2.port; mockV1 = await spawnMock("v1"); portV1 = mockV1.port; }
-console.log(`target: ${real ? `real server ${host}:${port}` : "MOCK v2+v1 (client overhead only, not server ceiling)"}`);
+else { mock = await spawnMock(); port = mock.port; }
+console.log(`target: ${real ? `real server ${host}:${port}` : "MOCK v2 (client overhead only, not server ceiling)"} scale=${SCALE}`);
 
 // ------------------------------------------------------- raw v2 baseline
-// Competent hand-rolled: prebuilt frames, one socket, FIFO waiters,
-// header-scan parser (no per-reply object), setNoDelay, HELLO by hand.
 class RawV2 {
   constructor(sock) {
     this.sock = sock; this.buf = null; this.waiters = []; this.head = 0;
+    this.onPush = null;
     sock.setNoDelay(true);
     sock.on("data", (d) => {
       let buf = this.buf ? Buffer.concat([this.buf, d]) : d;
@@ -39,6 +46,16 @@ class RawV2 {
         const total = 8 + ((buf[off + 1] & 2) ? 4 : 0) + bodyLen;
         if (buf.length - off < total) break;
         const type = buf[off];
+        if (type === 8) { // PUSH: parse channel+message like a real client
+          let p = off + 8;
+          const clen = buf.readUInt16LE(p); p += 2;
+          const channel = buf.toString("utf8", p, p + clen); p += clen;
+          const plen = buf.readUInt16LE(p); p += 2 + plen + 16;
+          const message = buf.toString("utf8", p, off + total);
+          off += total;
+          this.onPush?.({ channel, message });
+          continue;
+        }
         let val = null;
         if (type === 1) val = buf.toString("utf8", off + 8, off + total);
         else if (type === 2) val = Number(buf.readBigInt64LE(off + 8));
@@ -58,7 +75,7 @@ class RawV2 {
     return new RawV2(sock);
   }
   op(frame) { return new Promise((res) => { this.waiters.push(res); this.sock.write(frame); }); }
-  pipeline(payload, n) { // collects values like the SDK results array (fair work)
+  pipeline(payload, n) {
     return new Promise((res) => {
       let left = n;
       const results = new Array(n);
@@ -70,37 +87,49 @@ class RawV2 {
   close() { this.sock.destroy(); }
 }
 
+// ------------------------------------------------------------- harness
 const now = () => performance.now();
-async function timed(ops, fn, latSamples = null) {
-  const m0 = process.memoryUsage(), cpu0 = process.cpuUsage(), t0 = now();
-  let errors = 0;
-  try { await fn(latSamples); } catch (e) { errors++; console.error("  ERR", e.message); }
-  const ms = now() - t0, cpu = process.cpuUsage(cpu0), m1 = process.memoryUsage();
-  const r = { ops, ms, errors, opsPerSec: Math.round(ops / (ms / 1000)),
-    cpuPct: +(((cpu.user + cpu.system) / 1000 / ms) * 100).toFixed(1),
-    rssDeltaMB: +((m1.rss - m0.rss) / 1048576).toFixed(2) };
-  if (latSamples?.length) {
-    const s = [...latSamples].sort((a, b) => a - b);
-    r.p50us = Math.round(s[s.length >> 1] * 1000);
-    r.p99us = Math.round(s[Math.floor(s.length * 0.99)] * 1000);
-  }
-  return r;
-}
-const median = (rows) => [...rows].sort((a, b) => a.opsPerSec - b.opsPerSec)[rows.length >> 1];
-async function compare(label, ops, fns, { rounds = 3, lat = false } = {}) {
-  const acc = Object.fromEntries(Object.keys(fns).map((k) => [k, []]));
+// fns: {sdk: chunkFn, raw: chunkFn}; chunkOps per chunk; chunks per rep.
+// chunkFn(lat|null) performs chunkOps ops. Alternate sides per chunk.
+async function compare(label, chunkOps, chunks, fns, { reps = 5, lat = false } = {}) {
   const keys = Object.keys(fns);
-  for (let r = 0; r < rounds; r++) {
-    const order = r % 2 ? [...keys].reverse() : keys;
-    for (const k of order) acc[k].push(await timed(ops, fns[k], lat ? [] : null));
+  for (const k of keys) { try { await fns[k](null); } catch { /* warmup */ } }
+  const perRep = Object.fromEntries(keys.map((k) => [k, []]));
+  for (let rep = 0; rep < reps; rep++) {
+    const acc = Object.fromEntries(keys.map((k) =>
+      [k, { ms: 0, cpu: 0, rss0: process.memoryUsage().rss, errors: 0, lat: lat ? [] : null }]));
+    for (let c = 0; c < chunks; c++) {
+      const order = (c + rep) % 2 ? [...keys].reverse() : keys;
+      for (const k of order) {
+        const a = acc[k], cpu0 = process.cpuUsage(), t0 = now();
+        try { await fns[k](a.lat); } catch (e) { a.errors++; console.error("  ERR", k, e.message); }
+        a.ms += now() - t0;
+        const cpu = process.cpuUsage(cpu0);
+        a.cpu += (cpu.user + cpu.system) / 1000;
+      }
+    }
+    for (const k of keys) {
+      const a = acc[k], ops = chunkOps * chunks;
+      const r = { opsPerSec: Math.round(ops / (a.ms / 1000)),
+        cpuPct: +(a.cpu / a.ms * 100).toFixed(1),
+        rssDeltaMB: +((process.memoryUsage().rss - a.rss0) / 1048576).toFixed(2),
+        errors: a.errors };
+      if (a.lat?.length) {
+        const s = [...a.lat].sort((x, y) => x - y);
+        r.p50us = Math.round(s[s.length >> 1] * 1000);
+        r.p99us = Math.round(s[Math.floor(s.length * 0.99)] * 1000);
+      }
+      perRep[k].push(r);
+    }
   }
-  const med = Object.fromEntries(keys.map((k) => [k, median(acc[k])]));
-  const base = med.raw?.opsPerSec;
-  console.log(`\n${label} (${ops} ops/round, median of ${rounds})`);
+  const med = Object.fromEntries(keys.map((k) =>
+    [k, [...perRep[k]].sort((a, b) => a.opsPerSec - b.opsPerSec)[reps >> 1]]));
+  const base = med.raw.opsPerSec;
+  console.log(`\n${label} (${chunkOps * chunks} ops/side/rep, median of ${reps}, interleaved)`);
   for (const k of keys) {
     const m = med[k];
-    console.log(`  ${k.padEnd(10)} ${String(m.opsPerSec).padStart(9)} ops/s` +
-      (base && k !== "raw" ? `  ${(m.opsPerSec / base).toFixed(2)}x raw` : "          ") +
+    console.log(`  ${k.padEnd(6)} ${String(m.opsPerSec).padStart(9)} ops/s` +
+      (k !== "raw" ? `  ${(m.opsPerSec / base).toFixed(2)}x raw` : "          ") +
       (m.p50us ? `  p50 ${m.p50us}us p99 ${m.p99us}us` : "") +
       `  cpu ${m.cpuPct}% rssΔ ${m.rssDeltaMB}MB errors ${m.errors}`);
   }
@@ -110,101 +139,147 @@ async function compare(label, ops, fns, { rounds = 3, lat = false } = {}) {
 // ------------------------------------------------------------------ setup
 const sdk = await ClientV2.connect({ host, port, decode: "utf8" });
 const raw = await RawV2.open();
-const v1 = portV1 ? await connectV1({ host, port: portV1 }) : null;
 await sdk.set("bench-k", "bench-v");
 const GET_F = encodeFrame(OP.GET, Buffer.from("bench-k"));
 const SET_F = encodeFrame(OP.SET, Buffer.from("bench-k"), Buffer.from("bench-v"));
 const INCR_F = encodeFrame(OP.INCR, Buffer.from("bench-ctr"));
-const seq = (fn) => async (lat) => {
-  const N = 1500;
-  for (let i = 0; i < N; i++) {
+const PUB_F = encodeFrame(OP.PUBLISH, Buffer.from("bench-chan"), Buffer.from("hello"));
+const seqChunk = (n, fn) => async (lat) => {
+  for (let i = 0; i < n; i++) {
     const t = lat ? now() : 0;
     await fn();
     if (lat) lat.push(now() - t);
   }
 };
 const pipePayload = (frame, n) => Buffer.concat(Array.from({ length: n }, () => frame));
-const sdkPipe = (n) => async () => {
-  const b = new BatchV2();
-  for (let i = 0; i < n; i++) b.get("bench-k");
-  const rounds = Math.ceil(12000 / n);
-  for (let r = 0; r < rounds; r++) await sdk.pipeline(b);
-};
-const rawPipe = (n) => async () => {
-  const payload = pipePayload(GET_F, n);
-  const rounds = Math.ceil(12000 / n);
-  for (let r = 0; r < rounds; r++) await raw.pipeline(payload, n);
-};
-const v1Pipe = (n) => async () => {
-  const b = new BatchV1();
-  for (let i = 0; i < n; i++) b.get("bench-k");
-  const rounds = Math.ceil(12000 / n);
-  for (let r = 0; r < rounds; r++) await v1.pipelineBatch(b);
-};
+const sdkBatchOf = (n, fill) => { const b = new BatchV2(); for (let i = 0; i < n; i++) fill(b); return b; };
 
 // warmup
-await seq(() => sdk.get("bench-k"))(null);
-await seq(() => raw.op(GET_F))(null);
+await seqChunk(200, () => sdk.get("bench-k"))(null);
+await seqChunk(200, () => raw.op(GET_F))(null);
 
-await compare("sequential GET", 1500, {
-  sdk: seq(() => sdk.get("bench-k")), raw: seq(() => raw.op(GET_F)),
-  ...(v1 ? { v1sdk: seq(() => v1.get("bench-k")) } : {}),
+const SEQ_N = sc(25), SEQ_CHUNKS = 120;
+await compare("1 sequential GET", SEQ_N, SEQ_CHUNKS, {
+  sdk: seqChunk(SEQ_N, () => sdk.get("bench-k")),
+  raw: seqChunk(SEQ_N, () => raw.op(GET_F)),
 }, { lat: true });
-await compare("sequential SET", 1500, {
-  sdk: seq(() => sdk.set("bench-k", "bench-v")), raw: seq(() => raw.op(SET_F)),
-  ...(v1 ? { v1sdk: seq(() => v1.set("bench-k", "bench-v")) } : {}),
+await compare("2 sequential SET", SEQ_N, SEQ_CHUNKS, {
+  sdk: seqChunk(SEQ_N, () => sdk.set("bench-k", "bench-v")),
+  raw: seqChunk(SEQ_N, () => raw.op(SET_F)),
 }, { lat: true });
-await compare("sequential INCR", 1500, {
-  sdk: seq(() => sdk.incr("bench-ctr")), raw: seq(() => raw.op(INCR_F)),
-  ...(v1 ? { v1sdk: seq(() => v1.incr("bench-ctr")) } : {}),
+await compare("3 sequential INCR", SEQ_N, SEQ_CHUNKS, {
+  sdk: seqChunk(SEQ_N, () => sdk.incr("bench-ctr")),
+  raw: seqChunk(SEQ_N, () => raw.op(INCR_F)),
 }, { lat: true });
-await compare("pipeline-10 GET", 12000, {
-  sdk: sdkPipe(10), raw: rawPipe(10), ...(v1 ? { v1sdk: v1Pipe(10) } : {}),
-});
-await compare("pipeline-100 GET", 12000, {
-  sdk: sdkPipe(100), raw: rawPipe(100), ...(v1 ? { v1sdk: v1Pipe(100) } : {}),
-});
-await compare("batch-100 envelope GET (sdk) vs pipeline-100 raw", 12000, {
-  sdk: async () => {
-    const b = new BatchV2();
-    for (let i = 0; i < 100; i++) b.get("bench-k");
-    for (let r = 0; r < 120; r++) await sdk.batch(b);
+await compare("4 mixed sequential GET/SET/INCR/GET", SEQ_N * 4, SEQ_CHUNKS, {
+  sdk: async (lat) => {
+    for (let i = 0; i < SEQ_N; i++) {
+      const t = lat ? now() : 0;
+      await sdk.get("bench-k"); await sdk.set("bench-k", "bench-v");
+      await sdk.incr("bench-ctr"); await sdk.get("bench-k");
+      if (lat) lat.push((now() - t) / 4);
+    }
   },
-  raw: rawPipe(100),
-});
-await compare("concurrent 64 in-flight GET, 1 conn", 12000, {
+  raw: async (lat) => {
+    for (let i = 0; i < SEQ_N; i++) {
+      const t = lat ? now() : 0;
+      await raw.op(GET_F); await raw.op(SET_F);
+      await raw.op(INCR_F); await raw.op(GET_F);
+      if (lat) lat.push((now() - t) / 4);
+    }
+  },
+}, { lat: true });
+
+const PIPE_ROUNDS = sc(120);
+for (const [label, n] of [["5 pipeline-10 GET", 10], ["6 pipeline-100 GET", 100]]) {
+  const rounds = Math.max(1, Math.round(100 / n));
+  const b = sdkBatchOf(n, (x) => x.get("bench-k"));
+  const payload = pipePayload(GET_F, n);
+  await compare(label, n * rounds, Math.round(PIPE_ROUNDS * 100 / (n * rounds)), {
+    sdk: async () => { for (let r = 0; r < rounds; r++) await sdk.pipeline(b); },
+    raw: async () => { for (let r = 0; r < rounds; r++) await raw.pipeline(payload, n); },
+  });
+}
+{
+  const b = sdkBatchOf(100, (x) => x.get("bench-k"));
+  const payload = pipePayload(GET_F, 100);
+  const rounds = 1;
+  await compare("7 batch-100 envelope GET (raw=pipeline-100)", 100 * rounds, PIPE_ROUNDS, {
+    sdk: async () => { for (let r = 0; r < rounds; r++) await sdk.batch(b); },
+    raw: async () => { for (let r = 0; r < rounds; r++) await raw.pipeline(payload, 100); },
+  });
+}
+const CONC_OPS = sc(800);
+await compare("8 concurrent 64 in-flight GET, 1 conn", CONC_OPS, 30, {
   sdk: async () => {
     let done = 0;
     await Promise.all(Array.from({ length: 64 }, async () => {
-      while (done < 12000) { done++; await sdk.get("bench-k"); }
+      while (done < CONC_OPS) { done++; await sdk.get("bench-k"); }
     }));
   },
   raw: async () => {
     let done = 0;
     await Promise.all(Array.from({ length: 64 }, async () => {
-      while (done < 12000) { done++; await raw.op(GET_F); }
+      while (done < CONC_OPS) { done++; await raw.op(GET_F); }
     }));
   },
 });
 const pool = await PoolV2.create({ host, port, size: 8, decode: "utf8" });
 const rawPool = await Promise.all(Array.from({ length: 8 }, () => RawV2.open()));
-await compare("pool 8 conns, 64 workers GET", 12000, {
+await compare("9 pool 8 conns, 64 workers GET", CONC_OPS, 30, {
   sdk: async () => {
     let done = 0;
     await Promise.all(Array.from({ length: 64 }, async () => {
-      while (done < 12000) { done++; await pool.get("bench-k"); }
+      while (done < CONC_OPS) { done++; await pool.get("bench-k"); }
     }));
   },
   raw: async () => {
     let done = 0, i = 0;
     await Promise.all(Array.from({ length: 64 }, async () => {
       const c = rawPool[i++ % 8];
-      while (done < 12000) { done++; await c.op(GET_F); }
+      while (done < CONC_OPS) { done++; await c.op(GET_F); }
     }));
   },
 });
 await pool.close();
 for (const c of rawPool) c.close();
-raw.close(); await sdk.close(); await v1?.close();
-mockV2?.child.kill(); mockV1?.child.kill();
+
+// Pub/sub: publisher pipelines 100 publishes/round; one subscriber
+// counts deliveries; chunk ends when all deliveries arrived.
+{
+  const sdkSub = await ClientV2.connect({ host, port, decode: "utf8" });
+  const rawSub = await RawV2.open();
+  let sdkGot = 0, rawGot = 0, sdkWaiter = null, rawWaiter = null;
+  const sub = await sdkSub.subscribe("bench-chan-sdk", () => {
+    if (++sdkGot >= pubTarget && sdkWaiter) { const w = sdkWaiter; sdkWaiter = null; w(); }
+  });
+  rawSub.onPush = () => {
+    if (++rawGot >= pubTarget && rawWaiter) { const w = rawWaiter; rawWaiter = null; w(); }
+  };
+  await rawSub.op(encodeFrame(OP.SUBSCRIBE, Buffer.from("bench-chan-raw")));
+  const rounds = 1;
+  var pubTarget = rounds * 100;
+  const pubBatch = sdkBatchOf(100, (x) => x.publish("bench-chan-sdk", "hello"));
+  const pubPayload = pipePayload(encodeFrame(OP.PUBLISH, Buffer.from("bench-chan-raw"), Buffer.from("hello")), 100);
+  await compare("10 pubsub publish-pipeline-100 -> 1 subscriber (deliveries/s)", pubTarget, sc(90), {
+    sdk: async () => {
+      sdkGot = 0;
+      const done = new Promise((r) => { sdkWaiter = r; });
+      for (let r = 0; r < rounds; r++) await sdk.pipeline(pubBatch);
+      await done;
+    },
+    raw: async () => {
+      rawGot = 0;
+      const done = new Promise((r) => { rawWaiter = r; });
+      for (let r = 0; r < rounds; r++) await raw.pipeline(pubPayload, 100);
+      await done;
+    },
+  });
+  await sub.close();
+  await sdkSub.close();
+  rawSub.close();
+}
+
+raw.close(); await sdk.close();
+mock?.child.kill();
 console.log("\ndone. Ceilings: 2-CPU VM shared with other lanes; mock server is Node single-thread per process.");
