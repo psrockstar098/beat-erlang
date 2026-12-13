@@ -367,5 +367,33 @@ class Integration(unittest.TestCase):
         asyncio.run(run())
 
 
+class LazyResultsTest(unittest.TestCase):
+    def test_lazy_pipeline_batch(self):
+        srv, port = start_mock()
+        try:
+            c = ClientV2.connect(port=port, decode="utf8")
+            c.set("k", "v")
+            r = c.pipeline(BatchV2().get("k").incr("n").get("missing"))
+            self.assertIsInstance(r, list)
+            self.assertEqual(len(r), 3)
+            for _ in range(50):
+                c.get("k")  # later traffic must not disturb borrowed bytes
+            self.assertEqual(r, [(True, "v"), (True, 1), (True, None)])
+            self.assertEqual([x[1] for x in r], ["v", 1, None])
+            self.assertEqual(r[-1], (True, None))
+            self.assertEqual(r[:2], [(True, "v"), (True, 1)])
+            r[0] = (False, None)
+            self.assertEqual(r[0], (False, None))
+            b = c.batch(BatchV2().get("k").get("k"))
+            self.assertEqual([x[1] for x in b], ["v", "v"])
+            c.setctr("max", 9223372036854775807)
+            e = c.pipeline(BatchV2().incr("max"))  # OVERFLOW per-op error
+            self.assertFalse(e[0][0])
+            self.assertIsInstance(e[0][1], BeatV2Error)
+            c.close()
+        finally:
+            srv.close()
+
+
 if __name__ == "__main__":
     unittest.main()

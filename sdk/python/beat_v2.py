@@ -647,6 +647,151 @@ def convert(expect, frame, decode):
     raise _proto(f"unexpected reply type {typ}")
 
 
+_EXP = {"any": 0, "ok": 1, "value": 2, "int": 3, "bool": 4, "array": 5,
+        "map": 6, "members": 7, "scan": 7}
+_u32_at = struct.Struct("<I").unpack_from
+_i64_at = struct.Struct("<q").unpack_from
+_u64_at = struct.Struct("<Q").unpack_from
+
+
+def _convert_at(code, typ, buf, off, length, decode):
+    """Convert a plain reply body at buf[off:off+length] per expect code."""
+    if code == 1:
+        if typ != 0:
+            raise _proto(f"expected OK, got type {typ}")
+        return None
+    if code == 2:
+        if typ == 4:
+            return None
+        if typ != 1:
+            raise _proto(f"expected VALUE/NULL, got type {typ}")
+        body = buf[off:off + length]
+        return body.decode() if decode else bytes(body)
+    if code == 3:
+        if typ != 2 or length != 8:
+            raise _proto(f"expected INT(8), got type {typ} len {length}")
+        return _i64_at(buf, off)[0]
+    if code == 4:
+        if typ != 3 or length != 1 or buf[off] > 1:
+            raise _proto("expected BOOL(1)")
+        return buf[off] == 1
+    if code == 5:
+        if typ != 5:
+            raise _proto(f"expected ARRAY, got type {typ}")
+        return parse_array_body(bytes(buf[off:off + length]), decode)
+    if code == 6:
+        if typ != 6:
+            raise _proto(f"expected MAP, got type {typ}")
+        return parse_map_body(bytes(buf[off:off + length]), decode)
+    if code == 7:
+        if typ != 5 or length < 8:
+            raise _proto("expected ARRAY with cursor prefix")
+        body = bytes(buf[off:off + length])
+        return {"items": parse_array_body(body, decode, 8),
+                "next_cursor": struct.unpack_from("<Q", body, 0)[0]}
+    if typ == 0:
+        return None
+    if typ == 1:
+        body = buf[off:off + length]
+        return body.decode() if decode else bytes(body)
+    if typ == 4:
+        return None
+    if typ == 2:
+        return _i64_at(buf, off)[0]
+    if typ == 3:
+        return buf[off] == 1
+    if typ == 5:
+        return parse_array_body(bytes(buf[off:off + length]), decode)
+    if typ == 6:
+        return parse_map_body(bytes(buf[off:off + length]), decode)
+    raise _proto(f"unexpected reply type {typ}")
+
+
+class LazyResults(list):
+    """Pipeline/batch results: a list whose (ok, value) entries
+    materialize on first access. Reply bytes are borrowed (chunk
+    references + offsets), so completing a pipeline allocates no per-op
+    tuples and decodes nothing until read. Entries cache after first
+    read; assigning r[i] replaces the entry. Type/expect mismatch
+    surfaces as (False, error) on access, like a server error entry.
+    """
+
+    __slots__ = ("_expect", "_quiet", "_decode", "_slots", "_offlen",
+                 "_types", "_errs")
+
+    def __init__(self, n, expect_codes, quiet_mask, decode):
+        super().__init__([None] * n)
+        self._expect = expect_codes      # bytes of _EXP codes
+        self._quiet = quiet_mask         # bytes 0/1 or None
+        self._decode = decode
+        self._slots = [None] * n         # chunk bytes -> materialized tuple
+        self._offlen = [0] * (2 * n)
+        self._types = bytearray(b"\xff" * n)
+        self._errs = None
+
+    def _put(self, i, buf, off, length, typ):
+        self._slots[i] = buf
+        self._offlen[2 * i] = off
+        self._offlen[2 * i + 1] = length
+        self._types[i] = typ
+
+    def _fail_all(self, err):
+        if self._errs is None:
+            self._errs = [None] * len(self)
+        quiet = self._quiet
+        for i in range(len(self)):
+            if self._types[i] == 0xFF and not (quiet and quiet[i]) \
+                    and self._errs[i] is None:
+                self._errs[i] = err
+
+    def _materialize(self, i):
+        slot = self._slots[i]
+        if type(slot) is tuple:
+            return slot
+        if self._quiet and self._quiet[i]:
+            r = (True, None)
+        elif self._errs and self._errs[i] is not None:
+            r = (False, self._errs[i])
+        elif self._types[i] == 0xFF:
+            r = (False, _proto("result slot never filled"))
+        else:
+            try:
+                r = (True, _convert_at(self._expect[i], self._types[i], slot,
+                                       self._offlen[2 * i],
+                                       self._offlen[2 * i + 1], self._decode))
+            except BeatV2Error as e:
+                r = (False, e)
+        self._slots[i] = r
+        list.__setitem__(self, i, r)
+        return r
+
+    def __getitem__(self, i):
+        if type(i) is slice:
+            return [self._materialize(j)
+                    for j in range(*i.indices(len(self)))]
+        return self._materialize(i if i >= 0 else len(self) + i)
+
+    def __setitem__(self, i, v):
+        self._slots[i] = v
+        list.__setitem__(self, i, v)
+
+    def __iter__(self):
+        for i in range(len(self)):
+            yield self._materialize(i)
+
+    def __contains__(self, v):
+        return any(self._materialize(i) == v for i in range(len(self)))
+
+    def __eq__(self, other):
+        if isinstance(other, list) and len(other) == len(self):
+            return all(self._materialize(i) == other[i]
+                       for i in range(len(self)))
+        return NotImplemented
+
+    def __repr__(self):
+        return repr([self._materialize(i) for i in range(len(self))])
+
+
 class BatchV2:
     """Reusable batch/pipeline builder. BATCH is not a transaction (9A)."""
 
@@ -776,8 +921,14 @@ class _Base:
         self.last_meta = None
         self._subs = {}      # channel or "p:"+pattern -> set of handlers
         self._seq_seen = {}
+        self._push_cache = None  # (channel, epoch, seq, handlers tuple)
         self._next_id = 1
-        self._hot = {}
+        # Prepared-frame cache: last key/value per hot op.
+        self._hot_get = (None, None)
+        self._hot_set = (None, None, None)
+        self._hot_incr = (None, None)
+        self._hot_del = (None, None)
+        self._hot_pub = (None, None, None)
 
     @property
     def _lim(self):
@@ -808,7 +959,39 @@ class _Base:
                               f"{self.hello['proto']}", 4)
 
     def _route_push(self, frame):
-        msg = parse_push_body(frame.body, self.decode)
+        return self._route_push_body(frame.body)
+
+    def _route_push_body(self, body):
+        # Fast lane: same channel, no pattern, same epoch as last push.
+        cache = self._push_cache
+        if cache is not None and len(body) >= 2:
+            clen = body[0] | (body[1] << 8)
+            if 2 + clen + 2 <= len(body) and \
+                    bytes(body[2:2 + clen]) == cache[0] and \
+                    body[2 + clen:4 + clen] == b"\x00\x00":
+                seq_off = 4 + clen
+                if seq_off + 16 <= len(body):
+                    seq = int.from_bytes(body[seq_off:seq_off + 8], "little")
+                    epoch = int.from_bytes(body[seq_off + 8:seq_off + 16],
+                                           "little")
+                    if epoch == cache[1]:
+                        payload = bytes(body[seq_off + 16:])
+                        msg = {"channel": cache[3], "pattern": None,
+                               "seq": seq, "epoch": epoch,
+                               "message": payload.decode()
+                               if self.decode else payload,
+                               "gap": seq != cache[2] + 1}
+                        self._push_cache = (cache[0], epoch, seq, cache[3],
+                                            cache[4])
+                        if msg["gap"] and self.on_gap:
+                            self.on_gap(msg)
+                        if cache[4]:
+                            for h in cache[4]:
+                                h(msg)
+                        elif self.on_push:
+                            self.on_push(msg)
+                        return msg
+        msg = parse_push_body(body, self.decode)
         seen_key = (msg["epoch"], msg["channel"])
         prev = self._seq_seen.get(seen_key)
         msg["gap"] = prev is not None and msg["seq"] != prev + 1
@@ -816,13 +999,20 @@ class _Base:
         if msg["gap"] and self.on_gap:
             self.on_gap(msg)
         delivered = False
-        for h in list(self._subs.get(msg["channel"], ())):
+        handlers = self._subs.get(msg["channel"], ())
+        for h in list(handlers):
             h(msg)
             delivered = True
         if msg["pattern"]:
             for h in list(self._subs.get("p:" + msg["pattern"], ())):
                 h(msg)
                 delivered = True
+        else:
+            if cache is not None:
+                self._seq_seen[(cache[1], cache[3])] = cache[2]
+            self._push_cache = (msg["channel"].encode(), msg["epoch"],
+                                msg["seq"], msg["channel"],
+                                tuple(handlers))
         if not delivered and self.on_push:
             self.on_push(msg)
         return msg
@@ -831,89 +1021,98 @@ class _Base:
         self._next_id = (self._next_id + 1) & 0xFFFFFFFF or 1
         return self._next_id
 
-    def _pipeline_payload(self, ops):
+    def _plan(self, ops, batch_opts=None):
+        """Prepared pipeline/batch plan, cached on BatchV2 by version:
+        (payload, slot_indices, expect_codes, quiet_mask, mutation, n)."""
         is_batch = isinstance(ops, BatchV2)
         lst = ops.ops if is_batch else ops
-        if is_batch and ops._cache and ops._cache[0] == ops.version:
-            _, payload, slots, results = ops._cache
-            return lst, payload, slots, list(results)
-        frames = []
-        for d in lst:
-            feature_gate(d, self.hello["features"])
-            frames.append(encode_op(d, self._lim))
-        payload = b"".join(frames)
-        slots, results = [], [None] * len(lst)
-        for i, d in enumerate(lst):
-            if (d.get("opts") or {}).get("quiet"):
-                results[i] = (True, None)
-            else:
-                slots.append((i, _EXPECT.get(d["name"], "any")))
+        cache_attr = "_batch_cache" if batch_opts is not None else "_cache"
         if is_batch:
-            ops._cache = (ops.version, payload, slots, results)
-        return lst, payload, slots, list(results)
-
-    def _batch_frame(self, ops, opts):
-        is_batch = isinstance(ops, BatchV2)
-        lst = ops.ops if is_batch else ops
-        if not self.hello["features"] & FEATURE["BATCH"]:
-            raise BeatV2Error("server", "beat v2: BATCH not negotiated", 5)
-        if len(lst) > (self.hello["max_batch_ops"] or 10000):
-            raise _local(f"batch {len(lst)} > max_batch_ops", 10)
-        if opts.get("idempotency_key") is not None:
-            raise _local("idempotency_key on outer BATCH invalid "
-                         "(per-sub-op only, spec 14)")
-        for d in lst:
-            if d["name"] in ("hello", "quit", "subscribe", "psubscribe",
-                             "unsubscribe", "auth", "batch"):
-                raise _local(f"{d['name']} illegal inside BATCH (spec 9A)")
-        cacheable = is_batch and not any(
-            opts.get(k) for k in ("id", "durability", "deadline_ms",
-                                  "idempotency_key", "trace_id"))
-        if cacheable and ops._batch_cache and \
-                ops._batch_cache[0] == ops.version:
-            _, frame, slots, all_slots = ops._batch_cache
-            return lst, frame, slots, list(all_slots)
+            cached = getattr(ops, cache_attr)
+            if cached and cached[0] == ops.version:
+                return cached[1]
         frames = []
         for d in lst:
             feature_gate(d, self.hello["features"])
+            if batch_opts is not None and d["name"] in (
+                    "hello", "quit", "subscribe", "psubscribe",
+                    "unsubscribe", "auth", "batch"):
+                raise _local(f"{d['name']} illegal inside BATCH (spec 9A)")
             frames.append(encode_op(d, self._lim))
-        ext = build_ext(opts.get("durability"), opts.get("deadline_ms"),
-                        opts.get("idempotency_key"), opts.get("trace_id"))
-        frame = encode_frame(OP["BATCH"], None, b"".join(frames),
-                             corr_id=opts.get("id"), ext=ext, batch=True)
-        slots, all_slots = [], []
+        if batch_opts is not None:
+            ext = build_ext(batch_opts.get("durability"),
+                            batch_opts.get("deadline_ms"),
+                            batch_opts.get("idempotency_key"),
+                            batch_opts.get("trace_id"))
+            payload = encode_frame(OP["BATCH"], None, b"".join(frames),
+                                   corr_id=batch_opts.get("id"), ext=ext,
+                                   batch=True)
+        else:
+            payload = b"".join(frames)
+        n = len(lst)
+        expect = bytearray(n)
+        quiet = bytearray(n)
+        slots = []
+        mutation = False
+        any_quiet = False
         for i, d in enumerate(lst):
-            s = (i, _EXPECT.get(d["name"], "any"),
-                 bool((d.get("opts") or {}).get("quiet")))
-            all_slots.append(s)
-            if not s[2]:
-                slots.append(s)
-        if cacheable:
-            ops._batch_cache = (ops.version, frame, slots, all_slots)
-        return lst, frame, slots, list(all_slots)
+            expect[i] = _EXP[_EXPECT.get(d["name"], "any")]
+            if d["name"] in _WRITE or d["name"] == "publish":
+                mutation = True
+            if (d.get("opts") or {}).get("quiet"):
+                quiet[i] = 1
+                any_quiet = True
+            else:
+                slots.append(i)
+        plan = (payload, tuple(slots), bytes(expect),
+                bytes(quiet) if any_quiet else None, mutation, n)
+        if is_batch and (batch_opts is None or not any(
+                batch_opts.get(k) for k in ("id", "durability",
+                                            "deadline_ms",
+                                            "idempotency_key", "trace_id"))):
+            setattr(ops, cache_attr, (ops.version, plan))
+        return plan
 
-    def _collect_batch(self, frame, slots, results, next_idx):
-        body, off = frame.body, 0
-        while off < len(body):
-            sub = decode_frame(body, off, self.hello["max_frame_body"])
-            if sub is None or sub.consumed == 0:
+    def _collect_batch_lazy(self, body, slots, results, next_idx):
+        """Scan BATCH_REPLY sub-frames by offset into lazy results."""
+        off, end = 0, len(body)
+        max_body = self.hello["max_frame_body"]
+        while off < end:
+            if end - off < 8:
                 raise _proto("BATCH_REPLY sub-frames do not tile body")
-            if sub.type in (REPLY["BATCH_REPLY"], REPLY["PUSH"]):
+            typ, flags = body[off], body[off + 1]
+            if typ in (9, 8):
                 raise _proto("nested BATCH_REPLY/PUSH inside batch")
-            off += sub.consumed
+            if flags & ~0x16:
+                raise _proto(f"reserved reply flag bits set (0x{flags:02x})")
+            body_len = _u32_at(body, off + 4)[0]
+            if body_len > max_body:
+                raise _proto("reply body_len exceeds negotiated cap")
+            total = 8 + (4 if flags & 2 else 0) + body_len
+            if off + total > end:
+                raise _proto("BATCH_REPLY sub-frames do not tile body")
             if next_idx >= len(slots):
                 raise _proto("more batch reply slots than sub-ops")
-            i, expect, _ = slots[next_idx]
+            i = slots[next_idx]
             next_idx += 1
-            if sub.type == REPLY["ERROR"]:
-                results[i] = (False, parse_error_body(sub.body, sub.ext))
+            p = off + 8 + (4 if flags & 2 else 0)
+            ext = None
+            if flags & 0x10:
+                if body_len < 2:
+                    raise _proto("HAS_EXT with body_len < 2")
+                ext_len = body[p] | (body[p + 1] << 8)
+                if ext_len < 2 or ext_len > body_len:
+                    raise _proto("ext_len out of range")
+                ext = parse_ext(body, p, ext_len)
+                p += ext_len
+            if typ == 7:
+                if results._errs is None:
+                    results._errs = [None] * len(results)
+                results._errs[i] = parse_error_body(body[p:off + total], ext)
+                results._types[i] = 7
             else:
-                try:
-                    results[i] = (True, convert(expect, sub, self.decode))
-                except BeatV2Error as e:
-                    results[i] = (False, e)
-        if off != len(body):
-            raise _proto("BATCH_REPLY body does not tile")
+                results._put(i, body, p, off + total - p, typ)
+            off += total
         return next_idx
 
 
@@ -958,7 +1157,7 @@ class ClientV2(_Base):
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
         self._sock = None
-        self._buf = bytearray()
+        self._buf = b""
         self._buf_off = 0
         self._closed = True
         self._ever = False
@@ -983,7 +1182,7 @@ class ClientV2(_Base):
             raw = ctx.wrap_socket(raw, server_hostname=
                                   self._tls["tls_servername"] or self.host)
         self._sock = raw
-        self._buf = bytearray()
+        self._buf = b""
         self._buf_off = 0
         try:
             self._hello_sync()
@@ -1013,7 +1212,7 @@ class ClientV2(_Base):
                 frame = decode_frame(self._buf, 0, MAX_FRAME) \
                     if len(self._buf) >= 8 else None
                 if frame:
-                    del self._buf[:frame.consumed]
+                    self._buf = self._buf[frame.consumed:]
                     break
                 if self._buf and self._buf[0] in (0x2D, 0x2B):
                     raise BeatV2Error("version",
@@ -1097,10 +1296,10 @@ class ClientV2(_Base):
                 if frame:
                     self._buf_off += frame.consumed
                     if self._buf_off == len(self._buf):
-                        self._buf = bytearray()
+                        self._buf = b""
                         self._buf_off = 0
                     elif self._buf_off > 65536:
-                        del self._buf[:self._buf_off]
+                        self._buf = self._buf[self._buf_off:]
                         self._buf_off = 0
                     return frame
             if deadline is not None:
@@ -1135,50 +1334,46 @@ class ClientV2(_Base):
                     "closed", "beat v2: connection closed",
                     execution_state="MAYBE_COMMITTED" if mutation
                     else "NOT_EXECUTED")
-            self._buf += chunk
+            if self._buf_off:
+                self._buf = self._buf[self._buf_off:] + chunk
+                self._buf_off = 0
+            else:
+                self._buf += chunk
 
     def _pump(self, timeout):
         """Read available pushes for up to timeout seconds (subscribe poll)."""
-        if self._buf_off:
-            del self._buf[:self._buf_off]
-            self._buf_off = 0
-        if len(self._buf) >= 8:
-            frame = decode_frame(self._buf, 0, self.hello["max_frame_body"])
-            if frame:
-                del self._buf[:frame.consumed]
-                if frame.type == REPLY["PUSH"]:
-                    self._route_push(frame)
+        buf, off = self._buf, self._buf_off
+        if len(buf) - off < 8:
+            r, _, _ = select.select([self._sock], [], [], timeout)
+            if not r:
                 return
-        r, _, _ = select.select([self._sock], [], [], timeout)
-        if not r:
-            return
-        chunk = self._sock.recv(65536)
-        if not chunk:
-            self._teardown()
-            raise BeatV2Error("closed", "beat v2: connection closed")
-        self._buf += chunk
-        while len(self._buf) >= 8:
-            frame = decode_frame(self._buf, 0, self.hello["max_frame_body"])
-            if not frame:
+            chunk = self._sock.recv(65536)
+            if not chunk:
+                self._teardown()
+                raise BeatV2Error("closed", "beat v2: connection closed")
+            buf = buf[off:] + chunk if off else buf + chunk
+            off = 0
+        mv = memoryview(buf)
+        while len(buf) - off >= 8:
+            body_len = _u32_at(buf, off + 4)[0]
+            total = 8 + (4 if buf[off + 1] & 2 else 0) + body_len
+            if len(buf) - off < total:
                 break
-            del self._buf[:frame.consumed]
-            if frame.type == REPLY["PUSH"]:
-                self._route_push(frame)
+            typ = buf[off]
+            p = off + 8 + (4 if buf[off + 1] & 2 else 0)
+            if buf[off + 1] & 0x10:
+                p += buf[p] | (buf[p + 1] << 8)
+            off += total
+            if typ == 8:  # PUSH
+                self._route_push_body(mv[p:off])
+        self._buf = buf[off:] if off else buf
+        self._buf_off = 0
 
     def _op(self, d):
         self._ensure()
         opts = d.get("opts") or {}
         feature_gate(d, self.hello["features"])
-        frame = None
-        if not opts and d["name"] in ("get", "incr", "set"):
-            h = self._hot.get(d["name"])
-            if h and h[0] == d.get("key") and h[1] == d.get("value"):
-                frame = h[2]
-            else:
-                frame = encode_op(d, self._lim)
-                self._hot[d["name"]] = (d.get("key"), d.get("value"), frame)
-        else:
-            frame = encode_op(d, self._lim)
+        frame = encode_op(d, self._lim)
         mutation = d["name"] in _WRITE or d["name"] == "publish"
         self._send(frame, mutation)
         if opts.get("quiet"):
@@ -1189,72 +1384,226 @@ class ClientV2(_Base):
             deadline = time.monotonic() + t
         while True:
             reply = self._read_frame(mutation, deadline)
-            if reply.type == REPLY["PUSH"]:
+            if reply.type == 8:  # PUSH
                 self._route_push(reply)
                 continue
             break
         self.last_meta = reply.ext
-        if reply.type == REPLY["ERROR"]:
+        if reply.type == 7:  # ERROR
             raise parse_error_body(reply.body, reply.ext)
-        value = convert(_EXPECT.get(d["name"], "any"), reply, self.decode)
+        value = _convert_at(_EXP[_EXPECT.get(d["name"], "any")], reply.type,
+                            reply.body, 0, len(reply.body), self.decode)
         if opts.get("meta"):
             return {"value": value, "ext": reply.ext, "id": reply.id}
         return value
 
+    def _fast_op(self, frame, expect_code, mutation):
+        """Hot sync op: prepared frame, inline reply scan. Falls back to
+        the general frame reader on push/partial/ext/error replies."""
+        sock = self._sock
+        try:
+            sock.sendall(frame)
+        except OSError as e:
+            self._teardown()
+            raise BeatV2Error(
+                "io", f"beat v2: write failed: {e}",
+                execution_state="MAYBE_COMMITTED" if mutation
+                else "NOT_EXECUTED") from e
+        buf, off = self._buf, self._buf_off
+        while True:
+            if len(buf) - off >= 8:
+                typ, flags = buf[off], buf[off + 1]
+                body_len = _u32_at(buf, off + 4)[0]
+                total = 8 + (4 if flags & 2 else 0) + body_len
+                if len(buf) - off >= total:
+                    if flags == 0 and typ <= 6:
+                        self._buf = buf[off + total:] if off + total < len(buf) else b""
+                        self._buf_off = 0
+                        self.last_meta = None
+                        if expect_code == 1:
+                            if typ != 0:
+                                raise _proto(f"expected OK, got type {typ}")
+                            return None
+                        if expect_code == 2:
+                            if typ == 4:
+                                return None
+                            if typ != 1:
+                                raise _proto(
+                                    f"expected VALUE/NULL, got type {typ}")
+                            body = buf[off + 8:off + total]
+                            return body.decode() if self.decode else body
+                        if expect_code == 3:
+                            if typ != 2 or body_len != 8:
+                                raise _proto(
+                                    f"expected INT(8), got type {typ} "
+                                    f"len {body_len}")
+                            return _i64_at(buf, off + 8)[0]
+                        return _convert_at(expect_code, typ, buf, off + 8,
+                                           body_len, self.decode)
+                    break  # general path below
+            try:
+                chunk = sock.recv(65536)
+            except socket.timeout:
+                self._teardown()
+                raise BeatV2Error(
+                    "timeout", "beat v2: operation timed out",
+                    execution_state="MAYBE_COMMITTED" if mutation
+                    else "NOT_EXECUTED")
+            except OSError as e:
+                self._teardown()
+                raise BeatV2Error(
+                    "io", f"beat v2: {e}",
+                    execution_state="MAYBE_COMMITTED" if mutation
+                    else "NOT_EXECUTED") from e
+            if not chunk:
+                self._teardown()
+                raise BeatV2Error(
+                    "closed", "beat v2: connection closed",
+                    execution_state="MAYBE_COMMITTED" if mutation
+                    else "NOT_EXECUTED")
+            buf = buf[off:] + chunk if off else buf + chunk
+            off = 0
+        self._buf, self._buf_off = buf, off
+        while True:
+            reply = self._read_frame(mutation)
+            if reply.type == 8:
+                self._route_push(reply)
+                continue
+            break
+        self.last_meta = reply.ext
+        if reply.type == 7:
+            raise parse_error_body(reply.body, reply.ext)
+        return _convert_at(expect_code, reply.type, reply.body, 0,
+                           len(reply.body), self.decode)
+
     def pipeline(self, ops, timeout=None):
-        """N frames, one write, per-op (ok, value|error) results."""
+        """N frames, one write, lazy per-op (ok, value|error) results."""
         self._ensure()
-        lst, payload, slots, results = self._pipeline_payload(ops)
-        mutation = any(d["name"] in _WRITE for d in lst)
+        payload, slots, expect, quiet, mutation, n = self._plan(ops)
+        results = LazyResults(n, expect, quiet, self.decode)
+        if not slots:
+            self._send(payload, mutation)
+            return results
         self._send(payload, mutation)
         deadline = time.monotonic() + timeout if timeout else None
+        buf, off = self._buf, self._buf_off
+        next_idx = 0
+        max_body = self.hello["max_frame_body"]
         try:
-            for i, expect in slots:
-                while True:
-                    reply = self._read_frame(mutation, deadline)
-                    if reply.type == REPLY["PUSH"]:
-                        self._route_push(reply)
+            while next_idx < len(slots):
+                while len(buf) - off >= 8:
+                    typ, flags = buf[off], buf[off + 1]
+                    body_len = _u32_at(buf, off + 4)[0]
+                    if body_len > max_body:
+                        raise _proto("reply body_len exceeds negotiated cap")
+                    total = 8 + (4 if flags & 2 else 0) + body_len
+                    if len(buf) - off < total:
+                        break
+                    p = off + 8 + (4 if flags & 2 else 0)
+                    ext = None
+                    if flags & 0x10:
+                        if body_len < 2:
+                            raise _proto("HAS_EXT with body_len < 2")
+                        ext_len = buf[p] | (buf[p + 1] << 8)
+                        if ext_len < 2 or ext_len > body_len:
+                            raise _proto("ext_len out of range")
+                        ext = parse_ext(buf, p, ext_len)
+                        p += ext_len
+                    off += total
+                    if typ == 8:  # PUSH interleaved
+                        self._route_push(Frame(typ, flags, None, ext,
+                                               bytes(buf[p:off]), total))
                         continue
+                    if flags & ~0x16:
+                        raise _proto("reserved reply flag bits set")
+                    i = slots[next_idx]
+                    next_idx += 1
+                    if typ == 7:  # ERROR
+                        if results._errs is None:
+                            results._errs = [None] * n
+                        results._errs[i] = parse_error_body(buf[p:off], ext)
+                        results._types[i] = 7
+                    else:
+                        results._put(i, buf, p, off - p, typ)
+                    if next_idx >= len(slots):
+                        break
+                if next_idx >= len(slots):
                     break
-                if reply.type == REPLY["ERROR"]:
-                    results[i] = (False, parse_error_body(reply.body, reply.ext))
-                else:
-                    try:
-                        results[i] = (True, convert(expect, reply, self.decode))
-                    except BeatV2Error as e:
-                        results[i] = (False, e)
+                if deadline is not None:
+                    remain = deadline - time.monotonic()
+                    if remain <= 0:
+                        self._teardown()
+                        raise BeatV2Error(
+                            "timeout", "beat v2: operation timed out",
+                            execution_state="MAYBE_COMMITTED" if mutation
+                            else "NOT_EXECUTED")
+                    self._sock.settimeout(remain)
+                try:
+                    chunk = self._sock.recv(65536)
+                except socket.timeout:
+                    self._teardown()
+                    raise BeatV2Error(
+                        "timeout", "beat v2: operation timed out",
+                        execution_state="MAYBE_COMMITTED" if mutation
+                        else "NOT_EXECUTED")
+                except OSError as e:
+                    self._teardown()
+                    raise BeatV2Error(
+                        "io", f"beat v2: {e}",
+                        execution_state="MAYBE_COMMITTED" if mutation
+                        else "NOT_EXECUTED") from e
+                finally:
+                    if deadline is not None and self._sock:
+                        self._sock.settimeout(self.timeout)
+                if not chunk:
+                    self._teardown()
+                    raise BeatV2Error(
+                        "closed", "beat v2: connection closed",
+                        execution_state="MAYBE_COMMITTED" if mutation
+                        else "NOT_EXECUTED")
+                buf = buf[off:] + chunk if off else buf + chunk
+                off = 0
         except BeatV2Error as e:
-            for i, _ in slots:
-                if results[i] is None:
-                    results[i] = (False, e)
+            self._buf = buf[off:] if off else buf
+            self._buf_off = 0
+            results._fail_all(e)
+            return results
+        self._buf = buf[off:] if off < len(buf) else b""
+        self._buf_off = 0
         return results
 
     def batch(self, ops, **opts):
         """BATCH envelope (9A): one frame, one WAL barrier, NOT atomic."""
         self._ensure()
-        lst, frame, slots, all_slots = self._batch_frame(ops, opts)
-        results = [None] * len(lst)
-        for i, _, quiet in all_slots:
-            if quiet:
-                results[i] = (True, None)
-        mutation = any(d["name"] in _WRITE for d in lst)
-        self._send(frame, mutation)
+        if not self.hello["features"] & FEATURE["BATCH"]:
+            raise BeatV2Error("server", "beat v2: BATCH not negotiated", 5)
+        lst = ops.ops if isinstance(ops, BatchV2) else ops
+        if len(lst) > (self.hello["max_batch_ops"] or 10000):
+            raise _local(f"batch {len(lst)} > max_batch_ops", 10)
+        if opts.get("idempotency_key") is not None:
+            raise _local("idempotency_key on outer BATCH invalid "
+                         "(per-sub-op only, spec 14)")
+        payload, slots, expect, quiet, mutation, n = self._plan(ops, opts)
+        results = LazyResults(n, expect, quiet, self.decode)
+        self._send(payload, mutation)
         next_idx = 0
         while True:
             reply = self._read_frame(mutation)
-            if reply.type == REPLY["PUSH"]:
+            if reply.type == 8:
                 self._route_push(reply)
                 continue
-            if reply.type == REPLY["ERROR"]:
+            if reply.type == 7:
                 raise parse_error_body(reply.body, reply.ext)
-            if reply.type != REPLY["BATCH_REPLY"]:
+            if reply.type != 9:  # BATCH_REPLY
                 raise _proto(f"expected BATCH_REPLY, got type {reply.type}")
             self.last_meta = reply.ext
-            next_idx = self._collect_batch(reply, slots, results, next_idx)
+            next_idx = self._collect_batch_lazy(reply.body, slots, results,
+                                                next_idx)
             if not reply.flags & FLAG["MORE"]:
                 break
         if next_idx != len(slots):
-            raise _proto(f"batch reply slots {next_idx} != sub-ops {len(slots)}")
+            raise _proto(f"batch reply slots {next_idx} != sub-ops "
+                         f"{len(slots)}")
         if opts.get("meta"):
             return {"value": results, "ext": self.last_meta}
         return results
@@ -1264,6 +1613,13 @@ class ClientV2(_Base):
         return self._op({"name": "ping", "payload": payload, "opts": opts})
 
     def get(self, key, **opts):
+        if not opts and not self._closed:
+            k, frame = self._hot_get
+            if frame is not None and k == key:
+                return self._fast_op(frame, 2, False)
+            frame = encode_op({"name": "get", "key": key}, self._lim)
+            self._hot_get = (key, frame)
+            return self._fast_op(frame, 2, False)
         return self._op({"name": "get", "key": key, "opts": opts})
 
     def get_string(self, key, **opts):
@@ -1271,12 +1627,34 @@ class ClientV2(_Base):
         return None if v is None else v.decode()
 
     def set(self, key, value, **opts):
+        if not opts and not self._closed:
+            k, v, frame = self._hot_set
+            if frame is not None and k == key and v == value:
+                return self._fast_op(frame, 1, True)
+            frame = encode_op({"name": "set", "key": key, "value": value},
+                              self._lim)
+            self._hot_set = (key, value, frame)
+            return self._fast_op(frame, 1, True)
         return self._op({"name": "set", "key": key, "value": value, "opts": opts})
 
     def delete(self, key, **opts):
+        if not opts and not self._closed:
+            k, frame = self._hot_del
+            if frame is not None and k == key:
+                return self._fast_op(frame, 3, True)
+            frame = encode_op({"name": "del", "key": key}, self._lim)
+            self._hot_del = (key, frame)
+            return self._fast_op(frame, 3, True)
         return self._op({"name": "del", "key": key, "opts": opts})
 
     def incr(self, key, **opts):
+        if not opts and not self._closed:
+            k, frame = self._hot_incr
+            if frame is not None and k == key:
+                return self._fast_op(frame, 3, True)
+            frame = encode_op({"name": "incr", "key": key}, self._lim)
+            self._hot_incr = (key, frame)
+            return self._fast_op(frame, 3, True)
         return self._op({"name": "incr", "key": key, "opts": opts})
 
     def incrby(self, key, delta, **opts):
@@ -1328,6 +1706,14 @@ class ClientV2(_Base):
                          "member": member, "opts": opts})
 
     def publish(self, channel, message, **opts):
+        if not opts and not self._closed:
+            ch, msg, frame = self._hot_pub
+            if frame is not None and ch == channel and msg == message:
+                return self._fast_op(frame, 3, True)
+            frame = encode_op({"name": "publish", "channel": channel,
+                               "message": message}, self._lim)
+            self._hot_pub = (channel, message, frame)
+            return self._fast_op(frame, 3, True)
         return self._op({"name": "publish", "channel": channel,
                          "message": message, "opts": opts})
 
@@ -1387,6 +1773,7 @@ class ClientV2(_Base):
                 on_message(msg)
 
         key = "p:" + channel if pattern else channel
+        self._push_cache = None
         self._subs.setdefault(key, set()).add(handler)
         try:
             if pattern:
@@ -1405,6 +1792,7 @@ class ClientV2(_Base):
 
     def _unsubscribe_local(self, channel, pattern):
         key = "p:" + channel if pattern else channel
+        self._push_cache = None
         self._subs.pop(key, None)
         if not self._closed:
             try:
@@ -1415,6 +1803,7 @@ class ClientV2(_Base):
 
     def unsubscribe(self, channel=None):
         if channel:
+            self._push_cache = None
             self._subs.pop(channel, None)
         else:
             self._subs.clear()
@@ -1487,15 +1876,21 @@ for _m in ("ping", "get", "get_string", "set", "delete", "incr", "incrby",
 
 # ------------------------------------------------------------ async client
 class _Entry:
-    __slots__ = ("frame", "fut", "expect", "mutation", "quiet", "bulk",
-                 "batch", "meta", "timer", "written")
+    __slots__ = ("frame", "fut", "expect", "mutation", "quiet", "lazy",
+                 "slots", "next", "batch", "meta", "timer", "written")
 
-    def __init__(self, frame, fut, expect, mutation, quiet=False, bulk=None,
-                 batch=None, meta=False):
+    def __init__(self, frame, fut, expect, mutation, quiet=False, lazy=None,
+                 slots=None, batch=False, meta=False):
         self.frame, self.fut, self.expect = frame, fut, expect
         self.mutation, self.quiet = mutation, quiet
-        self.bulk, self.batch, self.meta = bulk, batch, meta
+        self.lazy, self.slots, self.next = lazy, slots, 0
+        self.batch, self.meta = batch, meta
         self.timer, self.written = None, False
+
+
+async def _await_then(fut, value):
+    await fut
+    return value
 
 
 class AsyncClientV2(_Base):
@@ -1512,7 +1907,8 @@ class AsyncClientV2(_Base):
         self._closed = True
         self._ever = False
         self._read_task = None
-        self._buf = bytearray()
+        self._buf = b""
+        self._peak = 0
 
     @property
     def closed(self):
@@ -1539,7 +1935,7 @@ class AsyncClientV2(_Base):
         sock = self._writer.get_extra_info("socket")
         if sock:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self._buf = bytearray()
+        self._buf = b""
         self._pending, self._head, self._outbox = [], 0, []
         try:
             await self._hello_async()
@@ -1568,7 +1964,7 @@ class AsyncClientV2(_Base):
             if len(self._buf) >= 8:
                 frame = decode_frame(self._buf, 0, MAX_FRAME)
                 if frame:
-                    del self._buf[:frame.consumed]
+                    self._buf = self._buf[frame.consumed:]
                     break
             if self._buf and self._buf[0] in (0x2D, 0x2B):
                 raise BeatV2Error("version",
@@ -1639,12 +2035,10 @@ class AsyncClientV2(_Base):
         state = "MAYBE_COMMITTED" if w and en.mutation else "NOT_EXECUTED"
         e = BeatV2Error(err.kind, str(err), err.code, state, err.retryable,
                         err.details)
-        if en.bulk:
-            results, slots = en.bulk["results"], en.bulk["slots"]
-            for i, _ in slots:
-                if results[i] is None:
-                    results[i] = (False, e)
-            en.fut.set_result(results)
+        if en.lazy is not None:
+            en.lazy._fail_all(e)
+            en.fut.set_result({"value": en.lazy, "ext": None}
+                              if en.meta else en.lazy)
         else:
             en.fut.set_exception(e)
 
@@ -1652,8 +2046,8 @@ class AsyncClientV2(_Base):
         try:
             while True:
                 if self._buf:
-                    chunk = bytes(self._buf)
-                    self._buf = bytearray()
+                    chunk = self._buf
+                    self._buf = b""
                 else:
                     chunk = await self._reader.read(65536)
                     if not chunk:
@@ -1668,61 +2062,105 @@ class AsyncClientV2(_Base):
             self._teardown(BeatV2Error("io", f"beat v2: {e}"))
 
     def _on_data(self, chunk):
-        buf = bytes(self._buf) + chunk if self._buf else chunk
-        self._buf = bytearray()
-        off = 0
-        while off < len(buf):
-            frame = decode_frame(buf, off, self.hello["max_frame_body"])
+        buf = self._buf + chunk if self._buf else chunk
+        self._buf = b""
+        off, end = 0, len(buf)
+        decode = self.decode
+        max_body = self.hello["max_frame_body"]
+        while end - off >= 8:
+            typ, flags = buf[off], buf[off + 1]
+            body_len = _u32_at(buf, off + 4)[0]
+            if body_len > max_body:
+                raise _proto("reply body_len exceeds negotiated cap")
+            total = 8 + (4 if flags & 2 else 0) + body_len
+            if end - off < total:
+                break
+            if flags == 0 and typ <= 6:
+                # Plain reply fast lane.
+                body_off = off + 8
+                off += total
+                if self._head >= len(self._pending):
+                    raise _proto("reply with no pending request")
+                en = self._pending[self._head]
+                if en.lazy is not None and not en.batch:
+                    en.lazy._put(en.slots[en.next], buf, body_off, body_len,
+                                 typ)
+                    en.next += 1
+                    if en.next == len(en.slots):
+                        self._head += 1
+                        if en.timer:
+                            en.timer.cancel()
+                        if not en.fut.done():
+                            en.fut.set_result(en.lazy)
+                    continue
+                if en.lazy is None and not en.meta:
+                    self._head += 1
+                    if en.timer:
+                        en.timer.cancel()
+                    self.last_meta = None
+                    if not en.fut.done():
+                        try:
+                            en.fut.set_result(_convert_at(
+                                en.expect, typ, buf, body_off, body_len,
+                                decode))
+                        except BeatV2Error as e:
+                            en.fut.set_exception(e)
+                            raise
+                    continue
+                off -= total  # meta/batch entry: general path below
+            frame = decode_frame(buf, off, max_body)
             if frame is None:
                 break
             off += frame.consumed
-            if frame.type == REPLY["PUSH"]:
+            if frame.type == 8:  # PUSH
                 self._route_push(frame)
                 continue
             if self._head >= len(self._pending):
                 raise _proto("reply with no pending request")
             en = self._pending[self._head]
-            if en.batch is not None:
-                if frame.type != REPLY["BATCH_REPLY"]:
-                    if frame.type == REPLY["ERROR"]:
+            if en.batch:
+                if frame.type != 9:  # BATCH_REPLY
+                    if frame.type == 7:
                         self._head += 1
-                        self._fail(en, parse_error_body(frame.body, frame.ext))
+                        self._fail(en, parse_error_body(frame.body,
+                                                        frame.ext))
                         continue
                     raise _proto("expected BATCH_REPLY")
-                en.batch["next"] = self._collect_batch(
-                    frame, en.batch["slots"], en.batch["results"],
-                    en.batch["next"])
+                en.next = self._collect_batch_lazy(frame.body, en.slots,
+                                                   en.lazy, en.next)
                 self.last_meta = frame.ext
                 if not frame.flags & FLAG["MORE"]:
                     self._head += 1
                     if en.timer:
                         en.timer.cancel()
                     if not en.fut.done():
-                        en.fut.set_result(
-                            {"value": en.batch["results"], "ext": frame.ext}
-                            if en.meta else en.batch["results"])
+                        if en.next != len(en.slots):
+                            en.fut.set_exception(_proto(
+                                "batch reply slots != sub-ops"))
+                        else:
+                            en.fut.set_result(
+                                {"value": en.lazy, "ext": frame.ext}
+                                if en.meta else en.lazy)
                 continue
-            if en.bulk is not None:
-                slots = en.bulk["slots"]
-                if en.bulk["next"] >= len(slots):
+            if en.lazy is not None:
+                if en.next >= len(en.slots):
                     raise _proto("more pipeline replies than requests")
-                i, expect = slots[en.bulk["next"]]
-                en.bulk["next"] += 1
-                if frame.type == REPLY["ERROR"]:
-                    en.bulk["results"][i] = (
-                        False, parse_error_body(frame.body, frame.ext))
+                i = en.slots[en.next]
+                en.next += 1
+                if frame.type == 7:
+                    if en.lazy._errs is None:
+                        en.lazy._errs = [None] * len(en.lazy)
+                    en.lazy._errs[i] = parse_error_body(frame.body, frame.ext)
+                    en.lazy._types[i] = 7
                 else:
-                    try:
-                        en.bulk["results"][i] = (
-                            True, convert(expect, frame, self.decode))
-                    except BeatV2Error as e:
-                        en.bulk["results"][i] = (False, e)
-                if en.bulk["next"] == len(slots):
+                    en.lazy._put(i, frame.body, 0, len(frame.body),
+                                 frame.type)
+                if en.next == len(en.slots):
                     self._head += 1
                     if en.timer:
                         en.timer.cancel()
                     if not en.fut.done():
-                        en.fut.set_result(en.bulk["results"])
+                        en.fut.set_result(en.lazy)
                 continue
             self._head += 1
             if en.timer:
@@ -1730,19 +2168,20 @@ class AsyncClientV2(_Base):
             self.last_meta = frame.ext
             if en.fut.done():
                 continue
-            if frame.type == REPLY["ERROR"]:
+            if frame.type == 7:
                 en.fut.set_exception(parse_error_body(frame.body, frame.ext))
             else:
                 try:
-                    v = convert(en.expect, frame, self.decode)
+                    v = _convert_at(en.expect, frame.type, frame.body, 0,
+                                    len(frame.body), decode)
                     en.fut.set_result(
                         {"value": v, "ext": frame.ext, "id": frame.id}
                         if en.meta else v)
                 except BeatV2Error as e:
                     en.fut.set_exception(e)
                     raise
-        if off < len(buf):
-            self._buf = bytearray(buf[off:])
+        if off < end:
+            self._buf = buf[off:]
         if self._head > 1024 and self._head * 2 >= len(self._pending):
             self._pending = self._pending[self._head:]
             self._head = 0
@@ -1754,7 +2193,11 @@ class AsyncClientV2(_Base):
             return
         idle = not self._outbox and self._head == len(self._pending)
         self._outbox.append(en)
-        if idle:
+        total = len(self._pending) - self._head + len(self._outbox)
+        if total > self._peak:
+            self._peak = total
+        # Coalesce same-tick writes only under real concurrency.
+        if idle or self._peak < 16:
             self._flush()
         elif not self._flush_queued:
             self._flush_queued = True
@@ -1778,6 +2221,9 @@ class AsyncClientV2(_Base):
         for e in entries:
             if e.quiet and not e.fut.done():
                 e.fut.set_result(None)
+        inflight = len(self._pending) - self._head
+        if inflight < 16:
+            self._peak = inflight
 
     async def _ensure(self):
         if not self._closed:
@@ -1787,24 +2233,32 @@ class AsyncClientV2(_Base):
             return
         raise BeatV2Error("closed", "beat v2: client is closed")
 
+    def _enqueue_fast(self, frame, expect_code, mutation):
+        fut = asyncio.get_running_loop().create_future()
+        en = _Entry(frame, fut, expect_code, mutation)
+        if self.timeout:
+            en.timer = asyncio.get_running_loop().call_later(
+                self.timeout, self._on_timeout, en, self.timeout)
+        if not self._outbox and self._peak < 16 and not self._closed:
+            en.written = True
+            self._pending.append(en)
+            total = len(self._pending) - self._head
+            if total > self._peak:
+                self._peak = total
+            self._writer.write(frame)
+            return fut
+        self._push_out(en)
+        return fut
+
     def _enqueue(self, d):
         opts = d.get("opts") or {}
         if opts or d["name"] in ("hset", "hget", "hdel", "hgetall", "hlen",
                                  "hincrby", "mget", "mset", "auth"):
             feature_gate(d, self.hello["features"])
-        frame = None
-        if not opts and d["name"] in ("get", "incr", "set"):
-            h = self._hot.get(d["name"])
-            if h and h[0] == d.get("key") and h[1] == d.get("value"):
-                frame = h[2]
-            else:
-                frame = encode_op(d, self._lim)
-                self._hot[d["name"]] = (d.get("key"), d.get("value"), frame)
-        else:
-            frame = encode_op(d, self._lim)
+        frame = encode_op(d, self._lim)
         loop = asyncio.get_running_loop()
         fut = loop.create_future()
-        en = _Entry(frame, fut, _EXPECT.get(d["name"], "any"),
+        en = _Entry(frame, fut, _EXP[_EXPECT.get(d["name"], "any")],
                     d["name"] in _WRITE or d["name"] == "publish",
                     quiet=bool(opts.get("quiet")), meta=bool(opts.get("meta")))
         t = opts.get("timeout", self.timeout)
@@ -1823,68 +2277,95 @@ class AsyncClientV2(_Base):
             await self._ensure()
         return await self._enqueue(d)
 
-    async def pipeline(self, ops, timeout=None):
+    def pipeline(self, ops, timeout=None):
         if self._closed:
-            await self._ensure()
-        lst, payload, slots, results = self._pipeline_payload(ops)
-        if not slots:
-            fut = asyncio.get_running_loop().create_future()
-            en = _Entry(payload, fut, "ok", True, quiet=True)
-            self._push_out(en)
-            await fut
-            return results
+            return self._pipeline_slow(ops, timeout)
+        payload, slots, expect, quiet, mutation, n = self._plan(ops)
+        results = LazyResults(n, expect, quiet, self.decode)
         fut = asyncio.get_running_loop().create_future()
-        en = _Entry(payload, fut, "bulk",
-                    any(d["name"] in _WRITE for d in lst),
-                    bulk={"slots": slots, "results": results, "next": 0})
+        if not slots:
+            en = _Entry(payload, fut, 1, True, quiet=True)
+            self._push_out(en)
+            return _await_then(fut, results)
+        en = _Entry(payload, fut, 0, mutation, lazy=results, slots=slots)
         t = timeout if timeout is not None else self.timeout
         if t:
             en.timer = asyncio.get_running_loop().call_later(
                 t, self._on_timeout, en, t)
         self._push_out(en)
-        return await fut
+        return fut
 
-    async def batch(self, ops, **opts):
+    async def _pipeline_slow(self, ops, timeout):
+        await self._ensure()
+        return await self.pipeline(ops, timeout)
+
+    def batch(self, ops, **opts):
         if self._closed:
-            await self._ensure()
-        lst, frame, slots, all_slots = self._batch_frame(ops, opts)
-        results = [None] * len(lst)
-        for i, _, quiet in all_slots:
-            if quiet:
-                results[i] = (True, None)
+            return self._batch_slow(ops, opts)
+        if not self.hello["features"] & FEATURE["BATCH"]:
+            raise BeatV2Error("server", "beat v2: BATCH not negotiated", 5)
+        lst = ops.ops if isinstance(ops, BatchV2) else ops
+        if len(lst) > (self.hello["max_batch_ops"] or 10000):
+            raise _local(f"batch {len(lst)} > max_batch_ops", 10)
+        if opts.get("idempotency_key") is not None:
+            raise _local("idempotency_key on outer BATCH invalid "
+                         "(per-sub-op only, spec 14)")
+        payload, slots, expect, quiet, mutation, n = self._plan(ops, opts)
+        results = LazyResults(n, expect, quiet, self.decode)
         fut = asyncio.get_running_loop().create_future()
-        en = _Entry(frame, fut, "batch",
-                    any(d["name"] in _WRITE for d in lst),
-                    batch={"slots": slots, "results": results, "next": 0},
-                    meta=bool(opts.get("meta")))
+        en = _Entry(payload, fut, 0, mutation, lazy=results, slots=slots,
+                    batch=True, meta=bool(opts.get("meta")))
         t = opts.get("timeout", self.timeout)
         if t:
             en.timer = asyncio.get_running_loop().call_later(
                 t, self._on_timeout, en, t)
         self._push_out(en)
-        return await fut
+        return fut
+
+    async def _batch_slow(self, ops, opts):
+        await self._ensure()
+        return await self.batch(ops, **opts)
 
     # public ops (async twins of sync) ----------------------------------
     async def ping(self, payload=None, **opts):
         return await self._op({"name": "ping", "payload": payload, "opts": opts})
 
     def get(self, key, **opts):
-        if self._closed:
+        if opts or self._closed:
             return self._op({"name": "get", "key": key, "opts": opts})
-        return self._enqueue({"name": "get", "key": key, "opts": opts})
+        k, frame = self._hot_get
+        if frame is None or k != key:
+            frame = encode_op({"name": "get", "key": key}, self._lim)
+            self._hot_get = (key, frame)
+        return self._enqueue_fast(frame, 2, False)
 
     def set(self, key, value, **opts):
-        if self._closed:
+        if opts or self._closed:
             return self._op({"name": "set", "key": key, "value": value, "opts": opts})
-        return self._enqueue({"name": "set", "key": key, "value": value, "opts": opts})
+        k, v, frame = self._hot_set
+        if frame is None or k != key or v != value:
+            frame = encode_op({"name": "set", "key": key, "value": value},
+                              self._lim)
+            self._hot_set = (key, value, frame)
+        return self._enqueue_fast(frame, 1, True)
 
-    async def delete(self, key, **opts):
-        return await self._op({"name": "del", "key": key, "opts": opts})
+    def delete(self, key, **opts):
+        if opts or self._closed:
+            return self._op({"name": "del", "key": key, "opts": opts})
+        k, frame = self._hot_del
+        if frame is None or k != key:
+            frame = encode_op({"name": "del", "key": key}, self._lim)
+            self._hot_del = (key, frame)
+        return self._enqueue_fast(frame, 3, True)
 
     def incr(self, key, **opts):
-        if self._closed:
+        if opts or self._closed:
             return self._op({"name": "incr", "key": key, "opts": opts})
-        return self._enqueue({"name": "incr", "key": key, "opts": opts})
+        k, frame = self._hot_incr
+        if frame is None or k != key:
+            frame = encode_op({"name": "incr", "key": key}, self._lim)
+            self._hot_incr = (key, frame)
+        return self._enqueue_fast(frame, 3, True)
 
     async def incrby(self, key, delta, **opts):
         return await self._op({"name": "incrby", "key": key, "delta": delta, "opts": opts})
@@ -1927,9 +2408,16 @@ class AsyncClientV2(_Base):
         return await self._op({"name": "setex", "key": key, "ttl_ms": ttl_ms,
                                "value": value, "opts": opts})
 
-    async def publish(self, channel, message, **opts):
-        return await self._op({"name": "publish", "channel": channel,
-                               "message": message, "opts": opts})
+    def publish(self, channel, message, **opts):
+        if opts or self._closed:
+            return self._op({"name": "publish", "channel": channel,
+                             "message": message, "opts": opts})
+        ch, msg, frame = self._hot_pub
+        if frame is None or ch != channel or msg != message:
+            frame = encode_op({"name": "publish", "channel": channel,
+                               "message": message}, self._lim)
+            self._hot_pub = (channel, message, frame)
+        return self._enqueue_fast(frame, 3, True)
 
     async def channels(self, pattern=None, **opts):
         return await self._op({"name": "channels", "pattern": pattern, "opts": opts})
@@ -1975,6 +2463,7 @@ class AsyncClientV2(_Base):
                 on_message(msg)
 
         key = "p:" + channel if pattern else channel
+        self._push_cache = None
         self._subs.setdefault(key, set()).add(handler)
         try:
             if pattern:
@@ -1994,6 +2483,7 @@ class AsyncClientV2(_Base):
                 return await queue.get()
 
             async def close(self):
+                client._push_cache = None
                 client._subs.pop(key, None)
                 if not client.closed:
                     await client._op({"name": "unsubscribe",
@@ -2003,6 +2493,7 @@ class AsyncClientV2(_Base):
 
     async def unsubscribe(self, channel=None):
         if channel:
+            self._push_cache = None
             self._subs.pop(channel, None)
         else:
             self._subs.clear()
@@ -2013,6 +2504,7 @@ class AsyncPoolV2:
     def __init__(self, size=8, **kw):
         self.size, self._kw = size, kw
         self._clients = []
+        self._rr = 0
 
     @classmethod
     async def create(cls, size=8, **kw):
@@ -2046,16 +2538,52 @@ class AsyncPoolV2:
                 best = c
         return best
 
+    def _pick(self):
+        cs = self._clients
+        for _ in range(len(cs)):
+            c = cs[self._rr % len(cs)]
+            self._rr += 1
+            if not c.closed:
+                return c
+        return self._least_sync()
+
+    # Hot ops round-robin straight to a client (no least-loaded scan).
+    def get(self, key, **kw):
+        cs = self._clients
+        c = cs[self._rr % len(cs)]
+        self._rr += 1
+        if c.closed:
+            c = self._pick()
+        return c.get(key, **kw)
+
+    def set(self, key, value, **kw):
+        return self._pick().set(key, value, **kw)
+
+    def delete(self, key, **kw):
+        return self._pick().delete(key, **kw)
+
+    def incr(self, key, **kw):
+        return self._pick().incr(key, **kw)
+
+    def publish(self, channel, message, **kw):
+        return self._pick().publish(channel, message, **kw)
+
+    def pipeline(self, ops, **kw):
+        return self._pick().pipeline(ops, **kw)
+
+    def batch(self, ops, **kw):
+        return self._pick().batch(ops, **kw)
+
     async def close(self):
         await asyncio.gather(*[c.close() for c in self._clients],
                              return_exceptions=True)
         self._clients = []
 
 
-for _m in ("ping", "get", "set", "delete", "incr", "incrby", "decrby",
+for _m in ("ping", "incrby", "decrby",
            "addset", "delset", "hasset", "card", "members", "expire", "ttl",
-           "setex", "publish", "channels", "stats", "hset", "hget", "hdel",
-           "hgetall", "hlen", "hincrby", "mget", "mset", "pipeline", "batch"):
+           "setex", "channels", "stats", "hset", "hget", "hdel",
+           "hgetall", "hlen", "hincrby", "mget", "mset"):
     setattr(AsyncPoolV2, _m,
             (lambda name: lambda self, *a, **k:
              getattr(self._least_sync(), name)(*a, **k))(_m))
