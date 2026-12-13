@@ -1995,8 +1995,31 @@ pub const EpollServer = struct {
             slot.flags.queued = false;
             if (slot.flags.close_after_send or slot.flags.peer_eof) continue;
             visits += 1;
+            // Adaptive per-connection cap (auto-batching): the
+            // fixed 32 cap forced a deep pipeline through
+            // ceil(depth/32) visits — each paying replyTarget,
+            // v2-state lookup, leftover stash, dirty marking and
+            // a ready-queue round trip — even when only a
+            // handful of connections were ready and fairness was
+            // not at stake. Scale the cap by the ready queue:
+            // round budget spread over queued connections,
+            // clamped to [32, 1024]. At >=1024 queued the cap is
+            // the old 32 (200k-connection fairness unchanged);
+            // at <=32 queued a pipeline1000 completes in one
+            // visit. Executor (VM) mode keeps the fixed cap:
+            // guest commands are far costlier per unit and its
+            // round budgets are latency-shaped, not throughput.
+            const queue_len = self.ready_tail - self.ready_head + 1;
+            const adaptive_cap: usize = if (self.executor != null)
+                max_commands_per_conn_round
+            else
+                std.math.clamp(
+                    self.round_command_budget / @max(queue_len, 1),
+                    max_commands_per_conn_round,
+                    1024,
+                );
             const cap = @min(
-                max_commands_per_conn_round,
+                adaptive_cap,
                 self.round_command_budget - commands,
             );
             commands += self.processConn(id, cap);

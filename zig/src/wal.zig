@@ -249,14 +249,17 @@ const Stripe = struct {
         self.pending_bytes.store(self.pending_bytes_count, .release);
     }
 
-    /// Buffer one record payload given as parts. The record is
-    /// formatted and checksummed into stack storage BEFORE the
-    /// stripe mutex is taken (the checksum-under-mutex was half
-    /// the old serializer); the critical section is one
-    /// capacity check, one contiguous memcpy, and bookkeeping.
-    /// Oversized payloads (only reachable through the generic
-    /// append path, never the kv record forms, whose maximum is
-    /// ~610 bytes) fall back to formatting under the mutex.
+    /// Buffer one record payload given as parts. The checksum
+    /// is computed over the parts in place (position-aware FNV
+    /// lanes, byte-identical to checksumming the concatenation)
+    /// BEFORE the stripe mutex is taken; the critical section
+    /// is one capacity check, one memcpy per part directly into
+    /// the pending buffer, and bookkeeping. The old path first
+    /// copied every part into a stack staging buffer, checksummed
+    /// that, then copied it again into pending — two copies of
+    /// every record on the mutation path. Parts must not alias
+    /// this stripe's pending buffer (no caller does: records
+    /// come from recv buffers, stack, or owned payloads).
     /// Append never writes to the file and never fdatasyncs, at
     /// any buffer size; callers must flushForReplies before
     /// acknowledging the record.
@@ -264,25 +267,7 @@ const Stripe = struct {
         var payload_len: usize = 0;
         for (parts) |part| payload_len += part.len;
         const record_len = payload_len + 18; // ' ' + 16 hex + '\n'
-
-        var stack_buf: [1152]u8 = undefined;
-        if (record_len <= stack_buf.len) {
-            var dest: [*]u8 = &stack_buf;
-            for (parts) |part| {
-                @memcpy(dest[0..part.len], part);
-                dest += part.len;
-            }
-            const sum = Wal.checksumHex(stack_buf[0..payload_len]);
-            dest[0] = ' ';
-            @memcpy(dest[1..17], &sum);
-            dest[17] = '\n';
-            self.mutex.lock();
-            defer self.mutex.unlock();
-            try self.pending.ensureUnusedCapacity(allocator, record_len);
-            self.pending.appendSliceAssumeCapacity(stack_buf[0..record_len]);
-            self.noteAppendedLocked(record_len);
-            return;
-        }
+        const sum = Wal.checksumHexParts(parts);
 
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -293,7 +278,6 @@ const Stripe = struct {
             @memcpy(dest[0..part.len], part);
             dest += part.len;
         }
-        const sum = Wal.checksumHex(self.pending.items.ptr[start..][0..payload_len]);
         dest[0] = ' ';
         @memcpy(dest[1..17], &sum);
         dest[17] = '\n';
@@ -650,6 +634,43 @@ pub const Wal = struct {
         return out;
     }
 
+    /// checksumHex over parts without concatenating them: the
+    /// 4 FNV lanes are selected by global byte position, so a
+    /// part boundary mid-lane-group carries over exactly.
+    /// Byte-identical to checksumHex(concat(parts)) — proven by
+    /// the test at the bottom of this file.
+    fn checksumHexParts(parts: []const []const u8) [16]u8 {
+        var lanes: [4]u64 = @splat(0xcbf29ce484222325);
+        var pos: usize = 0;
+        for (parts) |part| {
+            var i: usize = 0;
+            // Align to a lane-group boundary first.
+            while (i < part.len and (pos + i) % 4 != 0) : (i += 1) {
+                const lane = (pos + i) % 4;
+                lanes[lane] = (lanes[lane] ^ part[i]) *% 0x100000001b3;
+            }
+            while (i + 4 <= part.len) : (i += 4) {
+                lanes[0] = (lanes[0] ^ part[i]) *% 0x100000001b3;
+                lanes[1] = (lanes[1] ^ part[i + 1]) *% 0x100000001b3;
+                lanes[2] = (lanes[2] ^ part[i + 2]) *% 0x100000001b3;
+                lanes[3] = (lanes[3] ^ part[i + 3]) *% 0x100000001b3;
+            }
+            while (i < part.len) : (i += 1) {
+                const lane = (pos + i) % 4;
+                lanes[lane] = (lanes[lane] ^ part[i]) *% 0x100000001b3;
+            }
+            pos += part.len;
+        }
+        const h = lanes[0] ^ lanes[1] ^ lanes[2] ^ lanes[3];
+        var out: [16]u8 = undefined;
+        inline for (0..8) |i| {
+            const byte: u8 = @truncate(h >> (56 - 8 * i));
+            out[i * 2] = hex_pairs[byte][0];
+            out[i * 2 + 1] = hex_pairs[byte][1];
+        }
+        return out;
+    }
+
     /// Format a signed decimal into `buf`, returning the slice
     /// used. Manual formatting keeps std.fmt off the mutation
     /// hot path. Two-digit table: one division per digit pair
@@ -777,8 +798,15 @@ pub const Wal = struct {
         var payload_len: usize = 0;
         for (parts) |part| payload_len += part.len;
         std.debug.assert(payload_len <= max_binary_payload);
+        // Manual header: std.fmt.bufPrint per binary record was
+        // measurable formatting overhead on every v2 write.
         var header_buf: [24]u8 = undefined;
-        const header = std.fmt.bufPrint(&header_buf, "B2 {d} ", .{payload_len}) catch unreachable;
+        header_buf[0] = 'B';
+        header_buf[1] = '2';
+        header_buf[2] = ' ';
+        const digits = formatI64(header_buf[3..], @intCast(payload_len));
+        header_buf[3 + digits.len] = ' ';
+        const header = header_buf[0 .. 4 + digits.len];
         var combined: [17][]const u8 = undefined;
         combined[0] = header;
         for (parts, 0..) |part, i| combined[i + 1] = part;
@@ -1674,4 +1702,22 @@ test "wal: pendingBytes tracks append/flush; flushAndSync is the L3 barrier" {
     try wal.flushAndSync();
     try testing.expect(!wal.hasUnsynced());
     try testing.expectEqual(@as(u64, 0), wal.syncErrors());
+}
+
+test "wal: checksumHexParts equals checksumHex of concatenation at every split" {
+    var buf: [257]u8 = undefined;
+    for (&buf, 0..) |*b, i| b.* = @truncate(i * 37 + 11);
+    for (0..buf.len) |len| {
+        const whole = Wal.checksumHex(buf[0..len]);
+        // Every two-part split, plus empty parts at both ends.
+        for (0..len + 1) |split| {
+            const parts = [_][]const u8{ "", buf[0..split], buf[split..len], "" };
+            try testing.expectEqualSlices(u8, &whole, &Wal.checksumHexParts(&parts));
+        }
+        // Three-part splits at lane-misaligning offsets.
+        if (len >= 3) {
+            const parts = [_][]const u8{ buf[0..1], buf[1..2], buf[2..len] };
+            try testing.expectEqualSlices(u8, &whole, &Wal.checksumHexParts(&parts));
+        }
+    }
 }

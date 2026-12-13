@@ -689,12 +689,27 @@ fn appendReplyHeader(
     if (id != null) flags |= flag_has_id;
     if (ext_tlv_len > 0) flags |= flag_has_ext;
     const ext_block_len: u32 = if (ext_tlv_len > 0) @intCast(2 + ext_tlv_len) else 0;
-    try out.append(allocator, @backingInt(rtype));
-    try out.append(allocator, flags);
-    try appendInt(out, allocator, u16, 0);
-    try appendInt(out, allocator, u32, body_len + ext_block_len);
-    if (id) |value| try appendInt(out, allocator, u32, value);
-    if (ext_tlv_len > 0) try appendInt(out, allocator, u16, @intCast(ext_block_len));
+    // One capacity reservation + assume-capacity writes: the old
+    // per-field checked appends paid a capacity branch (and error
+    // union) five times per reply frame on the deep-pipeline path.
+    const total = header_len + @as(usize, if (id != null) 4 else 0) +
+        @as(usize, if (ext_tlv_len > 0) 2 else 0);
+    try out.ensureUnusedCapacity(allocator, total);
+    var hdr: [14]u8 = undefined;
+    hdr[0] = @backingInt(rtype);
+    hdr[1] = flags;
+    std.mem.writeInt(u16, hdr[2..4], 0, .little);
+    std.mem.writeInt(u32, hdr[4..8], body_len + ext_block_len, .little);
+    var pos: usize = header_len;
+    if (id) |value| {
+        std.mem.writeInt(u32, hdr[pos..][0..4], value, .little);
+        pos += 4;
+    }
+    if (ext_tlv_len > 0) {
+        std.mem.writeInt(u16, hdr[pos..][0..2], @intCast(ext_block_len), .little);
+        pos += 2;
+    }
+    out.appendSliceAssumeCapacity(hdr[0..pos]);
 }
 
 fn appendReply(
@@ -705,9 +720,15 @@ fn appendReply(
     ext_tlvs: []const u8,
     body: []const u8,
 ) !void {
+    // Reserve header+ext+body once; the appends below are then
+    // infallible (appendReplyHeader's own reservation is a no-op
+    // capacity check against the space already held).
+    const header_total = header_len + @as(usize, if (id != null) 4 else 0) +
+        @as(usize, if (ext_tlvs.len > 0) 2 else 0);
+    try out.ensureUnusedCapacity(allocator, header_total + ext_tlvs.len + body.len);
     try appendReplyHeader(out, allocator, rtype, 0, id, ext_tlvs.len, @intCast(body.len));
-    if (ext_tlvs.len > 0) try out.appendSlice(allocator, ext_tlvs);
-    try out.appendSlice(allocator, body);
+    if (ext_tlvs.len > 0) out.appendSliceAssumeCapacity(ext_tlvs);
+    out.appendSliceAssumeCapacity(body);
 }
 
 fn appendTlv(list: *std.ArrayList(u8), allocator: Allocator, tlv_type: u8, value: []const u8) !void {
@@ -899,6 +920,27 @@ pub const Conn = struct {
     /// This connection's reactor stats shard (worker id on the
     /// epoll/io_uring paths; conn_id spread elsewhere).
     stat_shard: usize = 0,
+    /// Ops executed since the last stats flush. Per-frame atomic
+    /// fetchAdd on the reactor shard was a locked RMW per frame
+    /// on the deep-pipeline path; frames now count plainly here
+    /// and flush once per feed (and before STATS reads the
+    /// total, so ops_total stays exact for the asking conn).
+    ops_pending: u64 = 0,
+    /// Writes remaining before the next WAL admission check
+    /// (applyWrite). Checking walPendingRecords() summed four
+    /// stripe atomics — each on a cache line other reactors
+    /// write per append — for every write frame. The cap is
+    /// 4M records; sampling every 256th write per connection
+    /// bounds overshoot to 255 records per active writer while
+    /// removing the cross-core loads from the fast path. Zero
+    /// means check on the next write (first write always does).
+    wal_check_countdown: u32 = 0,
+
+    fn flushOps(self: *Conn) void {
+        if (self.ops_pending == 0) return;
+        _ = self.server.stats[self.stat_shard].ops.fetchAdd(self.ops_pending, .monotonic);
+        self.ops_pending = 0;
+    }
 
     pub fn init(allocator: Allocator, server: *Server, is_tls: bool, sink_factory: ?SinkFactory) !*Conn {
         return initWithShard(allocator, server, is_tls, sink_factory, null);
@@ -1002,8 +1044,10 @@ pub const Conn = struct {
     /// this call (epoll's per-connection round budget). The
     /// remainder stays unconsumed; the transport re-feeds it.
     pub fn feedLimited(self: *Conn, data: []const u8, out: *std.ArrayList(u8), receipt_ms: i64, frame_cap: usize) !FeedResult {
+        defer self.flushOps();
         var result = FeedResult{};
         var pos: usize = 0;
+        const out_start = out.items.len;
         while (pos < data.len and result.frames < frame_cap) {
             const rest = data[pos..];
             if (rest.len < header_len) break;
@@ -1041,6 +1085,15 @@ pub const Conn = struct {
                 result.consumed = data.len;
                 return result;
             }
+            // Reply-growth bound: with adaptive per-connection
+            // caps up to 1024 frames, a pipeline of large-value
+            // GETs could otherwise grow the reply slab by
+            // megabytes inside one feed before the transport's
+            // backpressure check runs. Stop at 64 KiB of new
+            // replies (one frame may overshoot); the remainder
+            // stays unconsumed and the transport re-feeds it
+            // after sending. Small-op pipelines never hit this.
+            if (out.items.len - out_start >= 64 * 1024) break;
         }
         result.consumed = pos;
         return result;
@@ -1168,7 +1221,7 @@ pub const Conn = struct {
 
     fn executeFrame(self: *Conn, bytes: []const u8, out: *std.ArrayList(u8), receipt_ms: i64, ctx: ExecCtx) anyerror!Outcome {
         const allocator = self.allocator;
-        _ = self.server.stats[self.stat_shard].ops.fetchAdd(1, .monotonic);
+        self.ops_pending += 1;
         const opcode: Op = @fromBackingInt(@intCast(bytes[0]));
         const flags = bytes[1];
         const key_len = readInt(u16, bytes[2..]);
@@ -1285,12 +1338,17 @@ pub const Conn = struct {
             return self.failGate(out, frame, .malformed, .not_executed, false, "extension illegal for this opcode");
 
         // Deadline: expired while queued = NOT_EXECUTED drop.
-        const now_ms = sys.milliNow();
+        // The clock is read only when a deadline actually
+        // applies: the unconditional clock_gettime per frame
+        // was pure overhead for the common no-extension frame.
         var deadline_remaining: ?i64 = null;
-        if (frame.ext.deadline_ms) |ms| deadline_remaining = @as(i64, ms) - (now_ms - receipt_ms);
-        if (ctx.outer_deadline_ms) |outer| {
-            const remaining = outer - (now_ms - receipt_ms);
-            deadline_remaining = if (deadline_remaining) |own| @min(own, remaining) else remaining;
+        if (frame.ext.deadline_ms != null or ctx.outer_deadline_ms != null) {
+            const now_ms = sys.milliNow();
+            if (frame.ext.deadline_ms) |ms| deadline_remaining = @as(i64, ms) - (now_ms - receipt_ms);
+            if (ctx.outer_deadline_ms) |outer| {
+                const remaining = outer - (now_ms - receipt_ms);
+                deadline_remaining = if (deadline_remaining) |own| @min(own, remaining) else remaining;
+            }
         }
         if (deadline_remaining) |remaining| {
             if (remaining <= 0)
@@ -1420,32 +1478,64 @@ pub const Conn = struct {
         return buf[0..pos];
     }
 
-    fn replyOk(self: *Conn, frame: Frame, out: *std.ArrayList(u8), requested: u8, deduped: bool) !Outcome {
-        if (!frame.quiet) {
-            var ext_buf: [8]u8 = undefined;
-            const ext = self.writeExtTlvs(requested, deduped, &ext_buf);
-            try appendReply(out, self.allocator, .ok, frame.id, ext, &.{});
+    /// Prepared small reply frame: header + optional id + ext
+    /// block + <=8-byte body built in one stack buffer and
+    /// appended with a single appendSlice. OK/INT/BOOL are the
+    /// write/read reply shapes of the deep-pipeline cycle; the
+    /// generic appendReply path paid several checked appends
+    /// for what is at most 30 fixed bytes.
+    fn replySmall(
+        self: *Conn,
+        frame: Frame,
+        out: *std.ArrayList(u8),
+        rtype: ReplyType,
+        body: []const u8,
+        requested: ?u8,
+        deduped: bool,
+    ) !void {
+        var ext_buf: [8]u8 = undefined;
+        const ext = if (requested) |level| self.writeExtTlvs(level, deduped, &ext_buf) else ext_buf[0..0];
+        var buf: [40]u8 = undefined;
+        var flags: u8 = 0;
+        if (frame.id != null) flags |= flag_has_id;
+        if (ext.len > 0) flags |= flag_has_ext;
+        const ext_block_len: usize = if (ext.len > 0) 2 + ext.len else 0;
+        buf[0] = @backingInt(rtype);
+        buf[1] = flags;
+        std.mem.writeInt(u16, buf[2..4], 0, .little);
+        std.mem.writeInt(u32, buf[4..8], @intCast(ext_block_len + body.len), .little);
+        var pos: usize = header_len;
+        if (frame.id) |id| {
+            std.mem.writeInt(u32, buf[pos..][0..4], id, .little);
+            pos += 4;
         }
+        if (ext.len > 0) {
+            std.mem.writeInt(u16, buf[pos..][0..2], @intCast(ext_block_len), .little);
+            pos += 2;
+            @memcpy(buf[pos..][0..ext.len], ext);
+            pos += ext.len;
+        }
+        @memcpy(buf[pos..][0..body.len], body);
+        pos += body.len;
+        try out.appendSlice(self.allocator, buf[0..pos]);
+    }
+
+    fn replyOk(self: *Conn, frame: Frame, out: *std.ArrayList(u8), requested: u8, deduped: bool) !Outcome {
+        if (!frame.quiet) try self.replySmall(frame, out, .ok, &.{}, requested, deduped);
         return .{ .durability = requested, .wrote_wal = true };
     }
 
     fn replyInt(self: *Conn, frame: Frame, out: *std.ArrayList(u8), value: i64, requested: ?u8, deduped: bool) !Outcome {
         if (!frame.quiet) {
-            var ext_buf: [8]u8 = undefined;
-            const ext = if (requested) |level| self.writeExtTlvs(level, deduped, &ext_buf) else ext_buf[0..0];
             var body: [8]u8 = undefined;
             std.mem.writeInt(i64, &body, value, .little);
-            try appendReply(out, self.allocator, .int, frame.id, ext, &body);
+            try self.replySmall(frame, out, .int, &body, requested, deduped);
         }
         return .{ .durability = requested orelse 0, .wrote_wal = requested != null };
     }
 
     fn replyBool(self: *Conn, frame: Frame, out: *std.ArrayList(u8), value: bool, requested: ?u8, deduped: bool) !Outcome {
-        if (!frame.quiet) {
-            var ext_buf: [8]u8 = undefined;
-            const ext = if (requested) |level| self.writeExtTlvs(level, deduped, &ext_buf) else ext_buf[0..0];
-            try appendReply(out, self.allocator, .boolean, frame.id, ext, &.{if (value) 1 else 0});
-        }
+        if (!frame.quiet) try self.replySmall(frame, out, .boolean, &.{if (value) 1 else 0}, requested, deduped);
         return .{ .durability = requested orelse 0, .wrote_wal = requested != null };
     }
 
@@ -1520,9 +1610,16 @@ pub const Conn = struct {
         requested: u8,
         err_outcome: *Outcome,
     ) !?kv_mod.Store.BinResult {
-        if (self.store().walPendingRecords() > wal_pending_cap) {
-            err_outcome.* = try self.fail(out, frame, .overloaded, .not_executed, true, "wal queue full");
-            return null;
+        if (self.wal_check_countdown == 0) {
+            if (self.store().walPendingRecords() > wal_pending_cap) {
+                // Stay at zero: the next write re-checks, so
+                // shedding lifts as soon as the WAL drains.
+                err_outcome.* = try self.fail(out, frame, .overloaded, .not_executed, true, "wal queue full");
+                return null;
+            }
+            self.wal_check_countdown = 255;
+        } else {
+            self.wal_check_countdown -= 1;
         }
         const result = self.store().applyBin(op, self.idemRequest(frame, requested)) catch |err| switch (err) {
             error.Overflow => {
@@ -1612,7 +1709,7 @@ pub const Conn = struct {
                 const start = out.items.len;
                 try appendReplyHeader(out, allocator, .value, 0, frame.id, 0, 0);
                 const header_total = header_len + @as(usize, if (frame.id != null) 4 else 0);
-                const found = kv_store.appendValueIntoAlloc(frame.key, out, allocator) catch |err| {
+                const found = kv_store.appendValueIntoHashAlloc(frame.key, kv_mod.Store.keyHash(frame.key), out, allocator) catch |err| {
                     out.shrinkRetainingCapacity(start);
                     return err;
                 };
@@ -1710,7 +1807,10 @@ pub const Conn = struct {
                 const member = memberArg(member_frame) orelse
                     return self.fail(out, frame, .malformed, .not_executed, false, "member must be u16 len + bytes");
                 if (frame.opcode == .hasset) {
-                    return self.replyBool(frame, out, kv_store.hasSet(frame.key, member), null, false);
+                    return self.replyBool(frame, out, blk: {
+                        const h = kv_mod.Store.keyHash(frame.key);
+                        break :blk kv_store.hasSetShard(kv_store.shardForHash(h), frame.key, h, member);
+                    }, null, false);
                 }
                 var err_outcome: Outcome = .{};
                 const op: kv_mod.Store.BinOp = if (frame.opcode == .delset)
@@ -1723,7 +1823,10 @@ pub const Conn = struct {
             .card => {
                 if (try self.checkKey(frame, out)) |o| return o;
                 if (try self.checkNoArgs(frame, out)) |o| return o;
-                return self.replyInt(frame, out, kv_store.card(frame.key), null, false);
+                return self.replyInt(frame, out, blk: {
+                    const h = kv_mod.Store.keyHash(frame.key);
+                    break :blk kv_store.cardShard(kv_store.shardForHash(h), frame.key, h);
+                }, null, false);
             },
             .members => {
                 if (try self.checkKey(frame, out)) |o| return o;
@@ -1746,7 +1849,7 @@ pub const Conn = struct {
             .ttl => {
                 if (try self.checkKey(frame, out)) |o| return o;
                 if (try self.checkNoArgs(frame, out)) |o| return o;
-                return self.replyInt(frame, out, kv_store.ttlMs(frame.key), null, false);
+                return self.replyInt(frame, out, kv_store.ttlMsHash(frame.key, kv_mod.Store.keyHash(frame.key)), null, false);
             },
             .publish => return self.executePublish(frame, out),
             .subscribe, .psubscribe => return self.executeSubscribe(frame, out),
@@ -1851,12 +1954,34 @@ pub const Conn = struct {
                 }
             }
         }
-        // Execute in envelope order; per-op errors are slots, the
-        // batch continues. QUIET sub-ops produce no slot.
-        var slots: std.ArrayList(u8) = .empty;
-        defer slots.deinit(allocator);
-        var slot_starts: std.ArrayList(usize) = .empty;
-        defer slot_starts.deinit(allocator);
+        // Execute in envelope order directly into `out` behind a
+        // placeholder BATCH_REPLY header (write combining: slots
+        // land once, in their final position). The old path built
+        // slots in a heap list, tracked starts in a second heap
+        // list, then copied every slot into `out` — three
+        // allocations and an extra copy per batch, which made
+        // batch1000 slower than pipeline1000 server-side.
+        // Per-op errors are slots, the batch continues. QUIET
+        // sub-ops produce no slot.
+        const cap: usize = self.max_frame_to_client;
+        const want_ext = self.features & feature_durability != 0;
+        // Reserve the durability ext block (2 + 4) up front; it
+        // is only emitted when a sub-op actually wrote WAL, in
+        // which case the placeholder is patched in place. A
+        // read-only batch shifts slots left over the reserve.
+        const ext_reserve: usize = if (want_ext) 6 else 0;
+        const batch_start = out.items.len;
+        try appendReplyHeader(out, allocator, .batch_reply, 0, frame.id, if (want_ext) 4 else 0, 0);
+        if (want_ext) try out.appendSlice(allocator, &.{ 0, 0, 0, 0 });
+        const slots_start = out.items.len;
+        // Slot starts (relative to slots_start) are needed only
+        // if the reply must be repacked under the frame cap;
+        // stack storage covers batches up to 1024 slots with no
+        // allocation, heap only beyond that.
+        var stack_starts: [1024]usize = undefined;
+        var heap_starts: std.ArrayList(usize) = .empty;
+        defer heap_starts.deinit(allocator);
+        var slot_count: usize = 0;
         var outcome = Outcome{ .durability = requested };
         var pos: usize = 0;
         while (pos < subs_bytes.len) {
@@ -1866,73 +1991,103 @@ pub const Conn = struct {
                 @as(usize, if (sub_flags & flag_has_id != 0) 4 else 0) + sub_body_len;
             const sub_bytes = subs_bytes[pos..][0..sub_total];
             pos += sub_total;
-            const before = slots.items.len;
-            const sub_outcome = try self.executeFrame(sub_bytes, &slots, receipt_ms, .{
+            const before = out.items.len;
+            const sub_outcome = try self.executeFrame(sub_bytes, out, receipt_ms, .{
                 .in_batch = true,
                 .outer_durability = frame.ext.durability,
                 .outer_deadline_ms = if (frame.ext.deadline_ms) |ms| @as(i64, ms) else null,
             });
-            if (slots.items.len > before) try slot_starts.append(allocator, before);
+            if (out.items.len > before) {
+                if (slot_count < stack_starts.len) {
+                    stack_starts[slot_count] = before - slots_start;
+                } else {
+                    if (heap_starts.items.len == 0)
+                        try heap_starts.appendSlice(allocator, stack_starts[0..slot_count]);
+                    try heap_starts.append(allocator, before - slots_start);
+                }
+                slot_count += 1;
+            }
             outcome.durability = @max(outcome.durability, sub_outcome.durability);
             outcome.wrote_wal = outcome.wrote_wal or sub_outcome.wrote_wal;
             // A sub-op never closes the connection by itself
             // (QUIT/HELLO are illegal-in-batch slots); framing was
             // pre-validated above.
         }
-        // Pack slots into BATCH_REPLY frames under the negotiated
-        // server->client cap, MORE flag on all but the last. A
-        // single slot larger than the cap is replaced by an ERROR
-        // TOO_LARGE slot (reads/collections only in practice).
-        var ext: std.ArrayList(u8) = .empty;
-        defer ext.deinit(allocator);
-        if (self.features & feature_durability != 0 and outcome.wrote_wal) {
-            try appendTlv(&ext, allocator, 0x41, &.{self.achievedDurability(outcome.durability)});
-        }
-        const cap: usize = self.max_frame_to_client;
-        const ext_block: usize = if (ext.items.len > 0) 2 + ext.items.len else 0;
-        var index: usize = 0;
-        if (slot_starts.items.len == 0) {
-            try appendReplyHeader(out, allocator, .batch_reply, 0, frame.id, ext.items.len, 0);
-            if (ext.items.len > 0) try out.appendSlice(allocator, ext.items);
+        const slots_len = out.items.len - slots_start;
+        const emit_ext = want_ext and outcome.wrote_wal;
+        const ext_block: usize = if (emit_ext) ext_reserve else 0;
+        if (ext_block + slots_len <= cap) {
+            // Common case: one BATCH_REPLY, patch the placeholder.
+            if (want_ext and !emit_ext) {
+                // Drop the reserved ext block: shift slots left.
+                std.mem.copyForwards(u8, out.items[slots_start - ext_reserve ..][0..slots_len], out.items[slots_start..][0..slots_len]);
+                out.shrinkRetainingCapacity(out.items.len - ext_reserve);
+            }
+            const hdr = out.items[batch_start..];
+            hdr[1] = if (frame.id != null) flag_has_id else 0;
+            if (emit_ext) hdr[1] |= flag_has_ext;
+            std.mem.writeInt(u32, hdr[4..8], @intCast(ext_block + slots_len), .little);
+            if (emit_ext) {
+                const ext_pos = header_len + @as(usize, if (frame.id != null) 4 else 0);
+                std.mem.writeInt(u16, hdr[ext_pos..][0..2], 6, .little);
+                hdr[ext_pos + 2] = 0x41;
+                std.mem.writeInt(u16, hdr[ext_pos + 3 ..][0..2], 1, .little);
+                hdr[ext_pos + 5] = self.achievedDurability(outcome.durability);
+            }
             return outcome;
         }
-        while (index < slot_starts.items.len) {
-            // Measure this chunk.
+        // Rare repack: reply exceeds the negotiated frame cap.
+        // Move slots aside and re-emit chunked BATCH_REPLY frames
+        // (MORE on all but last; a single oversized slot becomes
+        // an ERROR TOO_LARGE slot), exactly as before.
+        const slot_starts: []const usize = if (heap_starts.items.len > 0) heap_starts.items else stack_starts[0..slot_count];
+        const slots = try allocator.dupe(u8, out.items[slots_start..]);
+        defer allocator.free(slots);
+        out.shrinkRetainingCapacity(batch_start);
+        var ext_buf: [4]u8 = undefined;
+        var ext: []const u8 = &.{};
+        if (emit_ext) {
+            ext_buf[0] = 0x41;
+            std.mem.writeInt(u16, ext_buf[1..3], 1, .little);
+            ext_buf[3] = self.achievedDurability(outcome.durability);
+            ext = ext_buf[0..4];
+        }
+        var index: usize = 0;
+        while (index < slot_starts.len) {
             var chunk_len: usize = 0;
             var chunk_end = index;
-            while (chunk_end < slot_starts.items.len) {
-                const start = slot_starts.items[chunk_end];
-                const end = if (chunk_end + 1 < slot_starts.items.len)
-                    slot_starts.items[chunk_end + 1]
+            while (chunk_end < slot_starts.len) {
+                const start = slot_starts[chunk_end];
+                const end = if (chunk_end + 1 < slot_starts.len)
+                    slot_starts[chunk_end + 1]
                 else
-                    slots.items.len;
+                    slots.len;
                 const slot_len = end - start;
                 if (chunk_len > 0 and ext_block + chunk_len + slot_len > cap) break;
                 chunk_len += slot_len;
                 chunk_end += 1;
                 if (ext_block + chunk_len > cap) break; // single oversized slot
             }
-            const is_last = chunk_end >= slot_starts.items.len;
+            const is_last = chunk_end >= slot_starts.len;
             const more_flag: u8 = if (is_last) 0 else 1 << 2;
             if (ext_block + chunk_len > cap) {
-                // Replace the oversized slot with ERROR TOO_LARGE.
-                const start = slot_starts.items[index];
+                const start = slot_starts[index];
                 const sub_id: ?u32 = blk: {
-                    const slot_flags = slots.items[start + 1];
-                    if (slot_flags & flag_has_id != 0) break :blk readInt(u32, slots.items[start + 8 ..]);
+                    const slot_flags = slots[start + 1];
+                    if (slot_flags & flag_has_id != 0) break :blk readInt(u32, slots[start + 8 ..]);
                     break :blk null;
                 };
                 var replacement: std.ArrayList(u8) = .empty;
                 defer replacement.deinit(allocator);
                 try self.appendError(&replacement, sub_id, .too_large, .executed_failed, false, "reply too large", null, &.{}, &.{});
-                try appendReplyHeader(out, allocator, .batch_reply, more_flag, frame.id, ext.items.len, @intCast(replacement.items.len));
-                if (ext.items.len > 0) try out.appendSlice(allocator, ext.items);
+                try appendReplyHeader(out, allocator, .batch_reply, more_flag, frame.id, ext.len, @intCast(replacement.items.len));
+                if (ext.len > 0) try out.appendSlice(allocator, ext);
                 try out.appendSlice(allocator, replacement.items);
             } else {
-                const start = slot_starts.items[index];
-                try appendReplyHeader(out, allocator, .batch_reply, more_flag, frame.id, ext.items.len, @intCast(chunk_len));
-                if (ext.items.len > 0) try out.appendSlice(allocator, ext.items);
-                try out.appendSlice(allocator, slots.items[start..][0..chunk_len]);
+                const start = slot_starts[index];
+                try appendReplyHeader(out, allocator, .batch_reply, more_flag, frame.id, ext.len, @intCast(chunk_len));
+                if (ext.len > 0) try out.appendSlice(allocator, ext);
+                try out.appendSlice(allocator, slots[start..][0..chunk_len]);
             }
             index = chunk_end;
         }
@@ -2187,6 +2342,7 @@ pub const Conn = struct {
     }
 
     fn executeStats(self: *Conn, frame: Frame, out: *std.ArrayList(u8)) !Outcome {
+        self.flushOps();
         if (try self.checkNoKey(frame, out)) |o| return o;
         if (try self.checkNoArgs(frame, out)) |o| return o;
         const allocator = self.allocator;
