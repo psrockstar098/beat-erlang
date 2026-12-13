@@ -219,13 +219,8 @@ class Program
         {
             for (int i = 0; i < per; i++)
             {
-                int j = i;
-                pool.WithClient(c =>
-                {
-                    if (j % 2 == 0) c.Get("bench:k");
-                    else c.Set("bench:k", Val);
-                    return 0;
-                });
+                if (i % 2 == 0) pool.Get("bench:k");
+                else pool.Set("bench:k", Val);
             }
             return 0;
         })).ToArray();

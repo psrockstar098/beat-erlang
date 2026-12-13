@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
@@ -28,6 +29,7 @@ namespace Beat.V2
         private readonly Options _opts;
         private TcpClient _tcp;
         private Stream _stream;
+        private Socket _sock; // plain-TCP fast path (no Stream layer)
         private byte[] _rbuf = new byte[65536];
         private int _roff; // valid bytes are _rbuf[_roff.._rlen)
         private int _rlen;
@@ -125,7 +127,9 @@ namespace Beat.V2
                     stream = ssl;
                 }
                 _stream = stream;
+                _sock = _opts.Tls == null ? _tcp.Client : null;
                 _tcp.ReceiveTimeout = _opts.TimeoutMs;
+                _lastReceiveTimeout = _opts.TimeoutMs;
                 _tcp.SendTimeout = _opts.TimeoutMs;
             }
             catch (BeatV2Exception) { CloseQuietly(); throw; }
@@ -234,6 +238,7 @@ namespace Beat.V2
             try { _stream?.Dispose(); } catch (Exception) { }
             try { _tcp?.Close(); } catch (Exception) { }
             _stream = null;
+            _sock = null;
             _tcp = null;
             _closed = true;
         }
@@ -246,8 +251,14 @@ namespace Beat.V2
                 throw new ClosedException("client closed");
             try
             {
-                _stream.Write(wire, 0, wire.Length);
-                _stream.Flush();
+                if (_sock != null)
+                {
+                    int sent = 0;
+                    while (sent < wire.Length)
+                        sent += _sock.Send(wire, sent, wire.Length - sent,
+                                           SocketFlags.None);
+                }
+                else _stream.Write(wire, 0, wire.Length);
             }
             catch (Exception e)
             {
@@ -292,8 +303,7 @@ namespace Beat.V2
                 try
                 {
                     SetReceiveTimeoutCached((int)Math.Max(1, remaining));
-                    CompactReadBuf();
-                    int n = _stream.Read(_rbuf, _rlen, _rbuf.Length - _rlen);
+                    int n = ReadSome();
                     if (n <= 0)
                     {
                         CloseQuietly();
@@ -301,8 +311,7 @@ namespace Beat.V2
                     }
                     _rlen += n;
                 }
-                catch (IOException e) when (e.InnerException is SocketException se
-                    && se.SocketErrorCode == SocketError.TimedOut)
+                catch (Exception e) when (IsTimeout(e))
                 {
                     CloseQuietly();
                     throw new TimeoutException("read timeout", state);
@@ -314,6 +323,22 @@ namespace Beat.V2
                     throw new IoException("read: " + e.Message, state);
                 }
             }
+        }
+
+        private static bool IsTimeout(Exception e) =>
+            (e is SocketException se
+                && se.SocketErrorCode == SocketError.TimedOut)
+            || (e is IOException io
+                && io.InnerException is SocketException se2
+                && se2.SocketErrorCode == SocketError.TimedOut);
+
+        private int ReadSome()
+        {
+            CompactReadBuf();
+            return _sock != null
+                ? _sock.Receive(_rbuf, _rlen, _rbuf.Length - _rlen,
+                                SocketFlags.None)
+                : _stream.Read(_rbuf, _rlen, _rbuf.Length - _rlen);
         }
 
         private void SetReceiveTimeoutCached(int ms)
@@ -405,8 +430,7 @@ namespace Beat.V2
                 try
                 {
                     SetReceiveTimeoutCached(_opts.TimeoutMs);
-                    CompactReadBuf();
-                    int n = _stream.Read(_rbuf, _rlen, _rbuf.Length - _rlen);
+                    int n = ReadSome();
                     if (n <= 0)
                     {
                         CloseQuietly();
@@ -415,8 +439,7 @@ namespace Beat.V2
                     }
                     _rlen += n;
                 }
-                catch (IOException e) when (e.InnerException is SocketException se
-                    && se.SocketErrorCode == SocketError.TimedOut)
+                catch (Exception e) when (IsTimeout(e))
                 {
                     CloseQuietly();
                     throw new TimeoutException("read timeout",
@@ -518,8 +541,7 @@ namespace Beat.V2
                 try
                 {
                     SetReceiveTimeoutCached(timeoutMs);
-                    CompactReadBuf();
-                    int n = _stream.Read(_rbuf, _rlen, _rbuf.Length - _rlen);
+                    int n = ReadSome();
                     if (n <= 0)
                     {
                         CloseQuietly();
@@ -528,8 +550,7 @@ namespace Beat.V2
                     }
                     _rlen += n;
                 }
-                catch (IOException e) when (e.InnerException is SocketException se
-                    && se.SocketErrorCode == SocketError.TimedOut)
+                catch (Exception e) when (IsTimeout(e))
                 {
                     throw new TimeoutException("push wait timeout",
                                                ExecutionState.NotExecuted);
@@ -1156,10 +1177,7 @@ namespace Beat.V2
             if (prepared != null)
             {
                 WriteAll(prepared, ExecutionState.MaybeCommitted);
-                var fast = new List<object>(cmds.Count);
-                for (int i = 0; i < cmds.Count; i++)
-                    fast.Add(ReadReplyFast());
-                return fast;
+                return ReadRepliesFast(cmds.Count);
             }
             var built = new List<Built>(cmds.Count);
             int total = 0;
@@ -1259,6 +1277,99 @@ namespace Beat.V2
                 for (int i = 0; i < slots.Count; i++)
                     results.Add(Codec.DecodeReply(slots[i],
                                                   expected[i].Cursor, false));
+            }
+            return results;
+        }
+
+        // Pipeline replies decoded in one buffer scan (refill only
+        // when the buffer runs dry); generic frames fall back to
+        // ReadReplyFast for that slot.
+        private List<object> ReadRepliesFast(int count)
+        {
+            var results = new List<object>(count);
+            int maxBody = Hello != null ? Hello.MaxFrameBody
+                                        : Codec.MaxFrameBody;
+            while (results.Count < count)
+            {
+                int avail = _rlen - _roff;
+                if (avail >= 8)
+                {
+                    int type = _rbuf[_roff] & 0xFF;
+                    int flags = _rbuf[_roff + 1] & 0xFF;
+                    int bodyLen = U32Le(_rbuf, _roff + 4);
+                    if ((flags & 0xE8) != 0 || bodyLen < 0
+                            || bodyLen > maxBody)
+                    {
+                        CloseQuietly();
+                        throw new ProtocolException("bad reply header");
+                    }
+                    int total = 8 + ((flags & 0x02) != 0 ? 4 : 0) + bodyLen;
+                    if (avail >= total)
+                    {
+                        if (flags != 0 || type > 0x04)
+                        {
+                            results.Add(ReadReplyFast());
+                            continue;
+                        }
+                        int bodyOff = _roff + 8;
+                        _roff += total;
+                        if (_roff == _rlen) { _roff = 0; _rlen = 0; }
+                        switch (type)
+                        {
+                            case 0x00: results.Add(true); break;
+                            case 0x01:
+                            {
+                                var v = new byte[bodyLen];
+                                Array.Copy(_rbuf, bodyOff, v, 0, bodyLen);
+                                results.Add(v);
+                                break;
+                            }
+                            case 0x02:
+                                if (bodyLen != 8)
+                                {
+                                    CloseQuietly();
+                                    throw new ProtocolException("INT body != 8");
+                                }
+                                results.Add(I64Le(_rbuf, bodyOff));
+                                break;
+                            case 0x03:
+                                if (bodyLen != 1 || _rbuf[bodyOff] > 1)
+                                {
+                                    CloseQuietly();
+                                    throw new ProtocolException("BOOL body invalid");
+                                }
+                                results.Add(_rbuf[bodyOff] == 1);
+                                break;
+                            default: results.Add(null); break;
+                        }
+                        continue;
+                    }
+                }
+                try
+                {
+                    SetReceiveTimeoutCached(_opts.TimeoutMs);
+                    int n = ReadSome();
+                    if (n <= 0)
+                    {
+                        CloseQuietly();
+                        throw new IoException("connection closed by server",
+                                              ExecutionState.MaybeCommitted);
+                    }
+                    _rlen += n;
+                }
+                catch (Exception e) when (IsTimeout(e))
+                {
+                    CloseQuietly();
+                    throw new TimeoutException("read timeout",
+                                               ExecutionState.MaybeCommitted);
+                }
+                catch (BeatV2Exception) { throw; }
+                catch (Exception e)
+                {
+                    CloseQuietly();
+                    throw new IoException("read: " + e.Message,
+                                          ExecutionState.MaybeCommitted);
+                }
             }
             return results;
         }
@@ -1380,8 +1491,7 @@ namespace Beat.V2
                 try
                 {
                     SetReceiveTimeoutCached(_opts.TimeoutMs);
-                    CompactReadBuf();
-                    int n = _stream.Read(_rbuf, _rlen, _rbuf.Length - _rlen);
+                    int n = ReadSome();
                     if (n <= 0)
                     {
                         CloseQuietly();
@@ -1390,8 +1500,7 @@ namespace Beat.V2
                     }
                     _rlen += n;
                 }
-                catch (IOException e) when (e.InnerException is SocketException se
-                    && se.SocketErrorCode == SocketError.TimedOut)
+                catch (Exception e) when (IsTimeout(e))
                 {
                     CloseQuietly();
                     throw new TimeoutException("read timeout",
@@ -1556,75 +1665,68 @@ namespace Beat.V2
         }
     }
 
-    /// <summary>Bounded pool, exclusive checkout. Never retries ops.</summary>
+    /// <summary>Bounded pool, exclusive checkout. Never retries ops.
+    /// Hot path is a lock-free queue + semaphore (no Monitor
+    /// wait/pulse convoy under many waiters); direct ops borrow
+    /// without a delegate allocation.</summary>
     public sealed class Pool : IDisposable
     {
         private readonly Options _opts;
         private readonly int _size;
         private readonly int _acquireTimeoutMs;
-        private readonly object _lock = new object();
-        private readonly Queue<Client> _idle = new Queue<Client>();
+        private readonly ConcurrentQueue<Client> _idle =
+            new ConcurrentQueue<Client>();
+        private readonly SemaphoreSlim _slots;
         private int _created;
-        private bool _closed;
+        private volatile bool _closed;
 
         public Pool(Options opts, int size, int acquireTimeoutMs = 5000)
         {
             _opts = opts;
             _size = size;
             _acquireTimeoutMs = acquireTimeoutMs;
+            _slots = new SemaphoreSlim(size, size);
         }
 
         public Client Checkout()
         {
-            long deadline = Client.NowMs() + _acquireTimeoutMs;
-            lock (_lock)
+            if (_closed) throw new ClosedException("pool closed");
+            if (!_slots.Wait(_acquireTimeoutMs))
+                throw new TimeoutException("pool acquire timeout",
+                                           ExecutionState.NotExecuted);
+            if (_closed)
             {
-                while (true)
-                {
-                    if (_closed) throw new ClosedException("pool closed");
-                    if (_idle.Count > 0) return _idle.Dequeue();
-                    if (_created < _size)
-                    {
-                        _created++;
-                        break;
-                    }
-                    long remaining = deadline - Client.NowMs();
-                    if (remaining <= 0)
-                        throw new TimeoutException("pool acquire timeout",
-                                                   ExecutionState.NotExecuted);
-                    Monitor.Wait(_lock, (int)remaining);
-                }
+                _slots.Release();
+                throw new ClosedException("pool closed");
+            }
+            if (_idle.TryDequeue(out var c))
+            {
+                if (!c.IsClosed) return c;
+                c.Dispose();
+                Interlocked.Decrement(ref _created);
             }
             try
             {
-                return Client.Connect(_opts);
+                var fresh = Client.Connect(_opts);
+                Interlocked.Increment(ref _created);
+                return fresh;
             }
             catch (Exception)
             {
-                lock (_lock)
-                {
-                    _created--;
-                    Monitor.Pulse(_lock);
-                }
+                _slots.Release();
                 throw;
             }
         }
 
         public void Checkin(Client c)
         {
-            lock (_lock)
+            if (_closed || c.IsClosed)
             {
-                if (_closed || c.IsClosed)
-                {
-                    _created--;
-                    c.Dispose();
-                }
-                else
-                {
-                    _idle.Enqueue(c);
-                }
-                Monitor.Pulse(_lock);
+                Interlocked.Decrement(ref _created);
+                c.Dispose();
             }
+            else _idle.Enqueue(c);
+            _slots.Release();
         }
 
         public T WithClient<T>(Func<Client, T> fn)
@@ -1634,17 +1736,36 @@ namespace Beat.V2
             finally { Checkin(c); }
         }
 
+        // Direct ops: checkout + op + checkin, no closure.
+        public byte[] Get(string key)
+        {
+            var c = Checkout();
+            try { return c.Get(key); } finally { Checkin(c); }
+        }
+        public void Set(string key, byte[] value)
+        {
+            var c = Checkout();
+            try { c.Set(key, value); } finally { Checkin(c); }
+        }
+        public long Incr(string key)
+        {
+            var c = Checkout();
+            try { return c.Incr(key); } finally { Checkin(c); }
+        }
+        public long Publish(string channel, byte[] message)
+        {
+            var c = Checkout();
+            try { return c.Publish(channel, message); }
+            finally { Checkin(c); }
+        }
+
         public void Dispose()
         {
-            lock (_lock)
+            _closed = true;
+            while (_idle.TryDequeue(out var c))
             {
-                _closed = true;
-                Monitor.PulseAll(_lock);
-                while (_idle.Count > 0)
-                {
-                    _created--;
-                    _idle.Dequeue().Dispose();
-                }
+                Interlocked.Decrement(ref _created);
+                c.Dispose();
             }
         }
     }
