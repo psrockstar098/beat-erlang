@@ -1,7 +1,7 @@
 # BEAT JS/TS SDK
 
 Zero-dependency client for Node ≥ 18 and Bun, in lockstep with
-[`sdk/go`](../go) (design: [`docs/sdk.md`](../../docs/sdk.md)).
+[`sdk/python`](../python) (design: [`docs/sdk.md`](../../docs/sdk.md)).
 One connection per `Client`; concurrent calls on a client queue FIFO
 and writes coalesce per tick into one socket write (auto-pipeline).
 Use `Pool` to bound connections. No hidden retries: a failed write

@@ -5,9 +5,15 @@ TigerBeetle client discipline: `sdk/<lang>/`, identical API shape in
 every language, per-language README + example + conformance-style
 integration tests against the real server.
 
-**Languages: Go, JS, Python, PHP, Ruby, Java, C#, Erlang**
-(Elixir wraps Erlang), all the same spec. Zig is server/library
-only (`zig/`) — there is no Zig client SDK, and no C SDK.
+**Languages in tree: JS/TS (`sdk/js`) and Python (`sdk/python`)**,
+same spec. SDKs ship in waves: **JS/TS + Python now**; next PHP + Java, then Go + Ruby, then C# + Erlang/Elixir. The other SDKs were removed from the tree on 2026-12-13 and archived (code intact in git history); they return in that sequence. Zig is server/library only (`zig/`) — there is
+no Zig client SDK, and no C SDK.
+
+> Sections below that name Go/PHP (patterns reference, raw-vs-SDK
+> benchmarks, PHP SDK) are the historical design/bench record for
+> the archived SDKs; the semantics described are the shared spec
+> the JS/Python SDKs implement. Paths like `sdk/go/...` exist in
+> git history and the archive, not in the current tree.
 
 ## Protocol (exact)
 
@@ -39,8 +45,7 @@ messages: printable, 1-4096 bytes. Max line 8192 bytes
 (`-ERR line too long`, connection closed). Counters read via `GET` as
 decimal. `HELLO 2` framing lifts values/messages to 0-1048576
 arbitrary bytes (empty legal); v1 reads of binary values reply
-`-ERR value requires HELLO 2`. SDK opt-in: JS/Go `protocol: 2` /
-`Options.Protocol = 2`. No auth in protocol;
+`-ERR value requires HELLO 2`. SDK opt-in: JS `protocol: 2` (Python: v2 client module). No auth in protocol;
 mTLS is a server option and the SDKs support it as clients.
 
 ## API shape (every language)
@@ -103,7 +108,7 @@ verb generically, and typed helpers cover the newer commands
 (`delSet/expire/publish/subscribe/card/members/incrBy/decr`) —
 against a server build without them they surface the server's
 `-ERR` as `ServerError`, never a local fake. Per-op
-`{signal, timeoutMs}` mirrors Go context semantics. See
+`{signal, timeoutMs}` bounds each operation. See
 `sdk/js/README.md`.
 
 ## Patterns (Go reference; same semantics everywhere)

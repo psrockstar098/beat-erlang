@@ -39,7 +39,7 @@ including where Zig loses:
 - [x] **500k connections** — SO_REUSEPORT reactors, key-sharded store, work-stealing. [docs/concurrency.md](docs/concurrency.md)
 - [x] **Durable state** — WAL group commit + snapshots + RocksDB LSM; SIGKILL-safe, ~2 ms power-loss window. [docs/system-design.md](docs/system-design.md)
 - [x] **Distributed** — SWIM-lite gossip replication, CRDTs (PN-Counter, OR-Set).
-- [x] **mTLS** — OpenSSL 3.0, tested live; client SDKs with pooling, reconnect, batching. [docs/sdk.md](docs/sdk.md)
+- [x] **mTLS** — OpenSSL 3.0, tested live; client SDKs in JS/TS and Python (`sdk/`), with pooling, reconnect, batching. [docs/sdk.md](docs/sdk.md)
 - [x] **SIMD + lock-free** — `@Vector` hash, OpenSSL SHA-256 (asm), hand-built MPMC/SPSC queues.
 - [x] **io_uring** — multi-reactor opt-in `--uring` (one ring/worker, SO_REUSEPORT, batched WAL barrier + one submit per CQE batch); CI-benched 2026-12-12 (below); epoll multi stays default: same speed, ~11× less memory.
 
@@ -165,8 +165,8 @@ registered buffers, not more rings.
   I/O are blocked in this environment; TCP carries the real traffic.
 - Erlang still wins on process isolation at scale, preemptive
   fairness (raw Zig has none), and hot code upgrades.
-- Language bindings (C/C++/Go/Rust) come after the library beats
-  Erlang; client SDKs already exist in `sdk/`.
+- Language bindings (C/C++/Rust) come after the library beats
+  Erlang. SDKs ship in waves: **JS/TS + Python now**; next PHP + Java, then Go + Ruby, then C# + Erlang/Elixir. The other SDKs were removed from the tree on 2026-12-13 and archived (code intact in git history); they return in that sequence.
 - Security: hard-tested both sides 2026-12-12. Before fixes Erlang
   was less safe (unauthenticated gossip + unsafe deserialization =
   remote atom exhaustion); criticals fixed both sides, now roughly
@@ -192,7 +192,7 @@ zig/           Zig library + server (STATUS.md = current state)
 apps/erlang/   OTP reference
 bench/         C++ harness + results/ (README.md = how to run/read)
 docs/          concurrency, system-design, vm, sdk, security
-sdk/           client SDKs
+sdk/           client SDKs (js, python)
 ```
 
 ## Community & Support
