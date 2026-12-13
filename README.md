@@ -18,8 +18,9 @@ thousands of concurrent connections. Measured, not claimed:
 </div>
 
 One distributed key-value/echo program, four ways, one benchmark —
-same protocol (`PING`, `SET`/`GET`/`DEL`, `INCR`, `ADDSET`/`HASSET`,
-`CRASH`, `QUIT`), same durability, numbers published as measured,
+same protocol ([docs/protocol.md](docs/protocol.md): `SET`/`GET`/`DEL`,
+`INCRBY`/`DECR`, `ADDSET`/`DELSET`/`CARD`/`MEMBERS`, `EXPIRE`/`TTL`,
+pub/sub, 4096-byte values), same durability, numbers published as measured,
 including where Zig loses:
 
 | Variant | What it is |
@@ -35,7 +36,7 @@ including where Zig loses:
 - [x] **500k connections** — SO_REUSEPORT reactors, key-sharded store, work-stealing. [docs/concurrency.md](docs/concurrency.md)
 - [x] **Durable state** — WAL group commit + snapshots + RocksDB LSM; SIGKILL-safe, ~2 ms power-loss window. [docs/system-design.md](docs/system-design.md)
 - [x] **Distributed** — SWIM-lite gossip replication, CRDTs (PN-Counter, OR-Set).
-- [x] **mTLS** — OpenSSL 3.0, tested live; C and Go SDKs with pooling, reconnect, batching. [docs/sdk.md](docs/sdk.md)
+- [x] **mTLS** — OpenSSL 3.0, tested live; C, Go and JS SDKs with pooling, reconnect, batching. [docs/sdk.md](docs/sdk.md)
 - [x] **SIMD + lock-free** — `@Vector` hash, OpenSSL SHA-256 (asm), hand-built MPMC/SPSC queues.
 - [x] **io_uring** — multi-reactor opt-in `--uring` (one ring/worker, SO_REUSEPORT, batched WAL barrier + one submit per CQE batch); CI-benched 2026-12-12 (below); epoll multi stays default: same speed, ~11× less memory.
 

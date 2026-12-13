@@ -38,8 +38,9 @@ await pool.close();
 | mTLS | `connect({tls: {ca, cert, key, servername}})` for a server started with `--tls-cert/--tls-key/--tls-ca` |
 | Errors | `BeatError.kind`: `invalid_token`, `server` (`ServerError.serverMessage`), `io`, `timeout`, `closed`, `protocol`, `pool_exhausted`, `tls`, `canceled`; classify with `kind(err)`, redial decision with `dialRetryable(err)` |
 
-Tokens (key/value/member/channel/message): printable ASCII
-`0x21..0x7e`, 1–256 bytes, validated client-side before sending.
+Tokens (key/member/channel): printable ASCII `0x21..0x7e`, 1–256
+bytes; values (`SET` value, `PUBLISH` message) 1–4096 bytes.
+Validated client-side before sending.
 Counters are JS numbers (exact to 2^53).
 
 ## Extensible commands

@@ -54,7 +54,7 @@ export function startMock({ garbage = false, delayMs = 0 } = {}) {
       }
       case "PUBLISH": {
         const targets = subs.get(a) ?? new Set();
-        for (const s of targets) if (!s.destroyed) s.write(`MSG ${a} ${b}\n`);
+        for (const s of targets) if (!s.destroyed) s.write(`! ${a} ${b}\n`);
         return `:${targets.size}\n`;
       }
       case "SUBSCRIBE": {

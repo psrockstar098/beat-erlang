@@ -40,3 +40,26 @@ deltas are GC-noisy and reported in the bench JSON output.
 
 Reproduce: build the server, then
 `BEAT_ADDR=127.0.0.1:5555 node bench/bench.mjs`.
+
+## Re-run 2026-12-13 — merged protocol-extensions server, quiet VM
+
+Same bench, server built from the merged tree (protocol extensions
++ JS SDK integration fixes), loopback, load ~1. One run, median of
+interleaved rounds. Absolute numbers are not comparable with the
+contended runs above; ratios are the signal.
+
+| Shape | SDK | raw | ratio |
+|---|---:|---:|---:|
+| seq 1conn GET | 16,827 | 15,609 | 1.08× |
+| seq 1conn SET | 13,449 | 14,263 | 0.94× |
+| seq 1conn INCR | 13,435 | 14,559 | 0.92× |
+| 1conn 256-concurrent GET | 550,014 | 49,372 | **11.14×** |
+| pipeline 10 mixed | 108,557 | 114,748 | 0.95× |
+| pipeline 100 mixed | 709,902 | 875,741 | 0.81× |
+| pool32 vs 32 raw sockets mixed | 24,701 | 25,262 | 0.98× |
+| 128 conns × 150 GET | 30,532 | 30,249 | 1.01× |
+
+SDK faster in 3/8 shapes; concurrent-on-one-connection is the big
+win (11.14× here, ~7× under contention), sequential/pool/many-conn
+near parity, deep pipeline trails raw by ~19%. Bench process RSS
+87.7 MB at end (both sides, as above).

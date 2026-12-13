@@ -48,9 +48,9 @@ export function dialRetryable(e) {
 }
 
 // ---------------------------------------------------------------- tokens
-export function validToken(t) {
+export function validToken(t, max = 256) {
   if (typeof t === "number") t = String(t);
-  if (typeof t !== "string" || t.length === 0 || t.length > 256) return false;
+  if (typeof t !== "string" || t.length === 0 || t.length > max) return false;
   for (let i = 0; i < t.length; i++) {
     const c = t.charCodeAt(i);
     if (c < 0x21 || c > 0x7e) return false;
@@ -112,8 +112,12 @@ export class Batch {
 function buildLine(c) {
   if (!c || !CMD_NAME.test(c.name)) throw invalidToken();
   let line = c.name;
-  for (const a of c.args) {
-    if (!validToken(a)) throw invalidToken();
+  for (let i = 0; i < c.args.length; i++) {
+    const a = c.args[i];
+    // SET value / PUBLISH message may be 1-4096 bytes (docs/protocol.md);
+    // every other token is 1-256.
+    const max = (c.name === "SET" || c.name === "PUBLISH") && i === c.args.length - 1 ? 4096 : 256;
+    if (!validToken(a, max)) throw invalidToken();
     line += " " + a;
   }
   return line + "\n";
@@ -473,7 +477,7 @@ export class Client {
     let line;
     if (slot && slot.a === a && slot.b === b) line = slot.line;
     else {
-      if (!validToken(a) || !validToken(b)) return Promise.reject(invalidToken());
+      if (!validToken(a) || !validToken(b, name === "SET" || name === "PUBLISH" ? 4096 : 256)) return Promise.reject(invalidToken());
       line = `${name} ${a} ${b}\n`;
       this.#fastCache[name] = { a, b, line };
     }
@@ -540,7 +544,7 @@ export class Client {
  *   const sub = await subscribe({host, port}, "chan", (msg, channel) => {...});
  *   for await (const {channel, message} of sub) {...}
  *   await sub.close();
- * Push lines understood: "MSG <channel> <message>", "+MSG ...",
+ * Push lines understood: "! <channel> <message>" (docs/protocol.md),
  * "$<message>", "<channel> <message>". The subscribe ack
  * (+OK/+SUBSCRIBED/:n) is consumed, not delivered.
  */
@@ -618,7 +622,7 @@ class Subscription {
   }
   #deliver(line) {
     let channel = this.#channel, message = line;
-    const m = line.match(/^\+?MSG (\S+) (\S+)$/) || line.match(/^(\S+) (\S+)$/);
+    const m = line.match(/^! (\S+) (\S+)$/) || line.match(/^\+?MSG (\S+) (\S+)$/) || line.match(/^(\S+) (\S+)$/);
     if (m) { channel = m[1]; message = m[2]; }
     else if (line.startsWith("$")) message = line.slice(1);
     else if (line.startsWith("+")) message = line.slice(1);
