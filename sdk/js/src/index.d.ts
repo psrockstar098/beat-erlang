@@ -24,6 +24,7 @@ export interface ConnectOptions {
   timeoutMs?: number; // connect + per-op deadline; 0 = none (default)
   tls?: TLSSocketOptions | null; // mTLS: {ca, cert, key, servername, rejectUnauthorized}
   signal?: AbortSignal | null;
+  localAddress?: string; // bind source IP (own ephemeral-port pool per IP)
 }
 export interface OpOptions { signal?: AbortSignal; timeoutMs?: number }
 export interface Backoff {

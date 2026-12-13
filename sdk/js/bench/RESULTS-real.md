@@ -63,3 +63,51 @@ SDK faster in 3/8 shapes; concurrent-on-one-connection is the big
 win (11.14× here, ~7× under contention), sequential/pool/many-conn
 near parity, deep pipeline trails raw by ~19%. Bench process RSS
 87.7 MB at end (both sides, as above).
+
+## sdk-js-fix pass, 2026-12-13 (range parser, 1-entry pipeline, shared timer)
+
+Same VM, worse contention: load average 9–18 on 4 CPUs during
+these runs (other lanes building). Absolute ops/s are
+scheduler-bound (sequential ~1.3k ops/s vs ~7k in the runs
+above); treat wall numbers as load artifacts. Server: prebuilt
+beat-merge `beat-zig`, port 18102, `--no-wal`, 4 workers.
+
+Same-process A/B (before = HEAD src, after = this branch,
+alternating rounds, median of 9, 80k ops/round):
+
+| Shape | before ops/s | after ops/s | before CPU ms/10k | after CPU ms/10k |
+|---|---:|---:|---:|---:|
+| pipeline 100 mixed | 84,570 | 107,512 | 11.4 | 9.8 |
+| 1conn 256-concurrent GET | 108,530 | 131,522 | 11.5 | 10.9 |
+
+Client CPU per op (the load-insensitive metric) drops ~14% on
+pipeline100 and ~5% on concurrent. Full bench vs raw this run:
+SDK faster in 4/9 shapes, sequential ratios 0.71–0.88× under
+load 13.5 — noise-dominated, no verdict; re-run quiet for
+publishable ratios.
+
+Connection ramp (`bench/ramp.mjs`, sharded clients, all sockets
+held open, sequential SET/GET/INCR per connection, ~50k ops per
+level; p50/p99 are histogram bucket upper edges):
+
+| Level | Connected | Ops | Ops/s | p50≤ | p99≤ | Errors | Client RSS | Server RSS | Server FDs |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 100 | 100 | 20,000 | 6,910 | 20ms | 100ms | 0 | 81.6MB | 3.0MB | 115 |
+| 500 | 500 | 50,000 | 6,687 | 100ms | 500ms | 0 | 88.8MB | 3.2MB | 515 |
+| 1,000 | 1,000 | 50,000 | 5,050 | 200ms | 1s | 0 | 95.4MB | 3.4MB | 1,015 |
+| 2,000 | 2,000 | 50,000 | 4,152 | 500ms | 2s | 0 | 115.1MB | 3.9MB | 2,015 |
+| 3,000 | 3,000 | 51,000 | 6,693 | 500ms | 2s | 0 | 207MB | 4.5MB | 3,015 |
+| 5,000 | 5,000 | 50,000 | 6,947 | 500ms | 5s | 0 | 319.4MB | 5.9MB | 4,096 |
+| 10,000 | 10,000 | 20,405 | 1,435 | 1s | 2s | 5,919 timeout | 487.7MB | 6.8MB | 4,096 |
+| 20,000 | 16,000 | 20,405 | 1,539 | 500ms | 2s | 11,919 + 4,000 connect | 893.1MB | 9.0MB | 4,096 |
+
+Hard cap named: VM `RLIMIT_NOFILE` = 4096 soft = hard. Server
+FDs pin at 4,096 from the 5k level up; past that, extra
+"connected" sockets are kernel backlog the server cannot
+accept, and their ops time out (10k/20k rows). Clean serving
+holds through 3k with 0 errors; 5k still completed all ops.
+30k/50k not attempted on this VM — cap already proven and
+client RSS alone was 893MB at 20k. True 50k ladder: CI step
+documented in `../README.md` (raised limits + this script).
+Latency is load-inflated throughout (mean 13.5ms @100 →
+437ms @5k); server RSS stays ≤9MB at every level.

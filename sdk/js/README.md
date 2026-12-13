@@ -29,7 +29,7 @@ await pool.close();
 
 | Pattern | JS |
 |---|---|
-| Connect | `connect({addr \| host, port, timeoutMs, tls, signal})` |
+| Connect | `connect({addr \| host, port, timeoutMs, tls, signal, localAddress})` |
 | Ops | `ping/get/set/del/incr/addSet/hasSet` (Promise; `get` → `string\|null`) |
 | Pool | `Pool.create({size, prewarm, pingOnAcquire})`, `pool.do(fn)`, `acquire/release`, `tryAcquire` → `pool_exhausted` |
 | Reconnect | `connectWithBackoff(opts, defaultBackoff())`, `client.reconnect(backoff)` — dial-only, never replays writes |
@@ -68,11 +68,65 @@ await sub.close();
 ## Performance shape
 
 Prepared-line cache (repeated commands skip validation/building),
-write coalescing for concurrent calls, single-scan reply parser,
-`setNoDelay`. Benchmark vs a competent hand-written raw `net` client
-(prebuilt lines, FIFO queue): `node bench/bench.mjs` with
-`BEAT_ADDR` set for a real server, or `--mock` for client-overhead
-numbers against the test mock (not a server ceiling).
+write coalescing for concurrent calls, replies parsed in place by
+range (no per-line slicing), one pending entry per pipeline (not
+one entry + two closures per command), one shared deadline timer
+per client (no `setTimeout` per op), direct write on an idle
+connection, `setNoDelay`. Benchmark vs a competent hand-written
+raw `net` client (prebuilt lines, FIFO queue):
+`node bench/bench.mjs` with `BEAT_ADDR` set for a real server, or
+`--mock` for client-overhead numbers against the test mock (not a
+server ceiling). Connection ramp (sharded client processes, all
+sockets held open at once, per-level ops/latency/memory/CPU/errors):
+
+```sh
+node bench/ramp.mjs --addr 127.0.0.1:5555 \
+  --levels 100,500,1000,2000,3000,5000,10000,20000,30000,50000 \
+  --server-pid <beat-zig pid>
+```
+
+The ramp stops at the first level that connects <90% of target
+and says so: past that point the cap is the host (server
+`RLIMIT_NOFILE`, ephemeral ports — `localAddress` rotation across
+`127.0.0.1..8` widens that pool), not the SDK. On the dev VM
+`RLIMIT_NOFILE` is hard-capped at 4096, so the ladder proves out
+to ~3k there; the true 50k run belongs in CI, where the limits
+can be raised. CI step (paste into a `workflow_dispatch` job on
+`ubuntu-24.04`, after checkout + Node 24 + Zig 0.17.1 install;
+kept here, not in `.github/workflows/`, because the pushing
+token lacks the `workflow` scope):
+
+```yaml
+- name: Build Zig server
+  working-directory: zig
+  run: zig build -Dcpu=baseline -j2
+- name: Raise connection limits
+  run: |
+    sudo sysctl -w net.ipv4.ip_local_port_range="1024 65535"
+    sudo sysctl -w net.ipv4.tcp_tw_reuse=1
+    sudo sysctl -w net.core.somaxconn=65535
+    sudo sysctl -w fs.file-max=2097152
+- name: SDK tests + bench + ramp vs real server
+  run: |
+    ulimit -n 1048576 || ulimit -n 65536 || true
+    echo "RLIMIT_NOFILE soft=$(ulimit -n) hard=$(ulimit -Hn)"
+    mkdir -p /tmp/beat-data
+    ./zig/zig-out/bin/beat-zig --port 18102 --data-dir /tmp/beat-data \
+      --no-wal --snapshot-secs 0 > /tmp/beat-server.log 2>&1 &
+    SERVER_PID=$!
+    for i in $(seq 1 50); do
+      if (exec 3<>/dev/tcp/127.0.0.1/18102) 2>/dev/null; then break; fi
+      sleep 0.2
+    done
+    cd sdk/js
+    BEAT_ADDR=127.0.0.1:18102 node --test test/sdk.test.mjs
+    BEAT_ADDR=127.0.0.1:18102 node bench/bench.mjs | tee /tmp/bench.txt
+    node bench/ramp.mjs --addr 127.0.0.1:18102 \
+      --levels 100,500,1000,2000,3000,5000,10000,20000,30000,50000 \
+      --shard-size 5000 --server-pid "$SERVER_PID" \
+      --out /tmp/ramp.json | tee /tmp/ramp.txt
+    kill "$SERVER_PID" || true
+```
 
 ## Test
 
