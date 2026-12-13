@@ -785,21 +785,30 @@ module Beat
                 body = body.byteslice(ext_len..) || "".b
               end
               off = 0
-              while off < body.bytesize
+              blen_total = body.bytesize
+              while off < blen_total
                 stype = body.getbyte(off)
                 sflags = body.getbyte(off + 1)
-                sblen = body.byteslice(off + 4, 4).unpack1("V")
-                sid_len = (sflags & 0x02) != 0 ? 4 : 0
-                sbody = body.byteslice(off + 8 + sid_len, sblen) || "".b
+                sblen = body.getbyte(off + 4) |
+                        (body.getbyte(off + 5) << 8) |
+                        (body.getbyte(off + 6) << 16) |
+                        (body.getbyte(off + 7) << 24)
                 if sflags.zero? && stype <= 0x04
+                  # Only VALUE materializes a slice; OK/INT/BOOL/NULL
+                  # decode in place.
                   results << case stype
                              when 0x00 then true
-                             when 0x01 then sbody
-                             when 0x02 then sbody.unpack1("q<")
-                             when 0x03 then sbody.getbyte(0) == 1
+                             when 0x01 then body.byteslice(off + 8, sblen)
+                             when 0x02 then body.byteslice(off + 8, 8).unpack1("q<")
+                             when 0x03 then body.getbyte(off + 8) == 1
                              when 0x04 then nil
                              end
-                else
+                  off += 8 + sblen
+                  next
+                end
+                sid_len = (sflags & 0x02) != 0 ? 4 : 0
+                sbody = body.byteslice(off + 8 + sid_len, sblen) || "".b
+                begin
                   fr = { type: stype, flags: sflags, hint: 0, id: nil,
                          ext: nil, body: sbody }
                   if (sflags & 0x10) != 0
@@ -1169,37 +1178,50 @@ module Beat
         end
       end
 
+      # Nested-hash frame caches: no [a, b] array key allocation
+      # or array hashing on the hot path.
       def hot_set_frame(key, val)
         @hot_set ||= {}
-        cache_key = [key, val]
-        frame = @hot_set[cache_key]
-        return frame if frame
-
-        @hot_set.clear if @hot_set.size >= 4096
-        @hot_set[cache_key] =
+        by_val = @hot_set[key]
+        if by_val
+          frame = by_val[val]
+          return frame if frame
+        else
+          @hot_set.clear if @hot_set.size >= 4096
+          by_val = @hot_set[key] = {}
+        end
+        by_val.clear if by_val.size >= 4096
+        by_val[val] =
           [0x03, 0, key.bytesize, key.bytesize + val.bytesize].pack("CCvV") + key + val
       end
 
       def hot_publish_frame(channel, msg)
         @hot_pub ||= {}
-        cache_key = [channel, msg]
-        frame = @hot_pub[cache_key]
-        return frame if frame
-
-        @hot_pub.clear if @hot_pub.size >= 4096
-        @hot_pub[cache_key] =
+        by_msg = @hot_pub[channel]
+        if by_msg
+          frame = by_msg[msg]
+          return frame if frame
+        else
+          @hot_pub.clear if @hot_pub.size >= 4096
+          by_msg = @hot_pub[channel] = {}
+        end
+        by_msg.clear if by_msg.size >= 4096
+        by_msg[msg] =
           [0x12, 0, channel.bytesize, channel.bytesize + msg.bytesize].pack("CCvV") + channel + msg
       end
 
       # Bounded cache of immutable encoded frames for key-only ops.
       def hot_frame(name, key)
         @hot ||= {}
-        cache_key = [name, key]
-        frame = @hot[cache_key]
-        return frame if frame
-
-        @hot.clear if @hot.size >= 4096
-        @hot[cache_key] = [OP[name], 0, key.bytesize, key.bytesize].pack("CCvV") + key
+        by_key = @hot[name]
+        if by_key
+          frame = by_key[key]
+          return frame if frame
+        else
+          by_key = @hot[name] = {}
+        end
+        by_key.clear if by_key.size >= 4096
+        by_key[key] = [OP[name], 0, key.bytesize, key.bytesize].pack("CCvV") + key
       end
 
       def read_chunk(deadline)
