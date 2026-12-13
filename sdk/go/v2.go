@@ -1810,7 +1810,13 @@ func (c *Client) execEncodedV2(cmds []Cmd, buf []byte, envelope bool, results []
 	if borrowed {
 		// Values alias the read buffer in place (no copy);
 		// noCompact keeps later reads from overwriting them
-		// during this execution.
+		// during this execution. Previous borrowed results are
+		// dead by contract now, so compacting first is safe and
+		// keeps the buffer from rotating every few rounds.
+		if c.inLo > 0 {
+			c.inHi = copy(c.inBuf, c.inBuf[c.inLo:c.inHi])
+			c.inLo = 0
+		}
 		c.noCompact = true
 		defer func() { c.noCompact = false }()
 	} else if len(cmds) > 1 {

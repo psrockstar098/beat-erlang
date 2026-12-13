@@ -50,6 +50,7 @@ var (
 	cpuProf = flag.String("cpuprofile", "", "write CPU profile to file")
 	seqNet  = flag.Bool("seqnet", false, "seq/pipeline SDK client on netpoller instead of blocking fd")
 	poolNet = flag.Bool("poolnet", false, "pool clients on netpoller (NoFastPath) instead of blocking fd")
+	poolFD  = flag.Bool("poolfd", false, "pool clients on blocking fd (ForceFastPath)")
 	owned   = flag.Bool("owned", false, "SDK owned-copy results instead of borrowed (Get/ExecPrepared vs GetView/ExecPreparedBorrowed)")
 	value   = "0123456789abcdef"
 	key     = "benchkey"
@@ -706,6 +707,7 @@ func main() {
 	}
 	poolOpts := sdkOpts
 	poolOpts.NoFastPath = *poolNet
+	poolOpts.ForceFastPath = *poolFD
 	pool, err := beat.NewPool(beat.PoolOptions{Addr: *addr, Options: poolOpts, Size: 8, Prewarm: true})
 	if err != nil {
 		fmt.Println("pool:", err)
@@ -756,13 +758,16 @@ func main() {
 			return err
 		}
 		// Borrowed value used before Release: safe, zero-copy.
-		return pool.Do(context.Background(), func(c *beat.Client) error {
-			v, found, err := c.GetView(key)
-			if err == nil && (!found || v != value) {
-				err = fmt.Errorf("bad pool get")
-			}
+		c, err := pool.Acquire(context.Background())
+		if err != nil {
 			return err
-		})
+		}
+		v, found, err := c.GetView(key)
+		if err == nil && (!found || v != value) {
+			err = fmt.Errorf("bad pool get")
+		}
+		pool.Release(c)
+		return err
 	}
 	runStage([]workload{
 		{"concurrent50", concTotal, concTotal,
