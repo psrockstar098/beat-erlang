@@ -119,13 +119,15 @@ class Server:
                 except OSError:
                     continue
                 if self.data_dir in cmd and "beat-zig" in cmd:
-                    # sudo/prlimit wrappers carry the same cmdline;
-                    # the real server's exe is the binary itself.
-                    try:
-                        exe = os.readlink(f"/proc/{pid}/exe")
-                    except OSError:
-                        continue
-                    if exe.endswith("beat-zig"):
+                    # sudo/prlimit wrappers carry the same cmdline
+                    # but their argv0 is sudo/prlimit; the real
+                    # server's argv0 is the binary path. (exe
+                    # readlink fails EPERM on the root-owned server
+                    # from the runner user -- that silently sampled
+                    # the sudo wrapper: 0% CPU, 7.4 MB constant,
+                    # runs 49120035895 and 49133175939.)
+                    argv0 = cmd.split("\x00")[0]
+                    if argv0.endswith("beat-zig"):
                         return int(pid)
             time.sleep(0.1)
         return self.proc.pid
@@ -151,7 +153,9 @@ class Server:
         cpu_pct = None
         if ticks is not None and self.cpu_ticks0 is not None and wall > 0:
             cpu_pct = (ticks - self.cpu_ticks0) / hz / wall * 100
-        return {"server_cpu_pct_one_core": cpu_pct,
+        return {"server_pid": self.pid,
+                "server_sampling_valid": bool(rss and rss > 20),
+                "server_cpu_pct_one_core": cpu_pct,
                 "server_peak_rss_mb": round(self.peak_rss_mb, 1),
                 "server_rss_mb": round(rss, 1) if rss else None}
 
