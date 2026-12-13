@@ -81,7 +81,7 @@ const TO_MEMBERS = (v) => {
 // One entry shape everywhere (single hidden class): the reply loop
 // touches resolve/reject/map/arrayLeft on every op.
 function makeEntry(resolve, reject, map, line) {
-  return { resolve, reject, map, line, written: false, arrayLeft: 0, arrayItems: null, cleanup: null, timer: null, onAbort: null };
+  return { resolve, reject, map, line, written: false, arrayLeft: 0, arrayItems: null, cleanup: null, deadline: 0, onAbort: null, pipe: null };
 }
 
 // ------------------------------------------------------- command objects
@@ -89,7 +89,10 @@ function makeEntry(resolve, reject, map, line) {
 // protocol command; typed constructors below are thin wrappers.
 export function cmd(name, ...args) {
   // Buffer/Uint8Array args pass through (HELLO 2 binary values).
-  return { name, args: args.map((a) => (Buffer.isBuffer(a) || a instanceof Uint8Array ? a : String(a))) };
+  for (let i = 0; i < args.length; i++)
+    if (typeof args[i] !== "string" && !Buffer.isBuffer(args[i]) && !(args[i] instanceof Uint8Array))
+      args[i] = String(args[i]);
+  return { name, args };
 }
 export const pingCmd = () => cmd("PING");
 export const getCmd = (key) => cmd("GET", key);
@@ -237,12 +240,20 @@ function parseIntRange(s, start, end) {
   return sign * n;
 }
 
-function snapEqual(snap, cmds) {
-  for (let i = 0; i < snap.length; i++) {
-    const a = snap[i], b = cmds[i];
-    if (a.name !== b.name || a.args.length !== b.args.length) return false;
-    for (let j = 0; j < a.args.length; j++) {
-      const x = a.args[j], y = b.args[j];
+// Flat pipeline snapshot [name, argc, args...] compare: plain loop,
+// no per-command snapshot objects, no every()/closures. Compare
+// against a snapshot, never array identity: a Batch is
+// reset()+refilled in place and callers may mutate a cmds array (or
+// a cmd's args) in place, so identity alone would resend the
+// previous pipeline's lines.
+function flatEqual(flat, cmds) {
+  let fi = 0;
+  for (let i = 0; i < cmds.length; i++) {
+    const c = cmds[i];
+    if (!c || !Array.isArray(c.args)) return false;
+    if (flat[fi++] !== c.name || flat[fi++] !== c.args.length) return false;
+    for (let j = 0; j < c.args.length; j++) {
+      const x = flat[fi++], y = c.args[j];
       if (x !== y && !(Buffer.isBuffer(x) && Buffer.isBuffer(y) && x.equals(y)))
         return false;
     }
@@ -262,7 +273,9 @@ export class Client {
   // not an entry object — no per-op allocation beyond the promise.
   #single = false;
   #singleResolve = null; #singleReject = null; #singleMap = null;
-  #singleTimer = null; #singleArrayLeft = 0; #singleArrayItems = null;
+  #singleDeadline = 0; #singleArrayLeft = 0; #singleArrayItems = null;
+  #timer = null; // single shared deadline timer for all in-flight ops
+  #timerAt = 0;
   #bulk = null; // sole in-flight pipeline collector (pipeline fast path)
   #outbox = null; // entries queued, not yet written (lazy)
   #flushScheduled = false;
@@ -273,7 +286,7 @@ export class Client {
   #hotGetKey = null; #hotGetLine = null;
   #hotSetKey = null; #hotSetVal = null; #hotSetLine = null;
   #hotIncrKey = null; #hotIncrLine = null;
-  #pipeCache = null; // {snap, lines, payload, batch, version}
+  #pipeCache = null; // {flat, count, payload, batch, version}
   #opts;
   #timeoutMs;
 
@@ -396,19 +409,59 @@ export class Client {
     const singleReject = this.#single ? this.#singleReject : null;
     const bulk = this.#bulk;
     this.#single = false; this.#singleResolve = null; this.#singleReject = null;
-    this.#singleMap = null; this.#bulk = null;
-    if (this.#singleTimer) { clearTimeout(this.#singleTimer); this.#singleTimer = null; }
+    this.#singleMap = null; this.#singleDeadline = 0; this.#bulk = null;
+    if (this.#timer) { clearTimeout(this.#timer); this.#timer = null; this.#timerAt = 0; }
     const pending = this.#pending ? this.#pending.slice(this.#head) : [];
     if (this.#pending) this.#pending.length = 0;
     this.#head = 0;
     if (singleReject) singleReject(e);
-    if (bulk) { if (bulk.timer) clearTimeout(bulk.timer); bulk.reject(e); }
+    if (bulk) bulk.reject(e);
     for (const p of pending) { if (p.cleanup) p.cleanup(); p.reject(e); }
   }
   #failAll(e) {
     if (this.#closed && this.#idle) return;
     this.#teardown(e);
     this.#sock?.destroy();
+  }
+
+  // One shared deadline timer per client instead of a
+  // setTimeout/clearTimeout pair per operation: in-flight ops
+  // (single, bulk pipeline, pending entries incl. pipeline
+  // entries) carry a deadline timestamp; the timer is armed for
+  // the earliest one and rechecked when it fires. Sequential ops
+  // with a timeout armed therefore pay no timer syscalls in the
+  // common case — a completed op's timer simply fires later,
+  // finds nothing (or a later deadline), and rearms or stops.
+  #armTimer(at) {
+    if (this.#timer && this.#timerAt <= at) return; // earlier one armed
+    if (this.#timer) clearTimeout(this.#timer);
+    this.#timerAt = at;
+    const delay = Math.min(Math.max(0, at - Date.now()), 2147483647);
+    this.#timer = setTimeout(() => this.#onDeadline(), delay);
+    this.#timer.unref?.();
+  }
+  #onDeadline() {
+    this.#timer = null;
+    this.#timerAt = 0;
+    if (this.#closed) return;
+    const now = Date.now();
+    let next = Infinity;
+    const scan = (d) => {
+      if (d > 0) {
+        if (d <= now) return true; // expired
+        if (d < next) next = d;
+      }
+      return false;
+    };
+    // Deadline: reply stream can no longer be trusted in sync.
+    if ((this.#single && scan(this.#singleDeadline)) ||
+        (this.#bulk && scan(this.#bulk.deadline)))
+      return this.#failAll(err("timeout", "beat: operation timeout"));
+    if (this.#pending)
+      for (let i = this.#head; i < this.#pending.length; i++)
+        if (scan(this.#pending[i].deadline))
+          return this.#failAll(err("timeout", "beat: operation timeout"));
+    if (next !== Infinity) this.#armTimer(next);
   }
 
   #onData(d) {
@@ -558,6 +611,7 @@ export class Client {
     if (this.#single) return this.#singleLine(s, start, end);
     const p = this.#pending?.[this.#head];
     if (!p) { this.#failAll(err("protocol", `beat: unsolicited reply ${JSON.stringify(s.slice(start, end))}`)); return; }
+    if (p.pipe) return this.#onPipeLine(p, s, start, end);
     try {
       if (p.arrayLeft > 0) {
         p.arrayItems.push(parseRange(s, start, end));
@@ -578,6 +632,39 @@ export class Client {
       // garbage means the stream is desynced: kill the connection.
       if (e.kind === "server") this.#settle(p, e);
       else { this.#settle(p, e); this.#failAll(err("protocol", "beat: reply stream desynced")); }
+    }
+  }
+
+  // One reply consumed for a general-path pipeline entry: results
+  // fill in place, the entry leaves the FIFO only at the end.
+  // -ERR is a per-command outcome; protocol garbage desyncs.
+  #onPipeLine(p, s, start, end) {
+    const pipe = p.pipe;
+    try {
+      if (pipe.arrayLeft > 0) {
+        pipe.arrayItems.push(parseRange(s, start, end));
+        if (--pipe.arrayLeft === 0) {
+          pipe.results[pipe.idx++] = { ok: true, value: pipe.arrayItems };
+          pipe.arrayItems = null;
+        }
+      } else if (s.charCodeAt(start) === 42) { // *n array reply
+        const n = parseIntRange(s, start + 1, end);
+        if (n < -1) throw err("protocol", `beat: bad array reply ${JSON.stringify(s.slice(start, end))}`);
+        if (n <= 0) pipe.results[pipe.idx++] = { ok: true, value: n === -1 ? null : [] };
+        else { pipe.arrayLeft = n; pipe.arrayItems = []; }
+      } else {
+        const value = parseRange(s, start, end); // parse before idx++: a throw must not skip a slot
+        pipe.results[pipe.idx++] = { ok: true, value };
+      }
+      if (pipe.idx === pipe.results.length) this.#settle(p, null, pipe.results);
+    } catch (e) {
+      if (e.kind === "server") {
+        pipe.results[pipe.idx++] = { ok: false, error: e };
+        if (pipe.idx === pipe.results.length) this.#settle(p, null, pipe.results);
+      } else {
+        this.#settle(p, e);
+        this.#failAll(err("protocol", "beat: reply stream desynced"));
+      }
     }
   }
 
@@ -607,7 +694,7 @@ export class Client {
     this.#single = false;
     this.#singleResolve = null; this.#singleReject = null; this.#singleMap = null;
     this.#singleArrayLeft = 0; this.#singleArrayItems = null;
-    if (this.#singleTimer) { clearTimeout(this.#singleTimer); this.#singleTimer = null; }
+    this.#singleDeadline = 0;
     if (e) reject(e);
     else if (map) { try { resolve(map(value)); } catch (me) { reject(me); } }
     else resolve(value);
@@ -650,7 +737,6 @@ export class Client {
           results[idx++] = { ok: false, error: e };
         } else {
           this.#bulk = null;
-          if (b.timer) clearTimeout(b.timer);
           b.reject(e);
           this.#failAll(err("protocol", "beat: reply stream desynced"));
           return -1;
@@ -671,7 +757,6 @@ export class Client {
   }
   #bulkDone(b) {
     this.#bulk = null;
-    if (b.timer) clearTimeout(b.timer);
     b.resolve(b.results);
   }
 
@@ -679,7 +764,6 @@ export class Client {
     this.#head++;
     if (this.#head === this.#pending.length) { this.#pending.length = 0; this.#head = 0; }
     else if (this.#head > 1024) { this.#pending = this.#pending.slice(this.#head); this.#head = 0; }
-    if (p.timer) clearTimeout(p.timer);
     if (p.cleanup) p.cleanup();
     if (e) p.reject(e);
     else if (p.map) {
@@ -693,14 +777,14 @@ export class Client {
     if (opts?.signal?.aborted) return Promise.reject(err("canceled", "beat: canceled")); // sends nothing
     if (!this.#v2 && !internal && !opts?.signal && this.#idle) return this.#singleOp(line, opts, null);
     return new Promise((resolve, reject) => {
-      this.#pushEntry(makeEntry(resolve, reject, null, line), opts, true);
+      this.#pushEntry(makeEntry(resolve, reject, null, line), opts);
     });
   }
 
-  // Seq fast path: idle connection, no abort signal. One entry, one
-  // write, no outbox/queue/flush machinery. A deadline (if any) is
-  // a single timer; expiry kills the connection like the general
-  // path (reply stream can no longer be trusted in sync).
+  // Seq fast path: idle connection, no abort signal. One write,
+  // no outbox/queue/flush machinery. A deadline (if any) rides
+  // the shared timer; expiry kills the connection like the
+  // general path (reply stream can no longer be trusted in sync).
   #singleOp(line, opts, map) {
     return new Promise((resolve, reject) => {
       this.#single = true;
@@ -709,24 +793,22 @@ export class Client {
       this.#singleMap = map;
       const timeoutMs = opts?.timeoutMs ?? this.#timeoutMs;
       if (timeoutMs > 0) {
-        this.#singleTimer = setTimeout(() => this.#failAll(err("timeout", "beat: operation timeout")), timeoutMs);
-        this.#singleTimer.unref?.();
+        this.#singleDeadline = Date.now() + timeoutMs;
+        this.#armTimer(this.#singleDeadline);
       }
       this.#sock.write(line); // write errors surface via socket 'error'
     });
   }
 
-  // Shared entry wiring: deadline timer, abort handling, outbox queue.
-  #pushEntry(p, opts, withTimer, skipOutbox = false) {
-    const signal = opts?.signal;
+  // Shared entry wiring: deadline (shared timer), abort handling,
+  // outbox queue.
+  #pushEntry(p, opts, skipOutbox = false) {
     const timeoutMs = opts?.timeoutMs ?? this.#timeoutMs;
-    if (withTimer && timeoutMs > 0) {
-      p.timer = setTimeout(() => {
-        // Deadline: reply stream can no longer be trusted in sync.
-        this.#failAll(err("timeout", "beat: operation timeout"));
-      }, timeoutMs);
-      p.timer.unref?.();
+    if (timeoutMs > 0) {
+      p.deadline = Date.now() + timeoutMs;
+      this.#armTimer(p.deadline);
     }
+    const signal = opts?.signal;
     if (signal) {
       p.onAbort = () => {
         if (!p.written) {
@@ -743,12 +825,8 @@ export class Client {
       };
       signal.addEventListener("abort", p.onAbort, { once: true });
     }
-    if (signal) { // timer alone needs no cleanup closure: settle clears it
-      p.cleanup = () => {
-        if (p.timer) clearTimeout(p.timer);
-        if (p.onAbort) signal.removeEventListener("abort", p.onAbort);
-      };
-    }
+    if (signal) // deadline alone needs no cleanup: the shared timer rescans
+      p.cleanup = () => { if (p.onAbort) signal.removeEventListener("abort", p.onAbort); };
     (this.#pending ??= []).push(p);
     if (skipOutbox) return;
     (this.#outbox ??= []).push(p);
@@ -792,9 +870,11 @@ export class Client {
 
   /** Generic command: any protocol verb, typed reply (+/$/:/*). */
   command(name, ...args) {
-    // Allow command(name, ...args, {signal, timeoutMs}) via last-arg opts
-    // only through commandOpts; keep this signature clean for speed.
-    try { return this.#enqueue(this.#lineFor(cmd(name, ...args))); }
+    // Opts go through commandOpts; keep this signature clean for speed.
+    for (let i = 0; i < args.length; i++)
+      if (typeof args[i] !== "string" && !Buffer.isBuffer(args[i]) && !(args[i] instanceof Uint8Array))
+        args[i] = String(args[i]);
+    try { return this.#enqueue(this.#lineFor({ name, args })); }
     catch (e) { return Promise.reject(e); }
   }
   commandOpts(c, opts) {
@@ -808,78 +888,70 @@ export class Client {
    * [{ok:true,value} | {ok:false,error}]. Transport failure rejects
    * the whole pipeline (results before the failure are lost to the
    * caller — check error.kind; writes may or may not have applied).
+   * Every path is one pending entry/collector for the whole
+   * pipeline (idle bulk, HELLO 2 framed, or queued/signal general
+   * FIFO), replies filling results in place; repeated shapes reuse
+   * the prebuilt payload after a flat snapshot compare (or, for a
+   * reused Batch, a version check with no compare at all).
    */
   pipeline(cmds, opts) { return this.#pipeline(cmds, opts, null); }
   pipelineBatch(batch, opts) { return this.#pipeline(batch.cmds, opts, batch); }
   #pipeline(cmds, opts, batch) {
-    let lines, payload;
+    let payload;
     const cached = this.#pipeCache;
     if (batch && cached && cached.batch === batch && cached.version === batch.version) {
       // Same Batch, unmutated since cached (version bumps on add/reset):
       // payload is exact, no per-command compare.
-      lines = cached.lines; payload = cached.payload;
-    } else if (cached && cached.snap.length === cmds.length && snapEqual(cached.snap, cmds)) {
-      // Plain cmds array: compare against a snapshot, never array
-      // identity — callers may mutate the array in place, so identity
-      // alone would resend the previous pipeline's lines.
-      lines = cached.lines; payload = cached.payload;
+      payload = cached.payload;
+    } else if (cached && cached.count === cmds.length && flatEqual(cached.flat, cmds)) {
+      payload = cached.payload;
       if (batch) { cached.batch = batch; cached.version = batch.version; }
     } else {
-      try { lines = cmds.map((c) => this.#lineFor(c)); } // validate all before sending
-      catch (e) { return Promise.reject(e); }
-      payload = this.#v2 ? Buffer.concat(lines) : lines.join("");
-      this.#pipeCache = {
-        snap: cmds.map((c) => ({ name: c.name, args: [...c.args] })),
-        lines, payload,
-        batch: batch ?? null, version: batch ? batch.version : -1,
-      };
+      try {
+        // Validate all before sending; build payload + flat
+        // snapshot [name, argc, args...] in one pass.
+        const parts = new Array(cmds.length);
+        const flat = [];
+        for (let i = 0; i < cmds.length; i++) {
+          const c = cmds[i];
+          parts[i] = this.#lineFor(c); // throws invalid_token
+          flat.push(c.name, c.args.length);
+          for (let j = 0; j < c.args.length; j++) flat.push(c.args[j]);
+        }
+        payload = this.#v2 ? Buffer.concat(parts) : parts.join("");
+        this.#pipeCache = {
+          flat, count: cmds.length, payload,
+          batch: batch ?? null, version: batch ? batch.version : -1,
+        };
+      } catch (e) { return Promise.reject(e); }
     }
     if (this.#closed || this.#closing) return Promise.reject(err("closed", "beat: client closed"));
     if (opts?.signal?.aborted) return Promise.reject(err("canceled", "beat: canceled"));
-    if (lines.length === 0) return Promise.resolve([]);
-    if (this.#v2) {
-      // Framed pipeline: one pending entry for the whole batch,
-      // replies fill results in place (see #onPipeFrame).
-      return new Promise((done, fail) => {
-        const entry = makeEntry(done, fail, null, "");
-        entry.written = true;
-        entry.pipe = { results: new Array(lines.length), idx: 0 };
-        this.#pushEntry(entry, opts, true, true);
-        this.#flush(); // queued concurrent ops first: wire order = pending order
-        this.#sock.write(payload);
-      });
-    }
-    if (!opts?.signal && this.#idle) {
+    if (cmds.length === 0) return Promise.resolve([]);
+    if (!this.#v2 && !opts?.signal && this.#idle) {
       // Bulk fast path: one collector object, one write, replies
-      // parsed straight into the results array.
+      // parsed straight into the results array in a chunk loop.
       return new Promise((resolve, reject) => {
-        const b = { resolve, reject, results: new Array(lines.length), idx: 0, arrayLeft: 0, arrayItems: null, timer: null };
+        const b = { resolve, reject, results: new Array(cmds.length), idx: 0, arrayLeft: 0, arrayItems: null, deadline: 0 };
+        this.#bulk = b;
         const timeoutMs = opts?.timeoutMs ?? this.#timeoutMs;
         if (timeoutMs > 0) {
-          b.timer = setTimeout(() => this.#failAll(err("timeout", "beat: operation timeout")), timeoutMs);
-          b.timer.unref?.();
+          b.deadline = Date.now() + timeoutMs;
+          this.#armTimer(b.deadline);
         }
-        this.#bulk = b;
         this.#sock.write(payload);
       });
     }
+    // General path (HELLO 2 framed, queued behind in-flight ops,
+    // or abort signal): still ONE pending entry for the whole
+    // pipeline — replies fill results[idx++] in place
+    // (#onPipeLine / #onPipeFrame), one deadline, one abort
+    // listener, no per-command entry/closure.
     return new Promise((done, fail) => {
-      const results = new Array(lines.length);
-      let left = lines.length, settled = false;
-      for (let i = 0; i < lines.length; i++) {
-        const idx = i;
-        const entry = makeEntry(
-          (v) => { results[idx] = { ok: true, value: v }; if (--left === 0 && !settled) { settled = true; done(results); } },
-          (e) => {
-            if (e.kind === "server") { // per-command outcome, conn stays usable
-              results[idx] = { ok: false, error: e };
-              if (--left === 0 && !settled) { settled = true; done(results); }
-            } else if (!settled) { settled = true; fail(e); } // transport failure
-          },
-          null, "");
-        entry.written = true;
-        this.#pushEntry(entry, opts, i === 0, true); // one deadline timer; payload written below
-      }
+      const entry = makeEntry(done, fail, null, "");
+      entry.written = true;
+      entry.pipe = { results: new Array(cmds.length), idx: 0, arrayLeft: 0, arrayItems: null };
+      this.#pushEntry(entry, opts, true); // skipOutbox: payload written below
       this.#flush(); // queued concurrent ops first: wire order = pending order
       this.#sock.write(payload); // one write, prebuilt for repeated shapes
     });
@@ -920,7 +992,7 @@ export class Client {
       const p = this.commandOpts(cmd(name, a, b), opts);
       return map ? p.then(map) : p;
     }
-    b = String(b);
+    if (typeof b !== "string") b = String(b);
     const slot = this.#fastCache?.[name];
     let line;
     if (slot && slot.a === a && slot.b === b) line = slot.line;
@@ -936,7 +1008,7 @@ export class Client {
     if (opts?.signal?.aborted) return Promise.reject(err("canceled", "beat: canceled"));
     if (!this.#v2 && !opts?.signal && this.#idle) return this.#singleOp(line, opts, map ?? null);
     return new Promise((resolve, reject) => {
-      this.#pushEntry(makeEntry(resolve, reject, map ?? null, line), opts, true);
+      this.#pushEntry(makeEntry(resolve, reject, map ?? null, line), opts);
     });
   }
 
@@ -1101,17 +1173,19 @@ class Subscription {
       });
       sock.on("data", (d) => {
         if (this.#v2) return this.#onFrameData(d);
-        let s = this.#buf + d.toString("latin1");
+        const chunk = d.toString("latin1");
+        const s = this.#buf ? this.#buf + chunk : chunk;
         let start = 0;
         for (;;) {
           const nl = s.indexOf("\n", start);
           if (nl < 0) break;
-          let line = s.slice(start, nl);
-          if (line.endsWith("\r")) line = line.slice(0, -1);
+          let end = nl;
+          if (end > start && s.charCodeAt(end - 1) === 13) end--; // \r\n
+          const line = s.slice(start, end);
           start = nl + 1;
           this.#onLine(line);
         }
-        this.#buf = s.slice(start);
+        this.#buf = start < s.length ? s.slice(start) : "";
       });
       sock.on("close", () => { if (!this.#acked) this.#ackReject?.(err("io", "beat: connection closed by peer")); this.#end(); });
     });

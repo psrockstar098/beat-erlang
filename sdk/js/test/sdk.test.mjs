@@ -394,3 +394,95 @@ test("psubscribe + channels + unsubscribe counts", async () => {
   await sub.close();
   await c.close();
 });
+
+test("pipeline: array reply + per-command -ERR inside one pipeline", async () => {
+  const c = await connect(opts);
+  const s = uniq("ps"), k = uniq("pk");
+  await c.addSet(s, "a"); await c.addSet(s, "b"); await c.set(k, "v");
+  const r = await c.pipeline([
+    cmd("MEMBERS", s), cmd("NOSUCHCMD"), getCmd(k), incrCmd(uniq("pn")),
+  ]);
+  assert.equal(r[0].ok, true);
+  assert.deepEqual([...r[0].value].sort(), ["a", "b"]);
+  assert.equal(r[1].ok, false);
+  assert.equal(kind(r[1].error), "server");
+  assert.deepEqual(r[2], { ok: true, value: "v" });
+  assert.deepEqual(r[3], { ok: true, value: 1 });
+  await c.ping(); // stream still in sync after array + error
+  // General path (abort signal present, so no bulk collector):
+  // still one pending entry, same array/-ERR semantics.
+  const ac = new AbortController();
+  const r2 = await c.pipeline(
+    [cmd("MEMBERS", s), cmd("NOSUCHCMD"), getCmd(k)],
+    { signal: ac.signal });
+  assert.deepEqual([...r2[0].value].sort(), ["a", "b"]);
+  assert.equal(r2[1].ok, false);
+  assert.equal(kind(r2[1].error), "server");
+  assert.deepEqual(r2[2], { ok: true, value: "v" });
+  await c.ping();
+  // Mutating a cmd object in place must not resend cached lines
+  // (flat snapshot compare, not array/cmd identity).
+  const cmds = [setCmd(k, "one"), getCmd(k)];
+  assert.equal((await c.pipeline(cmds))[1].value, "one");
+  cmds[0].args[1] = "two";
+  assert.equal((await c.pipeline(cmds))[1].value, "two");
+  await c.close();
+});
+
+test("shared deadline timer: many sequential timed ops, then real timeout", async (t) => {
+  const c = await connect({ ...opts, timeoutMs: 5000 });
+  const k = uniq("tk");
+  for (let i = 0; i < 50; i++) { await c.set(k, "v"); assert.equal(await c.get(k), "v"); }
+  // Concurrent timed ops + a timed pipeline ride the same timer.
+  await Promise.all(Array.from({ length: 32 }, () => c.get(k)));
+  assert.equal((await c.pipeline([getCmd(k), getCmd(k)]))[1].value, "v");
+  await c.close();
+  if (REAL) return;
+  // Deadline still enforced when a reply never arrives in time,
+  // and a pipeline deadline rejects the whole pipeline once.
+  const slow = await startMock({ delayMs: 300 });
+  const c2 = await connect({ host: "127.0.0.1", port: slow.port, timeoutMs: 50 });
+  await assert.rejects(c2.pipeline([setCmd("a", "b"), getCmd("a")]),
+    (e) => kind(e) === "timeout");
+  assert.equal(c2.closed, true);
+  await c2.close();
+  // A short per-op deadline rearms earlier than the long connect
+  // deadline already armed on the shared timer.
+  const c3 = await connect({ host: "127.0.0.1", port: slow.port, timeoutMs: 5000 });
+  await c3.get("k"); // arms the shared timer ~5s out, completes in 300ms
+  await assert.rejects(c3.get("k", { timeoutMs: 50 }),
+    (e) => kind(e) === "timeout");
+  assert.equal(c3.closed, true);
+  await c3.close(); await slow.close();
+});
+
+test("split-packet replies parse by range (mock only)", async (t) => {
+  if (REAL) return t.skip("mock-only");
+  const net = await import("node:net");
+  const srv = net.createServer((sock) => {
+    sock.on("data", async (d) => {
+      const line = String(d);
+      const parts = line.startsWith("GET") ? ["$val", "ue123", "\r\n"]
+        : line.startsWith("INCR") ? [":", "42", "\n"]
+        : ["+O", "K\n"];
+      for (const part of parts) {
+        sock.write(part);
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    });
+    sock.on("error", () => {});
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const c = await connect({ host: "127.0.0.1", port: srv.address().port, timeoutMs: 2000 });
+  assert.equal(await c.get("k"), "value123");
+  assert.equal(await c.incr("n"), 42);
+  await c.set("k", "v");
+  await c.close();
+  srv.closeAllConnections?.(); srv.close();
+});
+
+test("localAddress binds source IP", async () => {
+  const c = await connect({ ...opts, localAddress: "127.0.0.2" });
+  await c.ping();
+  await c.close();
+});
