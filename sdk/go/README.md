@@ -51,3 +51,48 @@ Non-Linux uses the net.Conn path automatically.
 Test (server running): `BEAT_ADDR=127.0.0.1:5555 go test ./...`
 (mTLS test also needs `BEAT_TLS_ADDR/CA/CERT/KEY`).
 Example: `go run ./example 127.0.0.1:5555`
+
+## Protocol v2.2.1
+
+`Connect`/`ConnectOptions` negotiate BEAT v2 (binary frames, HELLO
+with directional limits) by default and fall back to v1 against a
+v1-only server. `Options.Protocol` selects `ProtocolAuto` (default),
+`ProtocolV2`, or `ProtocolV1`. Fallback never happens when
+`Options.AuthToken` is set (downgrade protection). `c.Proto()` and
+`c.Hello()` report the negotiated session.
+
+v2 surface: binary-safe values (up to the negotiated 1MiB
+`max_value`), full command set (sets, hashes, MGET/MSET, SCAN,
+STATS, EXPIRE/TTL in ms), `Pipeline` (one write, FIFO replies),
+`BatchEnvelope` (one BATCH frame, one WAL barrier, **not** a
+transaction — per-slot results report partial failure), QUIET
+fire-and-forget writes (`SetQuiet`, `PublishQuiet`, `Cmd.Quiet()` —
+success means flushed, never applied/durable), pub/sub on the same
+connection with PUSH demux (`Subscribe`/`PSubscribe`, `Options.OnPush`),
+per-op extensions via `Cmd.WithOptions(OpOptions{...})` (durability
+L0-L3, server deadline, 16-byte idempotency key, trace id), and
+`MuxClient` for concurrent auto-batching over one connection
+(same-tick coalescing, correlation-id demux, no artificial delay).
+
+Errors are structured: `*beat.Error` carries `Code`,
+`ExecutionState` (`NotExecuted` / `MaybeCommitted` /
+`ExecutedPartial` / `ExecutedFailed`), `Retryable`, and partial
+outcome detail (`AppliedCount`, `Bitmap`). `SafeToRetry(err)` is
+true only for `NotExecuted`; `MaybeCommittedErr(err)` marks outcomes
+that must never be auto-retried. Timeout/IO after a frame is flushed
+maps to `MaybeCommitted`. The SDK never retries a mutation.
+
+Many connections: the Linux blocking-fd fast path is admitted
+automatically up to a global cap (sequential clients keep it);
+beyond that, and for large pools, clients use the netpoller path
+automatically — no manual `NoFastPath` workaround needed.
+`MuxClient` always uses the netpoller.
+
+AUTH: set `Options.AuthToken`; refused over plaintext unless
+`AllowInsecureAuth` (loopback dev only). mTLS via `Options.TLS`.
+
+Tests/bench: `go test ./...` (codec golden vectors + integration
+against the spec test double in `bench/mockserver`, built on
+demand). Real server: `BEAT_V2_ADDR=host:port go test -run
+TestV2RealServer .` or `./test-real-server.sh host:port`.
+Bench vs raw v1/raw v2: `go run ./bench/v2bench -addr host:port`.

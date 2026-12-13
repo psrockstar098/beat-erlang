@@ -64,6 +64,15 @@ func NewPool(opts PoolOptions) (*Pool, error) {
 			return nil, errors.New("beat: PoolOptions needs Addr or Dial")
 		}
 		addr, o := opts.Addr, opts.Options
+		// Many-connection pools default to the netpoller path:
+		// blocking-fd clients hold an OS thread each while waiting,
+		// which does not scale to thousands of connections. No
+		// manual NoFastPath workaround needed; small pools keep
+		// the fast path. (Connect also admits fast-path clients
+		// automatically up to a global cap.)
+		if int64(size) > fastPathLimit() {
+			o.NoFastPath = true
+		}
 		dial = func(ctx context.Context) (*Client, error) {
 			return ConnectContext(ctx, addr, o)
 		}

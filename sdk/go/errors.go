@@ -90,7 +90,13 @@ func Kind(err error) ErrorKind {
 		return KindOK
 	}
 	var se *ServerError
+	var ve *Error
 	switch {
+	case errors.As(err, &ve):
+		if ve.kind != KindOK {
+			return ve.kind
+		}
+		return KindServer
 	case errors.As(err, &se):
 		return KindServer
 	case errors.Is(err, ErrInvalidToken):

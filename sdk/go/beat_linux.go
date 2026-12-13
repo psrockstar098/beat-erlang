@@ -117,3 +117,13 @@ func closeFd(fd int) error {
 func shutdownFd(fd int) {
 	_ = syscall.Shutdown(fd, syscall.SHUT_RDWR)
 }
+
+// setFdTimeout sets SO_RCVTIMEO/SO_SNDTIMEO (0 clears).
+func setFdTimeout(fd int, d time.Duration) {
+	var tv syscall.Timeval
+	if d > 0 {
+		tv = syscall.NsecToTimeval(d.Nanoseconds())
+	}
+	_ = syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv)
+	_ = syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_SNDTIMEO, &tv)
+}

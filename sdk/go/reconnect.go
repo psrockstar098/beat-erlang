@@ -159,6 +159,20 @@ func (c *Client) Reconnect(ctx context.Context, policy Backoff) error {
 	}
 	c.conn, c.fd = nc.conn, nc.fd
 	c.deadlineAt = nc.deadlineAt
+	c.proto, c.hello = nc.proto, nc.hello
+	c.fastCounted = nc.fastCounted
+	c.inLo, c.inHi = 0, 0
 	c.closed = false
+	// Redial + HELLO done; restore subscriptions, then the hook.
+	// Writes are never replayed.
+	if err := c.resubscribe(); err != nil {
+		c.closed = true
+		return err
+	}
+	if c.opts.OnReconnect != nil {
+		if err := c.opts.OnReconnect(c); err != nil {
+			return err
+		}
+	}
 	return nil
 }

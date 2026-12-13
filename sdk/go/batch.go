@@ -66,3 +66,37 @@ func (b *Batch) Cmds() []Cmd { return b.cmds }
 func (c *Client) PipelineBatch(b *Batch, results []Result) ([]Result, error) {
 	return c.PipelineInto(b.cmds, results)
 }
+
+func (b *Batch) IncrBy(key string, d int64) *Batch {
+	b.cmds = append(b.cmds, IncrBy(key, d))
+	return b
+}
+func (b *Batch) DelSet(key, member string) *Batch {
+	b.cmds = append(b.cmds, DelSet(key, member))
+	return b
+}
+func (b *Batch) Card(key string) *Batch { b.cmds = append(b.cmds, Card(key)); return b }
+func (b *Batch) Publish(channel string, payload []byte) *Batch {
+	b.cmds = append(b.cmds, Publish(channel, payload))
+	return b
+}
+func (b *Batch) HSet(key, field, value string) *Batch {
+	b.cmds = append(b.cmds, HSet(key, field, value))
+	return b
+}
+func (b *Batch) HGet(key, field string) *Batch {
+	b.cmds = append(b.cmds, HGet(key, field))
+	return b
+}
+
+// Add appends any Cmd (e.g. with WithOptions/Quiet).
+func (b *Batch) Add(cmd Cmd) *Batch { b.cmds = append(b.cmds, cmd); return b }
+
+// Envelope sends the batch as one BATCH frame (v2; Pipeline on v1).
+// Not a transaction: per-slot results report partial failure.
+func (c *Client) Envelope(b *Batch, results []Result) ([]Result, error) {
+	if c.proto != 2 {
+		return c.PipelineInto(b.cmds, results)
+	}
+	return c.execV2Into(b.cmds, results, true)
+}
