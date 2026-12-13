@@ -30,12 +30,62 @@ type MuxClient struct {
 	closeOnce sync.Once
 	wg        sync.WaitGroup
 
-	mu      sync.Mutex
-	pending map[uint32]*muxReq
-	nextID  uint32
-	err     error // terminal transport error
-	writeMu sync.Mutex
-	subs    []sub
+	mu       sync.Mutex
+	pending  map[uint32]*muxReq // overflow only (ring full)
+	ring     [16384]*muxReq     // pending by id & mask, the hot path
+	nextID   uint32
+	err      error // terminal transport error
+	writeMu  sync.Mutex
+	subs     []sub
+	flushBuf []byte // flusher goroutine only
+	quietBuf []*muxReq
+}
+
+var muxReqPool = sync.Pool{New: func() any {
+	return &muxReq{res: make(chan muxRes, 1)}
+}}
+
+// putPendingLocked registers req under its id. Caller holds mu.
+func (m *MuxClient) putPendingLocked(req *muxReq) {
+	slot := &m.ring[req.id&(uint32(len(m.ring))-1)]
+	if *slot == nil {
+		*slot = req
+		return
+	}
+	if m.pending == nil {
+		m.pending = make(map[uint32]*muxReq)
+	}
+	m.pending[req.id] = req
+}
+
+// takePendingLocked removes and returns the req for id, or nil.
+// Caller holds mu.
+func (m *MuxClient) takePendingLocked(id uint32) *muxReq {
+	slot := &m.ring[id&(uint32(len(m.ring))-1)]
+	if *slot != nil && (*slot).id == id {
+		req := *slot
+		*slot = nil
+		return req
+	}
+	req := m.pending[id]
+	delete(m.pending, id)
+	return req
+}
+
+// drainPendingLocked removes every pending req. Caller holds mu.
+func (m *MuxClient) drainPendingLocked() []*muxReq {
+	var out []*muxReq
+	for i, req := range m.ring {
+		if req != nil {
+			out = append(out, req)
+			m.ring[i] = nil
+		}
+	}
+	for id, req := range m.pending {
+		out = append(out, req)
+		delete(m.pending, id)
+	}
+	return out
 }
 
 type muxReq struct {
@@ -65,6 +115,10 @@ type MuxOptions struct {
 
 // DialMux connects and negotiates v2 (HAS_ID required). ProtocolAuto
 // is upgraded to require v2: muxing needs correlation ids.
+// Options.Timeout bounds dial + negotiation only: the reader
+// goroutine owns the socket with no absolute deadline (a per-op
+// deadline would kill the mux Timeout after dial). Use
+// SubmitContext for per-operation deadlines.
 func DialMux(addr string, mo MuxOptions) (*MuxClient, error) {
 	opts := mo.Options
 	opts.NoFastPath = true // reader goroutine + netpoller, by design
@@ -81,11 +135,14 @@ func DialMux(addr string, mo MuxOptions) (*MuxClient, error) {
 		return nil, &Error{Code: CodeFeature, State: NotExecuted, kind: KindServer,
 			Message: "MuxClient requires v2 with HAS_ID"}
 	}
+	if c.conn != nil {
+		_ = c.conn.SetDeadline(time.Time{})
+		c.deadlineAt = time.Time{}
+	}
 	m := &MuxClient{
 		c: c, addr: addr, opts: opts,
-		queue:   make(chan *muxReq, 4096),
-		done:    make(chan struct{}),
-		pending: make(map[uint32]*muxReq),
+		queue: make(chan *muxReq, 4096),
+		done:  make(chan struct{}),
 	}
 	mo.maxBatch = mo.MaxBatch
 	if mo.maxBatch <= 0 {
@@ -108,26 +165,62 @@ func (m *MuxClient) Hello() *HelloInfo { return m.c.hello }
 // concurrent use. QUIET commands complete once flushed (sent, not
 // applied — see SetQuiet semantics).
 func (m *MuxClient) Submit(cmd Cmd) (Result, error) {
-	return m.SubmitContext(context.Background(), cmd)
+	req := muxReqPool.Get().(*muxReq)
+	req.cmd = cmd
+	req.id = 0
+	select {
+	case m.queue <- req:
+	case <-m.done:
+		muxReqPool.Put(req)
+		return Result{}, m.terminalErr()
+	}
+	select {
+	case out := <-req.res:
+		muxReqPool.Put(req)
+		return out.r, out.err
+	case <-m.done:
+		// Terminal failure raced the queue send: the flusher may
+		// be gone, so the req might never be answered. Not pooled:
+		// a late answer may still land in req.res.
+		select {
+		case out := <-req.res:
+			return out.r, out.err
+		default:
+			return Result{}, m.terminalErr()
+		}
+	}
 }
 
 // SubmitContext is Submit with cancellation. On ctx expiry it sends
 // a best-effort CANCEL for the correlation id and returns a
 // MAYBE_COMMITTED error wrapping ctx.Err(): the op may still apply.
 func (m *MuxClient) SubmitContext(ctx context.Context, cmd Cmd) (Result, error) {
-	req := &muxReq{cmd: cmd, res: make(chan muxRes, 1)}
+	req := muxReqPool.Get().(*muxReq)
+	req.cmd = cmd
+	req.id = 0
 	select {
 	case m.queue <- req:
 	case <-m.done:
+		muxReqPool.Put(req)
 		return Result{}, m.terminalErr()
 	case <-ctx.Done():
+		muxReqPool.Put(req)
 		return Result{}, &Error{State: NotExecuted, Message: "canceled before submit",
 			cause: ctx.Err(), kind: KindCanceled}
 	}
 	select {
 	case out := <-req.res:
+		muxReqPool.Put(req)
 		return out.r, out.err
+	case <-m.done:
+		select {
+		case out := <-req.res:
+			return out.r, out.err
+		default:
+			return Result{}, m.terminalErr()
+		}
 	case <-ctx.Done():
+		// Not pooled: the late reply may still land in req.res.
 		m.cancel(req)
 		return Result{}, &Error{State: MaybeCommitted, Message: "canceled in flight",
 			cause: ctx.Err(), kind: KindCanceled}
@@ -138,7 +231,7 @@ func (m *MuxClient) cancel(req *muxReq) {
 	m.mu.Lock()
 	id := req.id
 	if id != 0 {
-		delete(m.pending, id)
+		m.takePendingLocked(id)
 	}
 	m.mu.Unlock()
 	if id == 0 {
@@ -208,7 +301,7 @@ func (m *MuxClient) flusher(mo MuxOptions) {
 
 // flush encodes and writes one batch. Returns false when terminal.
 func (m *MuxClient) flush(batch []*muxReq) bool {
-	buf := make([]byte, 0, len(batch)*24)
+	buf := m.flushBuf[:0]
 	m.mu.Lock()
 	if m.err != nil {
 		err := m.err
@@ -225,21 +318,37 @@ func (m *MuxClient) flush(batch []*muxReq) bool {
 		}
 		req.id = m.nextID
 		if !req.cmd.opts.Quiet {
-			m.pending[req.id] = req
+			m.putPendingLocked(req)
 		}
 	}
 	m.mu.Unlock()
 
+	// Collect quiet reqs before the write: after it, replies may
+	// complete reqs and submitters may pool+reuse them, so the
+	// flusher must not touch batch reqs again.
+	quiet := m.quietBuf[:0]
 	for _, req := range batch {
+		if noOpts(req.cmd) {
+			if nb, ok := m.c.fastEncodeSimpleID(buf, req.cmd, req.id, true); ok {
+				buf = nb
+				continue
+			}
+		}
 		var err error
 		buf, err = m.c.encodeCmdV2(buf, req.cmd, req.id, true)
 		if err != nil {
 			m.mu.Lock()
-			delete(m.pending, req.id)
+			m.takePendingLocked(req.id)
 			m.mu.Unlock()
 			req.res <- muxRes{err: err}
+			continue
+		}
+		if req.cmd.opts.Quiet {
+			quiet = append(quiet, req)
 		}
 	}
+	m.quietBuf = quiet
+	m.flushBuf = buf
 	if len(buf) == 0 {
 		return true
 	}
@@ -250,10 +359,8 @@ func (m *MuxClient) flush(batch []*muxReq) bool {
 		m.fail(clientErr(Kind(err), MaybeCommitted, "mux write failed", wrapIO(err)))
 		return false
 	}
-	for _, req := range batch {
-		if req.cmd.opts.Quiet {
-			req.res <- muxRes{r: Result{DurabilityAchieved: -1}}
-		}
+	for _, req := range quiet {
+		req.res <- muxRes{r: Result{DurabilityAchieved: -1}}
 	}
 	return true
 }
@@ -275,8 +382,7 @@ func (m *MuxClient) reader() {
 			continue // unsolicited; stream stays in sync by framing
 		}
 		m.mu.Lock()
-		req := m.pending[f.id]
-		delete(m.pending, f.id)
+		req := m.takePendingLocked(f.id)
 		m.mu.Unlock()
 		if req == nil {
 			continue // canceled earlier; drop late reply
@@ -293,8 +399,7 @@ func (m *MuxClient) fail(err error) {
 	if m.err == nil {
 		m.err = err
 	}
-	pending := m.pending
-	m.pending = make(map[uint32]*muxReq)
+	pending := m.drainPendingLocked()
 	m.mu.Unlock()
 	for _, req := range pending {
 		req.res <- muxRes{err: err}
@@ -311,14 +416,20 @@ func (m *MuxClient) Close() error {
 		if m.err == nil {
 			m.err = clientErr(KindClosed, MaybeCommitted, "mux closed", ErrClosed)
 		}
-		pending := m.pending
-		m.pending = make(map[uint32]*muxReq)
+		pending := m.drainPendingLocked()
 		termErr := m.err
 		m.mu.Unlock()
 		for _, req := range pending {
 			req.res <- muxRes{err: termErr}
 		}
-		err = m.c.Close()
+		// Reader/flusher goroutines own the client; close only
+		// the socket so their IO fails, without mutating client
+		// fields under them (no QUIT handshake on a mux).
+		if m.c.conn != nil {
+			err = m.c.conn.Close()
+		} else {
+			err = m.c.Close()
+		}
 	})
 	return err
 }
@@ -352,7 +463,6 @@ func (m *MuxClient) Reconnect(ctx context.Context, policy Backoff) error {
 	m.queue = make(chan *muxReq, 4096)
 	m.done = make(chan struct{})
 	m.closeOnce = sync.Once{}
-	m.pending = make(map[uint32]*muxReq)
 	m.nextID = 0
 	m.err = nil
 	m.wg = sync.WaitGroup{}

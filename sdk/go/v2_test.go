@@ -162,7 +162,7 @@ func TestGoldenDecode(t *testing.T) {
 	if e2.State != ExecutedPartial || e2.AppliedCount != 2 || !e2.HasApplied {
 		t.Errorf("partial: %+v", e2)
 	}
-	p, err := decodePush(decode("reply_push"))
+	p, err := decodePush(decode("reply_push"), nil)
 	if err != nil || p.Channel != "ch" || p.Seq != 5 || p.Epoch != 99 || string(p.Payload) != "hi" {
 		t.Errorf("push: %v %+v", err, p)
 	}

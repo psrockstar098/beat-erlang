@@ -379,25 +379,54 @@ func appendFrame(dst []byte, op byte, flags byte, key, args []byte, id uint32, h
 		flags |= flagHasID
 	}
 	bodyLen := extLen + len(key) + len(args)
-	dst = append(dst, op, flags)
-	dst = binary.LittleEndian.AppendUint16(dst, uint16(len(key)))
-	dst = binary.LittleEndian.AppendUint32(dst, uint32(bodyLen))
-	if hasID {
-		dst = binary.LittleEndian.AppendUint32(dst, id)
-	}
+	dst = appendFrameHeader(dst, op, flags, len(key), bodyLen, id, hasID)
 	dst = appendExt(dst, exts)
 	dst = append(dst, key...)
 	dst = append(dst, args...)
 	return dst
 }
 
+// appendFrameHeader writes the 8-byte header (+ correlation id).
+func appendFrameHeader(dst []byte, op, flags byte, keyLen, bodyLen int, id uint32, hasID bool) []byte {
+	if hasID {
+		flags |= flagHasID
+	}
+	n := len(dst)
+	hdr := 8
+	if hasID {
+		hdr = 12
+	}
+	if hdr == 8 {
+		dst = append(dst, 0, 0, 0, 0, 0, 0, 0, 0)
+	} else {
+		dst = append(dst, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+	}
+	dst[n] = op
+	dst[n+1] = flags
+	binary.LittleEndian.PutUint16(dst[n+2:], uint16(keyLen))
+	binary.LittleEndian.PutUint32(dst[n+4:], uint32(bodyLen))
+	if hasID {
+		binary.LittleEndian.PutUint32(dst[n+8:], id)
+	}
+	return dst
+}
+
+// appendFrameStr is appendFrame with string key/args (no []byte
+// conversions on the hot path), no extensions.
+func appendFrameStr(dst []byte, op, flags byte, key, args string, id uint32, hasID bool) []byte {
+	dst = appendFrameHeader(dst, op, flags, len(key), len(key)+len(args), id, hasID)
+	dst = append(dst, key...)
+	dst = append(dst, args...)
+	return dst
+}
+
 type frame struct {
-	typ   byte
-	flags byte
-	id    uint32
-	hasID bool
-	ext   []extTLV
-	body  []byte // after ext block; aliases read buffer
+	typ    byte
+	flags  byte
+	id     uint32
+	hasID  bool
+	extRaw []byte // validated ext block incl. length prefix, or nil
+	body   []byte // after ext block; aliases read buffer
 }
 
 // parseFrameHeader validates header-only invariants (spec 3.1 order:
@@ -457,9 +486,12 @@ func decodeFrame(buf []byte) (frame, error) {
 			if p+3+l > extLen {
 				return f, clientErr(KindProtocol, MaybeCommitted, "ext TLV overrun", ErrProtocol)
 			}
-			f.ext = append(f.ext, extTLV{body[p], body[p+3 : p+3+l]})
 			p += 3 + l
 		}
+		if p != extLen {
+			return f, clientErr(KindProtocol, MaybeCommitted, "ext TLV tiling mismatch", ErrProtocol)
+		}
+		f.extRaw = body[:extLen]
 		body = body[extLen:]
 	}
 	f.body = body
@@ -467,12 +499,33 @@ func decodeFrame(buf []byte) (frame, error) {
 }
 
 func (f *frame) extVal(typ byte) ([]byte, bool) {
-	for _, e := range f.ext {
-		if e.typ == typ {
-			return e.val, true
+	b := f.extRaw
+	for p := 2; p+3 <= len(b); {
+		l := int(binary.LittleEndian.Uint16(b[p+1:]))
+		if b[p] == typ {
+			return b[p+3 : p+3+l], true
 		}
+		p += 3 + l
 	}
 	return nil, false
+}
+
+// scanReplyExt extracts DURABILITY_ACHIEVED (0x41) and DEDUPED
+// (0x43) in one pass over the validated ext block.
+func (f *frame) scanReplyExt(r *Result) {
+	b := f.extRaw
+	for p := 2; p+3 <= len(b); {
+		l := int(binary.LittleEndian.Uint16(b[p+1:]))
+		if l == 1 {
+			switch b[p] {
+			case 0x41:
+				r.DurabilityAchieved = int(b[p+3])
+			case 0x43:
+				r.Deduped = b[p+3] != 0
+			}
+		}
+		p += 3 + l
+	}
 }
 
 func decodeErrorFrame(f frame) *Error {
@@ -537,7 +590,10 @@ func decodeErrorFrame(f frame) *Error {
 	return e
 }
 
-func decodePush(f frame) (Push, error) {
+// decodePush parses a PUSH frame. subs interns the channel string:
+// a delivery on a known exact subscription reuses its string
+// instead of allocating one per push.
+func decodePush(f frame, subs []sub) (Push, error) {
 	b := f.body
 	if len(b) < 2 {
 		return Push{}, clientErr(KindProtocol, MaybeCommitted, "short PUSH", ErrProtocol)
@@ -547,7 +603,17 @@ func decodePush(f frame) (Push, error) {
 	if p+cl+2 > len(b) {
 		return Push{}, clientErr(KindProtocol, MaybeCommitted, "short PUSH channel", ErrProtocol)
 	}
-	ch := string(b[p : p+cl])
+	ch := ""
+	for _, sub := range subs {
+		if cl > 0 && !sub.pattern && len(sub.channel) == cl &&
+			sub.channel == unsafe.String(&b[p], cl) {
+			ch = sub.channel
+			break
+		}
+	}
+	if ch == "" && cl > 0 {
+		ch = string(b[p : p+cl])
+	}
 	p += cl
 	pl := int(binary.LittleEndian.Uint16(b[p:]))
 	p += 2
@@ -874,7 +940,7 @@ func (c *Client) readReplyV221() (frame, error) {
 }
 
 func (c *Client) deliverPush(f frame) {
-	p, err := decodePush(f)
+	p, err := decodePush(f, c.subs)
 	if err != nil {
 		c.pushDropped++
 		return
@@ -1417,11 +1483,8 @@ func (c *Client) encodeCmdV2(dst []byte, cmd Cmd, id uint32, hasID bool) ([]byte
 // resultFromFrame converts a reply frame into a Result for cmd.
 func resultFromFrame(cmd Cmd, f frame, r *Result) {
 	*r = Result{DurabilityAchieved: -1}
-	if v, ok := f.extVal(0x41); ok && len(v) == 1 {
-		r.DurabilityAchieved = int(v[0])
-	}
-	if v, ok := f.extVal(0x43); ok && len(v) == 1 {
-		r.Deduped = v[0] != 0
+	if f.extRaw != nil {
+		f.scanReplyExt(r)
 	}
 	switch f.typ {
 	case replyOK:
@@ -1490,34 +1553,112 @@ func resultFromFrame(cmd Cmd, f frame, r *Result) {
 
 // fastEncodeSimple encodes common no-option commands without the
 // general validation/extension path. Returns ok=false to fall back.
+// id/hasID carry the mux correlation id (0/false elsewhere).
 func (c *Client) fastEncodeSimple(dst []byte, cmd Cmd) ([]byte, bool) {
+	return c.fastEncodeSimpleID(dst, cmd, 0, false)
+}
+
+func (c *Client) fastEncodeSimpleID(dst []byte, cmd Cmd, id uint32, hasID bool) ([]byte, bool) {
 	h := c.hello
-	if len(cmd.key) == 0 || uint32(len(cmd.key)) > h.MaxKey {
-		return dst, false
-	}
 	value := cmd.value
 	if cmd.hasRaw {
 		value = cmd.raw
 	}
+	if cmd.kind == kindPing {
+		if value != "" {
+			return dst, false
+		}
+		return appendFrameHeader(dst, opPing, 0, 0, 0, id, hasID), true
+	}
+	if len(cmd.key) == 0 || uint32(len(cmd.key)) > h.MaxKey {
+		return dst, false
+	}
+	key := cmd.key
 	switch cmd.kind {
 	case kindGet:
-		return appendFrame(dst, opGet, 0, []byte(cmd.key), nil, 0, false, nil), true
+		return appendFrameStr(dst, opGet, 0, key, "", id, hasID), true
 	case kindSet:
 		if uint32(len(value)) > h.MaxValueToServer {
 			return dst, false
 		}
-		return appendFrame(dst, opSet, 0, []byte(cmd.key), []byte(value), 0, false, nil), true
+		return appendFrameStr(dst, opSet, 0, key, value, id, hasID), true
 	case kindDel:
-		return appendFrame(dst, opDel, 0, []byte(cmd.key), nil, 0, false, nil), true
+		return appendFrameStr(dst, opDel, 0, key, "", id, hasID), true
 	case kindIncr:
-		return appendFrame(dst, opIncr, 0, []byte(cmd.key), nil, 0, false, nil), true
-	case kindIncrBy:
-		return appendFrame(dst, opIncrBy, 0, []byte(cmd.key), i64Args(cmd.num), 0, false, nil), true
-	case kindPing:
-		if value != "" {
+		return appendFrameStr(dst, opIncr, 0, key, "", id, hasID), true
+	case kindCard:
+		return appendFrameStr(dst, opCard, 0, key, "", id, hasID), true
+	case kindTTL:
+		return appendFrameStr(dst, opTTL, 0, key, "", id, hasID), true
+	case kindHGetAll:
+		return appendFrameStr(dst, opHGetAll, 0, key, "", id, hasID), true
+	case kindHLen:
+		return appendFrameStr(dst, opHLen, 0, key, "", id, hasID), true
+	case kindSubscribe:
+		return appendFrameStr(dst, opSubscribe, 0, key, "", id, hasID), true
+	case kindPSubscribe:
+		return appendFrameStr(dst, opPSubscribe, 0, key, "", id, hasID), true
+	case kindPublish:
+		if uint32(len(value)) > h.MaxPushPayload {
 			return dst, false
 		}
-		return appendFrame(dst, opPing, 0, nil, nil, 0, false, nil), true
+		return appendFrameStr(dst, opPublish, 0, key, value, id, hasID), true
+	case kindIncrBy, kindDecrBy, kindSetCtr, kindExpire:
+		op := byte(opIncrBy)
+		num := cmd.num
+		switch cmd.kind {
+		case kindDecrBy:
+			op = opDecrBy
+		case kindSetCtr:
+			op = opSetCtr
+		case kindExpire:
+			op = opExpire
+			if cmd.ttlMs != 0 {
+				num = cmd.ttlMs
+			} else {
+				num = cmd.num * 1000
+			}
+		}
+		dst = appendFrameHeader(dst, op, 0, len(key), len(key)+8, id, hasID)
+		dst = append(dst, key...)
+		var b [8]byte
+		binary.LittleEndian.PutUint64(b[:], uint64(num))
+		return append(dst, b[:]...), true
+	case kindDecr:
+		dst = appendFrameHeader(dst, opDecrBy, 0, len(key), len(key)+8, id, hasID)
+		dst = append(dst, key...)
+		var b [8]byte
+		binary.LittleEndian.PutUint64(b[:], 1)
+		return append(dst, b[:]...), true
+	case kindAddSet, kindDelSet, kindHasSet, kindHGet, kindHDel:
+		member := cmd.value
+		op := byte(opAddSet)
+		switch cmd.kind {
+		case kindDelSet:
+			op = opDelSet
+		case kindHasSet:
+			op = opHasSet
+		case kindHGet:
+			op, member = opHGet, cmd.field
+		case kindHDel:
+			op, member = opHDel, cmd.field
+		}
+		if len(member) > 65535 {
+			return dst, false
+		}
+		dst = appendFrameHeader(dst, op, 0, len(key), len(key)+2+len(member), id, hasID)
+		dst = append(dst, key...)
+		dst = binary.LittleEndian.AppendUint16(dst, uint16(len(member)))
+		return append(dst, member...), true
+	case kindHSet:
+		if len(cmd.field) > 65535 || uint32(len(value)) > h.MaxValueToServer {
+			return dst, false
+		}
+		dst = appendFrameHeader(dst, opHSet, 0, len(key), len(key)+2+len(cmd.field)+len(value), id, hasID)
+		dst = append(dst, key...)
+		dst = binary.LittleEndian.AppendUint16(dst, uint16(len(cmd.field)))
+		dst = append(dst, cmd.field...)
+		return append(dst, value...), true
 	}
 	return dst, false
 }
@@ -1530,7 +1671,110 @@ func (c *Client) execV2(cmds []Cmd, envelope bool) ([]Result, error) {
 	return c.execV2Into(cmds, make([]Result, len(cmds)), envelope)
 }
 
+func noOpts(cmd Cmd) bool {
+	o := cmd.opts
+	return o.Durability == DurabilityServerDefault && !o.Quiet &&
+		o.Deadline == 0 && len(o.IdempotencyKey) == 0 && len(o.TraceID) == 0
+}
+
+// encodeCmdsV2 appends the wire bytes for cmds (one frame each, or
+// one BATCH envelope frame) to dst. Validation happens here, before
+// anything is sent.
+func (c *Client) encodeCmdsV2(dst []byte, cmds []Cmd, envelope bool) ([]byte, error) {
+	if envelope && !c.hello.HasFeature(FeatureBatch) {
+		return dst, &Error{Code: CodeFeature, State: NotExecuted, kind: KindServer,
+			Message: "BATCH not negotiated"}
+	}
+	hdrAt := -1
+	if envelope {
+		hdrAt = len(dst)
+		dst = append(dst, opBatch, flagBatch, 0, 0, 0, 0, 0, 0)
+	}
+	var err error
+	for _, cmd := range cmds {
+		if noOpts(cmd) {
+			if nb, ok := c.fastEncodeSimple(dst, cmd); ok {
+				dst = nb
+				continue
+			}
+		}
+		dst, err = c.encodeCmdV2(dst, cmd, 0, false)
+		if err != nil {
+			return dst, err
+		}
+	}
+	if envelope {
+		bodyLen := len(dst) - hdrAt - 8
+		if uint32(bodyLen) > c.hello.MaxFrameBodyToServer {
+			return dst, &Error{Code: CodeTooLarge, State: NotExecuted, kind: KindProtocol,
+				Message: "batch over max_frame_body", LimitName: "max_frame_body",
+				LimitValue: uint64(c.hello.MaxFrameBodyToServer)}
+		}
+		binary.LittleEndian.PutUint32(dst[hdrAt+4:], uint32(bodyLen))
+	}
+	return dst, nil
+}
+
 func (c *Client) execV2Into(cmds []Cmd, results []Result, envelope bool) ([]Result, error) {
+	return c.execV2Mode(cmds, results, envelope, false)
+}
+
+// execV2Mode is execV2Into with borrowed=true for arena-backed
+// results that alias client scratch (valid until the next op).
+func (c *Client) execV2Mode(cmds []Cmd, results []Result, envelope, borrowed bool) ([]Result, error) {
+	if c.closed {
+		return nil, ErrClosed
+	}
+	// Prepared-pipeline cache: a repeated command sequence reuses
+	// its encoded bytes (already validated), like the raw client's
+	// prebuilt frames. One slot per shape (pipeline / envelope).
+	cacheCmds, cacheFrame := &c.pipe221Cmds, &c.pipe221Frame
+	if envelope {
+		cacheCmds, cacheFrame = &c.batch221Cmds, &c.batch221Frame
+	}
+	if len(cmds) >= 2 && cmdsEqual(*cacheCmds, cmds) {
+		return c.execEncodedV2(cmds, *cacheFrame, envelope, results, borrowed)
+	}
+	buf, err := c.encodeCmdsV2(c.wbuf[:0], cmds, envelope)
+	c.wbuf = buf
+	if err != nil {
+		return nil, err
+	}
+	if len(cmds) >= 2 {
+		*cacheCmds = append((*cacheCmds)[:0], cmds...)
+		*cacheFrame = append((*cacheFrame)[:0], buf...)
+	}
+	return c.execEncodedV2(cmds, buf, envelope, results, borrowed)
+}
+
+// pendingVal locates one arena-backed VALUE result for fixup after
+// the arena stops growing.
+type pendingVal struct{ idx, off, ln int }
+
+// valArena collects VALUE bodies into one backing array: one
+// allocation per pipeline (owned) or zero (borrowed client scratch).
+type valArena struct {
+	buf     []byte
+	pending []pendingVal
+}
+
+func (a *valArena) add(idx int, body []byte) {
+	a.pending = append(a.pending, pendingVal{idx, len(a.buf), len(body)})
+	a.buf = append(a.buf, body...)
+}
+
+func (a *valArena) fixup(results []Result) {
+	for _, p := range a.pending {
+		b := a.buf[p.off : p.off+p.ln]
+		results[p.idx].Bytes = b
+		if len(b) > 0 {
+			results[p.idx].Value = unsafe.String(&b[0], len(b))
+		}
+	}
+}
+
+// execEncodedV2 writes pre-encoded wire bytes and reads the replies.
+func (c *Client) execEncodedV2(cmds []Cmd, buf []byte, envelope bool, results []Result, borrowed bool) ([]Result, error) {
 	if c.closed {
 		return nil, ErrClosed
 	}
@@ -1539,49 +1783,6 @@ func (c *Client) execV2Into(cmds []Cmd, results []Result, envelope bool) ([]Resu
 	} else {
 		results = results[:len(cmds)]
 	}
-	buf := c.wbuf[:0]
-	var err error
-	if envelope {
-		if !c.hello.HasFeature(FeatureBatch) {
-			return nil, &Error{Code: CodeFeature, State: NotExecuted, kind: KindServer,
-				Message: "BATCH not negotiated"}
-		}
-		sub := c.subBuf[:0]
-		for _, cmd := range cmds {
-			sub, err = c.encodeCmdV2(sub, cmd, 0, false)
-			if err != nil {
-				c.subBuf = sub
-				return nil, err
-			}
-		}
-		c.subBuf = sub
-		if uint32(len(sub)) > c.hello.MaxFrameBodyToServer {
-			return nil, &Error{Code: CodeTooLarge, State: NotExecuted, kind: KindProtocol,
-				Message: "batch over max_frame_body", LimitName: "max_frame_body",
-				LimitValue: uint64(c.hello.MaxFrameBodyToServer)}
-		}
-		buf = append(buf, opBatch, flagBatch)
-		buf = binary.LittleEndian.AppendUint16(buf, 0)
-		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(sub)))
-		buf = append(buf, sub...)
-	} else {
-		for _, cmd := range cmds {
-			if cmd.opts.Durability == DurabilityServerDefault && !cmd.opts.Quiet &&
-				cmd.opts.Deadline == 0 && len(cmd.opts.IdempotencyKey) == 0 &&
-				len(cmd.opts.TraceID) == 0 {
-				if nb, ok := c.fastEncodeSimple(buf, cmd); ok {
-					buf = nb
-					continue
-				}
-			}
-			buf, err = c.encodeCmdV2(buf, cmd, 0, false)
-			if err != nil {
-				c.wbuf = buf
-				return nil, err
-			}
-		}
-	}
-	c.wbuf = buf
 	c.refreshDeadline()
 	if err := c.writeAll(buf); err != nil {
 		c.closed = true
@@ -1589,12 +1790,24 @@ func (c *Client) execV2Into(cmds []Cmd, results []Result, envelope bool) ([]Resu
 		// for the batch as a whole. Callers must not auto-retry.
 		return nil, clientErr(Kind(err), MaybeCommitted, "write failed", wrapIO(err))
 	}
-	if envelope {
-		return c.readBatchReply(cmds, results)
+	var arena valArena
+	arena.pending = c.pending[:0]
+	if borrowed {
+		arena.buf = c.arena[:0]
+	} else if len(cmds) > 1 {
+		// One arena allocation for all pipeline values instead of
+		// one copy allocation per result.
+		arena.buf = make([]byte, 0, min(len(cmds)*32, 65536))
 	}
-	var arena []byte
-	type pendingVal struct{ idx, off, ln int }
-	var pending []pendingVal
+	defer func() {
+		c.pending = arena.pending
+		if borrowed {
+			c.arena = arena.buf
+		}
+	}()
+	if envelope {
+		return c.readBatchReply(cmds, results, &arena)
+	}
 	for i, cmd := range cmds {
 		if cmd.opts.Quiet {
 			results[i] = Result{DurabilityAchieved: -1}
@@ -1603,49 +1816,44 @@ func (c *Client) execV2Into(cmds []Cmd, results []Result, envelope bool) ([]Resu
 		f, err := c.readReplyV221()
 		if err != nil {
 			c.closed = true
+			arena.fixup(results)
 			return results[:i], clientErr(Kind(err), MaybeCommitted, "read failed", wrapIO(err))
 		}
-		if f.typ == replyValue && len(cmds) > 1 {
-			// One arena allocation for all pipeline values
-			// instead of one copy allocation per result.
+		if f.typ == replyValue && (len(cmds) > 1 || borrowed) {
 			results[i] = Result{DurabilityAchieved: -1, Found: true}
-			if v, ok := f.extVal(0x41); ok && len(v) == 1 {
-				results[i].DurabilityAchieved = int(v[0])
+			if f.extRaw != nil {
+				f.scanReplyExt(&results[i])
 			}
-			pending = append(pending, pendingVal{i, len(arena), len(f.body)})
-			arena = append(arena, f.body...)
+			arena.add(i, f.body)
 			continue
 		}
 		resultFromFrame(cmd, f, &results[i])
 		if results[i].Err != nil && Kind(results[i].Err) == KindProtocol {
 			c.closed = true
+			arena.fixup(results)
 			return results[:i+1], results[i].Err
 		}
 	}
-	for _, p := range pending {
-		b := arena[p.off : p.off+p.ln]
-		results[p.idx].Bytes = b
-		if len(b) > 0 {
-			results[p.idx].Value = unsafe.String(&b[0], len(b))
-		}
-	}
+	arena.fixup(results)
 	return results, nil
 }
 
 // readBatchReply reassembles BATCH_REPLY slots across MORE frames.
-func (c *Client) readBatchReply(cmds []Cmd, results []Result) ([]Result, error) {
-	nonQuiet := make([]int, 0, len(cmds))
+func (c *Client) readBatchReply(cmds []Cmd, results []Result, arena *valArena) ([]Result, error) {
+	nonQuiet := c.nonQuiet[:0]
 	for i, cmd := range cmds {
 		results[i] = Result{DurabilityAchieved: -1}
 		if !cmd.opts.Quiet {
 			nonQuiet = append(nonQuiet, i)
 		}
 	}
+	defer func() { c.nonQuiet = nonQuiet }()
 	slot := 0
 	for {
 		f, err := c.readReplyV221()
 		if err != nil {
 			c.closed = true
+			arena.fixup(results)
 			return results, clientErr(Kind(err), MaybeCommitted, "batch read failed", wrapIO(err))
 		}
 		if f.typ == replyError {
@@ -1660,9 +1868,11 @@ func (c *Client) readBatchReply(cmds []Cmd, results []Result) ([]Result, error) 
 			c.closed = true
 			return results, clientErr(KindProtocol, MaybeCommitted, "expected BATCH_REPLY", ErrProtocol)
 		}
+		envDur := -1
 		if v, ok := f.extVal(0x41); ok && len(v) == 1 {
+			envDur = int(v[0])
 			for i := range results {
-				results[i].DurabilityAchieved = int(v[0])
+				results[i].DurabilityAchieved = envDur
 			}
 		}
 		body := f.body
@@ -1670,30 +1880,44 @@ func (c *Client) readBatchReply(cmds []Cmd, results []Result) ([]Result, error) 
 			total, err := parseFrameHeader(body, c.hello.MaxFrameBody)
 			if err != nil || total == 0 || total > len(body) {
 				c.closed = true
+				arena.fixup(results)
 				return results, clientErr(KindProtocol, MaybeCommitted, "batch slot tiling mismatch", ErrProtocol)
 			}
 			sf, err := decodeFrame(body[:total])
 			if err != nil {
 				c.closed = true
+				arena.fixup(results)
 				return results, err
 			}
 			body = body[total:]
 			if slot >= len(nonQuiet) {
 				c.closed = true
+				arena.fixup(results)
 				return results, clientErr(KindProtocol, MaybeCommitted, "too many batch slots", ErrProtocol)
 			}
 			i := nonQuiet[slot]
 			slot++
-			keepDur := results[i].DurabilityAchieved
+			if sf.typ == replyValue {
+				results[i] = Result{DurabilityAchieved: envDur, Found: true}
+				if sf.extRaw != nil {
+					sf.scanReplyExt(&results[i])
+					if results[i].DurabilityAchieved < 0 {
+						results[i].DurabilityAchieved = envDur
+					}
+				}
+				arena.add(i, sf.body)
+				continue
+			}
 			resultFromFrame(cmds[i], sf, &results[i])
 			if results[i].DurabilityAchieved < 0 {
-				results[i].DurabilityAchieved = keepDur
+				results[i].DurabilityAchieved = envDur
 			}
 		}
 		if f.flags&flagMore == 0 {
 			break
 		}
 	}
+	arena.fixup(results)
 	if slot != len(nonQuiet) {
 		c.closed = true
 		return results, clientErr(KindProtocol, MaybeCommitted, "batch slot count mismatch", ErrProtocol)

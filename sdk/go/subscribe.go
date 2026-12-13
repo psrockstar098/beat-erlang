@@ -45,6 +45,23 @@ func Subscribe(ctx context.Context, addr string, opts Options, channel string, p
 	}
 	opts.NoFastPath = true // long-lived idle conn: netpoller
 	opts.ForceFastPath = false
+	s := &Subscription{
+		channel: channel,
+		pattern: pattern,
+		msgs:    make(chan Message, 64),
+		errCh:   make(chan error, 1),
+		done:    make(chan struct{}),
+	}
+	if opts.OnPush == nil {
+		// Deliver straight to Messages(): no intermediate queue hop.
+		// Blocking here is backpressure on the reader goroutine.
+		opts.OnPush = func(p Push) {
+			select {
+			case s.msgs <- Message{Channel: p.Channel, Message: p.Payload}:
+			case <-s.done:
+			}
+		}
+	}
 	c, err := ConnectContext(ctx, addr, opts)
 	if err != nil {
 		return nil, err
@@ -53,42 +70,26 @@ func Subscribe(ctx context.Context, addr string, opts Options, channel string, p
 	if pattern {
 		verb = "PSUBSCRIBE"
 	}
-	s := &Subscription{
-		client:  c,
-		channel: channel,
-		pattern: pattern,
-		msgs:    make(chan Message, 64),
-		errCh:   make(chan error, 1),
-		done:    make(chan struct{}),
-	}
+	s.client = c
 	c.refreshDeadline()
 	if c.wire == wireV221 {
-		var ch <-chan Push
 		var err error
 		if pattern {
-			ch, err = c.PSubscribe(channel)
+			_, err = c.PSubscribe(channel)
 		} else {
-			ch, err = c.Subscribe(channel)
+			_, err = c.Subscribe(channel)
 		}
 		if err != nil {
 			_ = c.closeTransport()
 			return nil, err
 		}
-		go func() {
-			defer close(s.msgs)
-			for {
-				select {
-				case p := <-ch:
-					select {
-					case s.msgs <- Message{Channel: p.Channel, Message: p.Payload}:
-					case <-s.done:
-						return
-					}
-				case <-s.done:
-					return
-				}
-			}
-		}()
+		// No per-read deadline on a subscription: idle is normal.
+		if c.conn != nil {
+			_ = c.conn.SetDeadline(time.Time{})
+		}
+		// Dedicated reader: pushes demux to OnPush as they arrive,
+		// not only when some other op reads a reply.
+		go s.readLoopV221()
 		return s, nil
 	}
 	if c.v2 {
@@ -161,6 +162,17 @@ func (s *Subscription) Close() error {
 			verb = "PUNSUBSCRIBE"
 		}
 		c := s.client
+		if c.wire == wireV221 {
+			// Reader goroutine owns the client; close only the
+			// socket (concurrent-safe) so its read fails and it
+			// exits, without mutating client fields under it.
+			if c.conn != nil {
+				err = c.conn.Close()
+			} else {
+				err = c.closeTransport()
+			}
+			return
+		}
 		if c.v2 {
 			_ = c.writeAll(encodeSubFrame(verb, s.channel))
 		} else {
@@ -175,6 +187,37 @@ type subFrame struct {
 	typ byte
 	msg Message
 	err error
+}
+
+// readLoopV221 demuxes PUSH frames to OnPush until the transport
+// dies or Close shuts it down.
+func (s *Subscription) readLoopV221() {
+	defer close(s.msgs)
+	c := s.client
+	for {
+		f, err := c.readRawFrame(c.hello.MaxFrameBody)
+		if err != nil {
+			select {
+			case <-s.done:
+			default:
+				s.errCh <- wrapIO(err)
+			}
+			return
+		}
+		if f.typ == replyPush {
+			c.deliverPush(f)
+			continue
+		}
+		if f.typ == replyError {
+			select {
+			case <-s.done:
+			default:
+				s.errCh <- decodeErrorFrame(f)
+			}
+			return
+		}
+		// Unsolicited non-push frame: framing keeps us in sync; drop.
+	}
 }
 
 func (s *Subscription) readFrame() (subFrame, error) {

@@ -51,3 +51,24 @@ bash bench/run-ramp-50k.sh
 `BEAT_FASTPATH_BUDGET` / `BEAT_FORCEFASTPATH=1` / `BEAT_NOFASTPATH=1`
 env vars select the SDK transport for A/B runs (force = pre-budget
 behavior, every client on the blocking fd).
+
+## 10-workload scorecard (winbench)
+
+`bench/winbench` is the win/lose scorecard: seq GET/SET/INCR,
+mixed, pipeline10/100, batch100, concurrent50, pool, pubsub.
+Raw side is competent hand-written Go (net.Conn, prebuilt frames
+including pipeline/batch blobs, buffered zero-copy reply scan,
+borrowed values). SDK side uses the best public API per shape
+(prepared pipeline/batch + borrowed results, MuxClient for
+concurrent50, Pool size 8 for pool, dedicated Subscription for
+pubsub; `-owned` switches seq/pipeline/batch/pool to owned-copy
+results). Reps are block-interleaved (raw/SDK alternate blocks
+within a rep) so load drift on a shared box hits both sides;
+median of reps, rep range, and paired-win count are reported
+with ops/s, p50/p99, errors, allocs+B/op, client CPU%, RSS.
+
+```sh
+cd sdk/go && go run ./bench/mockserver -addr 127.0.0.1:16555 &
+go run ./bench/winbench -addr 127.0.0.1:16555 -reps 5
+# real server: same, with the beat-zig address
+```

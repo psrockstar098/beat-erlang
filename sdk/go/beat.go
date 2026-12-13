@@ -132,26 +132,40 @@ type Client struct {
 	wbuf    []byte
 	lineBuf []byte // only for replies longer than rbuf
 
-	timeout       time.Duration
-	deadlineAt    time.Time // net.Conn path only
-	deadlineOps   uint32    // refreshDeadline amortization counter
-	closed        bool
-	v2            bool // HELLO 2 negotiated
-	wire          wireKind
-	hello         *HelloInfo // v2.2.1 session, nil otherwise
-	clientID      [16]byte
-	inBuf         []byte
-	inLo, inHi    int
-	subBuf        []byte
-	pushCh        chan Push
-	pushQueue     []Push
-	pushDropped   int64
-	subs          []sub
-	cacheCmd221   Cmd
-	cacheFrame221 []byte
-	cacheValid221 bool
-	addr          string  // for Reconnect
-	opts          Options // for Reconnect
+	timeout     time.Duration
+	deadlineAt  time.Time // net.Conn path only
+	deadlineOps uint32    // refreshDeadline amortization counter
+	closed      bool
+	v2          bool // HELLO 2 negotiated
+	wire        wireKind
+	hello       *HelloInfo // v2.2.1 session, nil otherwise
+	clientID    [16]byte
+	inBuf       []byte
+	inLo, inHi  int
+	subBuf      []byte
+	pushCh      chan Push
+	pushQueue   []Push
+	pushDropped int64
+	subs        []sub
+	// Prepared-frame cache (v2.2.1): last command per kind, reused
+	// when the same kind+key+value repeats (already validated).
+	cache221 [kindCount]struct {
+		cmd   Cmd
+		frame []byte
+		valid bool
+	}
+	// Prepared-pipeline cache (v2.2.1): last sequence per shape.
+	pipe221Cmds   []Cmd
+	pipe221Frame  []byte
+	batch221Cmds  []Cmd
+	batch221Frame []byte
+	// Borrowed-result arena + reply scratch (reused, never retained
+	// by owned results).
+	arena    []byte
+	pending  []pendingVal
+	nonQuiet []int
+	addr     string  // for Reconnect
+	opts     Options // for Reconnect
 
 	// Prepared-line cache: last command built per kind, reused when
 	// the same kind+key+value repeats (already validated).
@@ -184,6 +198,7 @@ func ConnectContext(ctx context.Context, addr string, opts Options) (*Client, er
 	c := &Client{
 		fd:       -1,
 		wbuf:     make([]byte, 0, 512),
+		inBuf:    make([]byte, 8192),
 		timeout:  opts.Timeout,
 		addr:     addr,
 		opts:     opts,
@@ -1131,9 +1146,10 @@ func (c *Client) one(cmd Cmd) (Result, error) {
 	if c.wire == wireV221 {
 		// Prepared-frame cache: repeated same command reuses the
 		// encoded frame (already validated).
-		if c.cacheValid221 && cmdEqual(c.cacheCmd221, cmd) && !cmd.opts.Quiet {
+		ent := &c.cache221[cmd.kind]
+		if ent.valid && !cmd.opts.Quiet && cmdEqual(ent.cmd, cmd) {
 			c.refreshDeadline()
-			if err := c.writeAll(c.cacheFrame221); err != nil {
+			if err := c.writeAll(ent.frame); err != nil {
 				c.closed = true
 				return Result{}, clientErr(Kind(err), MaybeCommitted, "write failed", wrapIO(err))
 			}
@@ -1154,9 +1170,9 @@ func (c *Client) one(cmd Cmd) (Result, error) {
 			return Result{}, err
 		}
 		if !cmd.opts.Quiet {
-			c.cacheCmd221 = cmd
-			c.cacheFrame221 = append(c.cacheFrame221[:0], c.wbuf...)
-			c.cacheValid221 = true
+			ent.cmd = cmd
+			ent.frame = append(ent.frame[:0], c.wbuf...)
+			ent.valid = true
 		}
 		return out[0], out[0].Err
 	}
@@ -1517,9 +1533,15 @@ func cmdEqual(a, b Cmd) bool {
 		a.cursor != b.cursor || a.count != b.count ||
 		a.opts.Durability != b.opts.Durability || a.opts.Quiet != b.opts.Quiet ||
 		a.opts.Deadline != b.opts.Deadline ||
-		!bytes.Equal(a.opts.IdempotencyKey, b.opts.IdempotencyKey) ||
-		!bytes.Equal(a.opts.TraceID, b.opts.TraceID) ||
-		len(a.keys) != len(b.keys) || len(a.pairs) != len(b.pairs) {
+		len(a.keys) != len(b.keys) || len(a.pairs) != len(b.pairs) ||
+		len(a.opts.IdempotencyKey) != len(b.opts.IdempotencyKey) ||
+		len(a.opts.TraceID) != len(b.opts.TraceID) {
+		return false
+	}
+	if len(a.opts.IdempotencyKey) > 0 && !bytes.Equal(a.opts.IdempotencyKey, b.opts.IdempotencyKey) {
+		return false
+	}
+	if len(a.opts.TraceID) > 0 && !bytes.Equal(a.opts.TraceID, b.opts.TraceID) {
 		return false
 	}
 	for i := range a.keys {

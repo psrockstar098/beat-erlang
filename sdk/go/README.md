@@ -17,9 +17,12 @@ total, err := c.Incr("visits")
 Patterns:
 
 - **Pool**: `beat.NewPool(beat.PoolOptions{Addr: ..., Size: 16})`,
-  then `pool.Do(ctx, func(c *beat.Client) error { ... })` or
-  `Acquire`/`Release` (`TryAcquire` → `ErrPoolExhausted`). Broken
-  clients are discarded and replaced lazily.
+  then `pool.Do(ctx, func(c *beat.Client) error { ... })`,
+  `Acquire`/`Release` (`TryAcquire` → `ErrPoolExhausted`), or the
+  typed `pool.Get/Set/Incr/Ping(ctx, ...)`. Broken clients are
+  discarded and replaced lazily. Pooled clients use the netpoller
+  by default (measured faster than the blocking-fd path under
+  many-goroutine contention); `Options.ForceFastPath` opts back in.
 - **Reconnect**: `beat.DialWithBackoff(ctx, addr, opts,
   beat.DefaultBackoff())` and `c.Reconnect(ctx, policy)` — bounded
   exponential backoff on dial failures only, never on writes.
@@ -30,6 +33,12 @@ Patterns:
 - **Pipelining**: `c.Pipeline([]beat.Cmd{beat.Set(...), beat.Get(...)})`,
   `PipelineInto` (caller-owned results), or the reusable `Batch`
   builder + `PipelineBatch`. One write, per-command results in order.
+  A repeated sequence reuses its prepared encoding automatically;
+  `c.PreparePipeline(cmds)` / `c.PrepareBatch(cmds)` encode once
+  explicitly (the prebuilt-frames shape) for `ExecPrepared`.
+  Borrowed results (`ExecPreparedBorrowed`, `PipelineIntoBorrowed`,
+  `GetView`) alias client scratch — zero-copy, valid only until
+  the next operation on that Client; copy anything you keep.
 - **mTLS**: `beat.ConnectOptions(addr, beat.Options{TLS: &tls.Config{...}})`
   with a client certificate + `RootCAs` for a server started with
   `--tls-cert/--tls-key/--tls-ca`. TLS uses the net.Conn path.
@@ -96,9 +105,11 @@ maps to `MaybeCommitted`. The SDK never retries a mutation.
 
 Many connections: the Linux blocking-fd fast path is admitted
 automatically up to a global cap (sequential clients keep it);
-beyond that, and for large pools, clients use the netpoller path
-automatically — no manual `NoFastPath` workaround needed.
-`MuxClient` always uses the netpoller.
+beyond that clients use the netpoller path automatically — no
+manual `NoFastPath` workaround needed. `MuxClient` and pooled
+clients always use the netpoller (concurrent shapes). For mux,
+`Options.Timeout` bounds dial/negotiation only; use
+`SubmitContext` for per-operation deadlines.
 
 AUTH: set `Options.AuthToken`; refused over plaintext unless
 `AllowInsecureAuth` (loopback dev only). mTLS via `Options.TLS`.
@@ -108,3 +119,7 @@ against the spec test double in `bench/mockserver`, built on
 demand). Real server: `BEAT_V2_ADDR=host:port go test -run
 TestV2RealServer .` or `./test-real-server.sh host:port`.
 Bench vs raw v1/raw v2: `go run ./bench/v2bench -addr host:port`.
+10-workload scorecard vs competent raw Go (prebuilt frames,
+zero-copy scan): `go run ./bench/winbench -addr host:port -reps 5`
+(block-interleaved reps, median; `-owned` for owned-copy results
+instead of borrowed).
