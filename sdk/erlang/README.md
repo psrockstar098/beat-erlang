@@ -162,3 +162,45 @@ values, pipeline partial failure, validation, server errors,
 pub/sub (dedicated + same-connection), pool (exhaustion, timeout,
 broken discard, ping-on-acquire, 20 concurrent borrowers),
 reconnect, closed-handle, mTLS (incl. no-cert rejection).
+
+## Protocol v2.2.1 (`beat_v2` / `beat_v2_pool`)
+
+Binary framing per the v2.2.1 spec: 8-byte header
+(`HAS_ID`/`HAS_EXT`/`QUIET`/`BATCH`/`PUSH`), HELLO negotiation
+(40-byte request / 50-byte reply, directional limits, feature
+intersection), extension TLVs (durability L0-L3, deadline,
+idempotency key, trace id), structured errors carrying
+`execution_state` (`NOT_EXECUTED` / `MAYBE_COMMITTED` /
+`EXECUTED_PARTIAL` / `EXECUTED_FAILED`). Mutations are never
+auto-retried. BATCH is an envelope with per-op results in place,
+**not** a transaction. AUTH is refused over plaintext by default.
+v1 fallback happens only when explicitly enabled, never silently
+and never with an auth token. No spec-v2.2.1 server exists on
+`origin/main` yet: tests/bench run against a spec-faithful mock
+plus v1-fallback mocks; real-server proof is pending the server.
+Repeated identical hot ops (get/set/incr/del/publish, pipeline and
+batch command lists) reuse prepared frames/wire and decode simple
+replies in place; anything else takes the generic spec path.
+
+Client state lives in the owning process dictionary: a client
+handle is process-affine (drive it from the process that connected
+or checked it out; `detach/1`+`attach/2` hand it over, which is
+what the pool does — prepared frames travel with the detached
+state). A push reader must own its subscription connection.
+
+```erlang
+{ok, C} = beat_v2:connect(#{host => "127.0.0.1", port => 5555,
+                              fallback_v1 => true}),
+{ok, ok} = beat_v2:set(C, <<"greeting">>, <<"hello">>),
+{ok, V} = beat_v2:get(C, <<"greeting">>),
+{ok, Results} = beat_v2:batch(C, [{set, <<"a">>, <<"1">>},
+                                    {get, <<"a">>},
+                                    {incr, <<"visits">>}]).
+```
+
+Errors are `{error, {server, Code, ExecState, Retryable, Msg}}`
+style tuples; see `beat_v2` module docs.
+
+Tests: `make test-v2` (golden vectors + mock eunit; real server
+via `BEAT_V2_ADDR=host:port`). Bench vs raw (10 workloads):
+`make bench-v2` — see `bench/RESULTS-v2.md`.
