@@ -1600,6 +1600,7 @@ final class Client
         $off = 0;
         $len = strlen($body);
         $maxBody = $this->hello['maxFrameBody'];
+        $slotCount = count($slots);
         while ($off < $len) {
             if ($len - $off < 8) {
                 throw protoErr('BATCH_REPLY sub-frames do not tile body');
@@ -1620,10 +1621,40 @@ final class Client
             if ($off + $total > $len) {
                 throw protoErr('BATCH_REPLY sub-frames do not tile body');
             }
-            if ($next >= count($slots)) {
+            if ($next >= $slotCount) {
                 throw protoErr('more batch reply slots than sub-ops');
             }
             $i = $slots[$next++];
+            // Plain slot (no id/ext): inline the common conversions,
+            // no convertAt call or try/catch per slot.
+            if ($flags === 0 && $type <= 4) {
+                $p = $off + 8;
+                $off += $total;
+                $exp = $expect[$i];
+                if ($exp === 2) { // value
+                    $results[$i] = $type === REPLY_NULL
+                        ? [true, null]
+                        : ($type === REPLY_VALUE
+                            ? [true, substr($body, $p, $bodyLen)]
+                            : [false, protoErr('expected VALUE/NULL, got type ' . $type)]);
+                } elseif ($exp === 1) { // ok
+                    $results[$i] = $type === REPLY_OK
+                        ? [true, null]
+                        : [false, protoErr('expected OK, got type ' . $type)];
+                } elseif ($exp === 3) { // int
+                    $results[$i] = ($type === REPLY_INT && $bodyLen === 8)
+                        ? [true, readI64($body, $p)]
+                        : [false, protoErr('expected INT(8), got type ' . $type)];
+                } else {
+                    try {
+                        $results[$i] = [true, convertAt($exp, $type,
+                            $body, $p, $bodyLen)];
+                    } catch (BeatV2Error $e) {
+                        $results[$i] = [false, $e];
+                    }
+                }
+                continue;
+            }
             $p = $off + 8 + (($flags & 2) ? 4 : 0);
             $ext = null;
             if ($flags & 0x10) {
