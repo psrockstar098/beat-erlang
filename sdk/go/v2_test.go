@@ -55,7 +55,7 @@ func mustHex(t *testing.T, name string) []byte {
 }
 
 func TestGoldenEncode(t *testing.T) {
-	helloClient := &Client{proto: 2, hello: &HelloInfo{
+	helloClient := &Client{wire: wireV221, hello: &HelloInfo{
 		MaxKey: 1024, MaxValueToServer: 1048576, MaxPushPayload: 262144,
 		Features: featuresAll,
 	}}
@@ -67,8 +67,8 @@ func TestGoldenEncode(t *testing.T) {
 		{"get_id7", mustEncode(t, helloClient, Get("key"), 7, true)},
 		{"set_bin", mustEncode(t, helloClient, Set("k", "\x00\xff\nv"), 0, false)},
 		{"incrby_neg5", mustEncode(t, helloClient, IncrBy("n", -5), 0, false)},
-		{"quiet_publish", mustEncode(t, helloClient, Publish("ch", []byte("hi")).Quiet(), 0, false)},
-		{"members", mustEncode(t, helloClient, Members("s", 0, 100), 0, false)},
+		{"quiet_publish", mustEncode(t, helloClient, PublishBytes("ch", []byte("hi")).Quiet(), 0, false)},
+		{"members", mustEncode(t, helloClient, MembersPage("s", 0, 100), 0, false)},
 		{"mget", mustEncode(t, helloClient, MGet("a", "bb"), 0, false)},
 	}
 	for _, tc := range cases {
@@ -318,11 +318,11 @@ func TestV2Integration(t *testing.T) {
 	if card, err := c.Card("s"); err != nil || card != 3 {
 		t.Fatalf("card: %d %v", card, err)
 	}
-	page, err := c.Members("s", 0, 2)
+	page, err := c.MembersPage("s", 0, 2)
 	if err != nil || len(page.Array) != 2 || page.Cursor == 0 {
 		t.Fatalf("members page1: %+v %v", page, err)
 	}
-	page2, err := c.Members("s", page.Cursor, 2)
+	page2, err := c.MembersPage("s", page.Cursor, 2)
 	if err != nil || len(page2.Array) != 1 || page2.Cursor != 0 {
 		t.Fatalf("members page2: %+v %v", page2, err)
 	}
@@ -333,20 +333,20 @@ func TestV2Integration(t *testing.T) {
 	if err := c.SetEx("ex", "v", 200*time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
-	if ttl, err := c.TTL("ex"); err != nil || ttl <= 0 || ttl > 200*time.Millisecond {
+	if ttl, err := c.TTLms("ex"); err != nil || ttl <= 0 || ttl > 200 {
 		t.Fatalf("ttl: %v %v", ttl, err)
 	}
-	if ttl, err := c.TTL("missing-xyz"); err != nil || ttl != -2*time.Millisecond {
+	if ttl, err := c.TTLms("missing-xyz"); err != nil || ttl != -2 {
 		t.Fatalf("ttl missing: %v %v", ttl, err)
 	}
 	// Hash ops.
-	if err := c.HSet("h", "f1", "v1"); err != nil {
+	if _, err := c.HSet("h", "f1", "v1"); err != nil {
 		t.Fatal(err)
 	}
 	if n, err := c.HIncrBy("h", "n", 7); err != nil || n != 7 {
 		t.Fatalf("hincrby: %d %v", n, err)
 	}
-	all, err := c.HGetAll("h")
+	all, err := c.HGetAllResult("h")
 	if err != nil || string(all["f1"].Bytes) != "v1" || string(all["n"].Bytes) != "7" {
 		t.Fatalf("hgetall: %+v %v", all, err)
 	}
@@ -419,7 +419,7 @@ func TestV2PubSub(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pub.Close()
-	if n, err := pub.Publish("news", []byte("hello")); err != nil || n < 1 {
+	if n, err := pub.PublishBytes("news", []byte("hello")); err != nil || n < 1 {
 		t.Fatalf("publish: %d %v", n, err)
 	}
 	// Push demuxes while waiting for a reply on the same connection.
@@ -531,11 +531,13 @@ func TestV1Fallback(t *testing.T) {
 	if v, found, err := c.Get("fb-k"); err != nil || !found || v != "fb-v" {
 		t.Fatalf("fallback get: %q %v %v", v, found, err)
 	}
-	if err := c.HSet("h", "f", "v"); !errors.Is(err, ErrUnsupported) {
+	if _, err := c.HSet("h", "f", "v"); err == nil {
+		t.Fatal("hash on v1 should fail (mock v1 has no HSET)")
+	} else if !errors.Is(err, ErrUnsupported) && Kind(err) != KindServer {
 		t.Fatalf("hash on v1: %v", err)
 	}
 	// V2Only must fail against v1-only server.
-	if _, err := ConnectOptions(addr, Options{Timeout: 5 * time.Second, Protocol: ProtocolV2}); err == nil {
+	if _, err := ConnectOptions(addr, Options{Timeout: 5 * time.Second, Protocol: ProtocolV2Only}); err == nil {
 		t.Fatal("ProtocolV2 against v1 server should fail")
 	}
 }
@@ -545,7 +547,7 @@ func TestV2RealServer(t *testing.T) {
 	if addr == "" {
 		t.Skip("BEAT_V2_ADDR not set (real v2 server test)")
 	}
-	c, err := ConnectOptions(addr, Options{Timeout: 5 * time.Second, Protocol: ProtocolV2})
+	c, err := ConnectOptions(addr, Options{Timeout: 5 * time.Second, Protocol: ProtocolV2Only})
 	if err != nil {
 		t.Fatal(err)
 	}

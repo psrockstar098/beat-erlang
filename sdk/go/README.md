@@ -42,11 +42,19 @@ Hot paths avoid allocations: `GetBytes`/`*Bytes` methods, prepared-line
 cache, 2 KiB read buffer. On Linux, `Connect` uses a blocking-fd fast
 path (direct read/write syscalls, bypassing Go's netpoller) — measured
 faster than a hand-written raw Go client on most workloads and leaner
-per connection (see [docs/sdk.md](../../docs/sdk.md)). A goroutine
-blocked on a reply holds an OS thread, so a bounded `Pool` (or
-`Options{NoFastPath: true}` for thousands of idle clients) is the
-right shape. `Options.BusyPollMicros` is opt-in busy polling.
+per connection (see [docs/sdk.md](../../docs/sdk.md)). The default
+auto-selects by scale: at most 64 blocking-fd clients per process,
+further clients use net.Conn + netpoller automatically — many-
+connection ramps win with no flag (`NoFastPath`/`ForceFastPath`
+override). `Options.BusyPollMicros` is opt-in busy polling.
 Non-Linux uses the net.Conn path automatically.
+
+Full verb parity with the JS/C SDKs: hash (`HSet`/`HGet`/`HDel`/
+`HGetAll`/`HLen`/`HIncrBy`), `Members`, `Expire`/`TTL`, `Publish`,
+`Channels`, and pub/sub via `beat.Subscribe(ctx, addr, opts,
+channel, pattern)` (dedicated netpoller connection, deliveries on
+`Messages()`). `Options{Protocol: 2}` negotiates HELLO 2 binary
+framing (values/messages 0..1 MiB arbitrary bytes).
 
 Test (server running): `BEAT_ADDR=127.0.0.1:5555 go test ./...`
 (mTLS test also needs `BEAT_TLS_ADDR/CA/CERT/KEY`).

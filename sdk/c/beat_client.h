@@ -105,13 +105,69 @@ beat_status beat_del(beat_client *c, const char *key, int *existed);
 beat_status beat_incr(beat_client *c, const char *key, int64_t *total);
 beat_status beat_addset(beat_client *c, const char *key, const char *member);
 beat_status beat_hasset(beat_client *c, const char *key, const char *member, int *present);
+beat_status beat_delset(beat_client *c, const char *key, const char *member, int *removed);
+beat_status beat_card(beat_client *c, const char *key, int64_t *count);
+typedef void (*beat_member_cb)(void *ctx, const char *member, size_t member_len);
+beat_status beat_members(beat_client *c, const char *key,
+                         beat_member_cb cb, void *ctx, size_t *count);
+beat_status beat_expire(beat_client *c, const char *key, int64_t seconds, int *existed);
+beat_status beat_ttl(beat_client *c, const char *key, int64_t *seconds);
+beat_status beat_incrby(beat_client *c, const char *key, int64_t delta, int64_t *total);
+beat_status beat_decr(beat_client *c, const char *key, int64_t delta, int64_t *total);
+
+/* HELLO 2: binary-safe framing (values/messages 0..1MiB any
+ * bytes). Call once after connect; beat_reconnect renegotiates.
+ * Typed verbs below work in both protocols; in v1 values must
+ * be printable 1..4096. beat_pipeline also frames in v2. */
+beat_status beat_hello2(beat_client *c);
+beat_status beat_set_bytes(beat_client *c, const char *key,
+                           const void *value, size_t value_len);
+/* BEAT_ERR_PROTOCOL with *value_len set when buf_cap too small. */
+beat_status beat_get_bytes(beat_client *c, const char *key, void *buf,
+                           size_t buf_cap, size_t *value_len, int *found);
+/* receivers = local count only (cross-node is at-most-once). */
+beat_status beat_publish(beat_client *c, const char *channel,
+                         const void *message, size_t message_len,
+                         int64_t *receivers);
+beat_status beat_hset(beat_client *c, const char *key, const char *field,
+                      const void *value, size_t value_len, int *is_new);
+beat_status beat_hget(beat_client *c, const char *key, const char *field,
+                      void *buf, size_t buf_cap, size_t *value_len,
+                      int *found);
+beat_status beat_hdel(beat_client *c, const char *key, const char *field,
+                      int *removed);
+beat_status beat_hlen(beat_client *c, const char *key, int64_t *count);
+beat_status beat_hincrby(beat_client *c, const char *key,
+                         const char *field, int64_t delta, int64_t *total);
+typedef void (*beat_hash_cb)(void *ctx, const char *field, size_t field_len,
+                             const char *value, size_t value_len);
+beat_status beat_hgetall(beat_client *c, const char *key,
+                         beat_hash_cb cb, void *ctx, size_t *pairs);
+typedef void (*beat_channel_cb)(void *ctx, const char *channel,
+                                size_t channel_len);
+/* pattern may be NULL for all channels. */
+beat_status beat_channels(beat_client *c, const char *pattern,
+                          beat_channel_cb cb, void *ctx, size_t *count);
+/* Return nonzero from cb to stop subscribing. */
+typedef int (*beat_message_cb)(void *ctx, const char *channel,
+                               size_t channel_len, const char *message,
+                               size_t message_len);
+/* Blocking subscribe loop on a dedicated connection (pattern!=0
+ * for PSUBSCRIBE). Ends on cb stop (BEAT_OK), idle timeout
+ * (BEAT_ERR_TIMEOUT), or server/IO error. */
+beat_status beat_subscribe(beat_client *c, const char *channel,
+                           int pattern, beat_message_cb cb, void *ctx);
 
 /* Pipelining: send N commands in one write, read N replies in order.
  * Results storage is caller-owned (the C twin of Go PipelineInto):
  * reuse one beat_result array across batches to avoid allocation.
  * Invalid token anywhere => nothing is sent. */
 typedef enum { BEAT_CMD_PING, BEAT_CMD_GET, BEAT_CMD_SET, BEAT_CMD_DEL,
-               BEAT_CMD_INCR, BEAT_CMD_ADDSET, BEAT_CMD_HASSET } beat_cmd_kind;
+               BEAT_CMD_INCR, BEAT_CMD_ADDSET, BEAT_CMD_HASSET,
+               /* appended: value holds member/delta/seconds/message */
+               BEAT_CMD_DELSET, BEAT_CMD_CARD, BEAT_CMD_EXPIRE,
+               BEAT_CMD_TTL, BEAT_CMD_INCRBY, BEAT_CMD_DECR,
+               BEAT_CMD_PUBLISH } beat_cmd_kind;
 typedef struct {
     beat_cmd_kind kind;
     const char *key;    /* NULL for PING */
@@ -121,7 +177,7 @@ typedef struct {
     beat_status status; /* per-command outcome */
     int found;          /* GET/DEL/HASSET */
     int64_t total;      /* INCR */
-    char value[257];    /* GET value when found */
+    char value[4097];   /* GET value when found (v1 max 4096) */
 } beat_result;
 /* Returns BEAT_OK when every reply was read (check per-command status),
  * or an IO/timeout status with results[0..*completed) filled. */
@@ -151,6 +207,28 @@ static inline beat_cmd beat_cmd_addset(const char *key, const char *member) {
 }
 static inline beat_cmd beat_cmd_hasset(const char *key, const char *member) {
     beat_cmd c = { BEAT_CMD_HASSET, key, member }; return c;
+}
+static inline beat_cmd beat_cmd_delset(const char *key, const char *member) {
+    beat_cmd c = { BEAT_CMD_DELSET, key, member }; return c;
+}
+static inline beat_cmd beat_cmd_card(const char *key) {
+    beat_cmd c = { BEAT_CMD_CARD, key, NULL }; return c;
+}
+static inline beat_cmd beat_cmd_ttl(const char *key) {
+    beat_cmd c = { BEAT_CMD_TTL, key, NULL }; return c;
+}
+/* delta/seconds as decimal text, e.g. beat_cmd_incrby(k, "5"). */
+static inline beat_cmd beat_cmd_incrby(const char *key, const char *delta) {
+    beat_cmd c = { BEAT_CMD_INCRBY, key, delta }; return c;
+}
+static inline beat_cmd beat_cmd_decr(const char *key, const char *delta) {
+    beat_cmd c = { BEAT_CMD_DECR, key, delta }; return c;
+}
+static inline beat_cmd beat_cmd_expire(const char *key, const char *seconds) {
+    beat_cmd c = { BEAT_CMD_EXPIRE, key, seconds }; return c;
+}
+static inline beat_cmd beat_cmd_publish(const char *channel, const char *message) {
+    beat_cmd c = { BEAT_CMD_PUBLISH, channel, message }; return c;
 }
 
 /* Connection pool: bounded, thread-safe checkout for concurrent

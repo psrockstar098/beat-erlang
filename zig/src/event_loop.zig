@@ -127,7 +127,7 @@ const wake_ref: u64 = std.math.maxInt(u64) - 1;
 /// drops further messages instead of pinning unbounded memory
 /// (PUBLISH counts only subscribers actually queued to).
 const max_sub_queued_bytes: usize = 64 * 1024;
-const Flags = packed struct(u7) {
+const Flags = packed struct(u8) {
     close_after_send: bool = false,
     read_paused: bool = false,
     peer_eof: bool = false,
@@ -142,6 +142,9 @@ const Flags = packed struct(u7) {
     /// HUPped zero-interest registration spins epoll_wait.
     interest_read: bool = false,
     interest_write: bool = false,
+    /// HELLO 2 negotiated: framed binary protocol (spec).
+    /// One-way; reset with the rest of Flags on disconnect.
+    v2: bool = false,
 };
 
 /// One connection. 28 bytes; chunks of these are allocated once
@@ -225,7 +228,14 @@ pub const LineExecutor = struct {
 const SubCtx = struct {
     server: *EpollServer,
     ref: u64,
+    /// Channel name, or glob pattern when `pattern` is set.
     channel: []u8,
+    pattern: bool = false,
+    /// Connection negotiated HELLO 2: deliveries are `!`
+    /// frames and binary messages are delivered verbatim.
+    /// v1 connections skip (and are not counted for)
+    /// messages v1 cannot represent.
+    v2: bool = false,
     refs: std.atomic.Value(u32) = .init(1),
     queued_bytes: std.atomic.Value(usize) = .init(0),
 
@@ -244,17 +254,35 @@ const SubCtx = struct {
     fn deliver(ctx: *anyopaque, channel: []const u8, msg: []const u8) bool {
         const self: *SubCtx = @ptrCast(@alignCast(ctx));
         const server = self.server;
-        const line_len = 2 + channel.len + 1 + msg.len + 1;
-        if (self.queued_bytes.load(.monotonic) + line_len > max_sub_queued_bytes)
+        if (!self.v2 and !kv_mod.v1Representable(msg)) return false;
+        // v1: "! <channel> <msg>\n". v2: frame, '!' type,
+        // u32be channel len + channel + u32be msg len + msg.
+        const line_len = if (self.v2)
+            4 + 1 + 4 + channel.len + 4 + msg.len
+        else
+            2 + channel.len + 1 + msg.len + 1;
+        const queued = self.queued_bytes.load(.monotonic);
+        // One oversize delivery may queue on an empty queue
+        // (a 1 MiB v2 message); beyond that the cap drops.
+        if (queued > 0 and queued + line_len > max_sub_queued_bytes)
             return false;
         const line = server.allocator.alloc(u8, line_len) catch return false;
-        // "! <channel> <msg>\n" (spec delivery format).
-        line[0] = '!';
-        line[1] = ' ';
-        @memcpy(line[2..][0..channel.len], channel);
-        line[2 + channel.len] = ' ';
-        @memcpy(line[3 + channel.len ..][0..msg.len], msg);
-        line[line_len - 1] = '\n';
+        if (self.v2) {
+            std.mem.writeInt(u32, line[0..4], @intCast(line_len - 4), .big);
+            line[4] = '!';
+            std.mem.writeInt(u32, line[5..9], @intCast(channel.len), .big);
+            @memcpy(line[9..][0..channel.len], channel);
+            const at = 9 + channel.len;
+            std.mem.writeInt(u32, line[at..][0..4], @intCast(msg.len), .big);
+            @memcpy(line[at + 4 ..][0..msg.len], msg);
+        } else {
+            line[0] = '!';
+            line[1] = ' ';
+            @memcpy(line[2..][0..channel.len], channel);
+            line[2 + channel.len] = ' ';
+            @memcpy(line[3 + channel.len ..][0..msg.len], msg);
+            line[line_len - 1] = '\n';
+        }
         _ = self.queued_bytes.fetchAdd(line_len, .monotonic);
         retain(self);
         server.enqueueInbox(.{ .ref = self.ref, .bytes = line, .sub = self });
@@ -266,6 +294,9 @@ const SubCtx = struct {
             .deliver_fn = deliver,
             .retain_fn = retain,
             .release_fn = release,
+            // Per-connection dedupe identity: reactor pointer
+            // mixed with the slot ref (unique per connection).
+            .conn_id = self.ref ^ (@intFromPtr(self.server) *% 0x9E3779B97F4A7C15),
         };
     }
 };
@@ -802,17 +833,19 @@ pub const EpollServer = struct {
         }
     }
 
-    /// SUBSCRIBE for connection `id`: idempotent per channel,
-    /// reply `+OK <n>` with this connection's subscription
-    /// count after subscribing (spec). Reactor thread only.
-    fn subscribeConn(self: *EpollServer, id: u32, channel: []const u8) void {
+    /// SUBSCRIBE/PSUBSCRIBE for connection `id`: idempotent
+    /// per (channel-or-pattern, kind), reply `+OK <n>` with
+    /// this connection's total subscription count after
+    /// subscribing (spec), framed when the connection is v2.
+    /// Reactor thread only.
+    fn subscribeConn(self: *EpollServer, id: u32, channel: []const u8, pattern: bool) void {
         const slot = self.slotPtr(id);
         const ref = makeRef(id, slot.gen);
         var count: usize = 0;
         for (self.subs.items) |sub| {
             if (sub.ref != ref) continue;
             count += 1;
-            if (std.mem.eql(u8, sub.channel, channel)) {
+            if (sub.pattern == pattern and std.mem.eql(u8, sub.channel, channel)) {
                 self.replyOkCount(id, count);
                 return;
             }
@@ -826,14 +859,28 @@ pub const EpollServer = struct {
             self.markDead(id);
             return;
         };
-        sub.* = .{ .server = self, .ref = ref, .channel = owned_channel };
-        _ = self.store.subscribe(channel, sub.subscriber()) catch {
+        sub.* = .{
+            .server = self,
+            .ref = ref,
+            .channel = owned_channel,
+            .pattern = pattern,
+            .v2 = slot.flags.v2,
+        };
+        const subscribed = if (pattern)
+            self.store.subscribePattern(channel, sub.subscriber())
+        else
+            self.store.subscribe(channel, sub.subscriber());
+        _ = subscribed catch {
             SubCtx.release(sub);
             self.markDead(id);
             return;
         };
         self.subs.append(self.allocator, sub) catch {
-            _ = self.store.unsubscribe(channel, sub.subscriber());
+            if (pattern) {
+                _ = self.store.unsubscribePattern(channel, sub.subscriber());
+            } else {
+                _ = self.store.unsubscribe(channel, sub.subscriber());
+            }
             SubCtx.release(sub);
             self.markDead(id);
             return;
@@ -841,8 +888,50 @@ pub const EpollServer = struct {
         self.replyOkCount(id, count + 1);
     }
 
+    /// UNSUBSCRIBE/PUNSUBSCRIBE one channel/pattern for
+    /// connection `id`. Not held is a no-op; reply is always
+    /// `+OK <n>` with the remaining total (spec).
+    fn unsubscribeOneConn(self: *EpollServer, id: u32, channel: []const u8, pattern: bool) void {
+        const slot = self.slotPtr(id);
+        const ref = makeRef(id, slot.gen);
+        var count: usize = 0;
+        var i: usize = 0;
+        while (i < self.subs.items.len) {
+            const sub = self.subs.items[i];
+            if (sub.ref != ref) {
+                i += 1;
+                continue;
+            }
+            if (sub.pattern == pattern and std.mem.eql(u8, sub.channel, channel)) {
+                _ = self.subs.swapRemove(i);
+                if (pattern) {
+                    _ = self.store.unsubscribePattern(sub.channel, sub.subscriber());
+                } else {
+                    _ = self.store.unsubscribe(sub.channel, sub.subscriber());
+                }
+                SubCtx.release(sub);
+                continue;
+            }
+            count += 1;
+            i += 1;
+        }
+        self.replyOkCount(id, count);
+    }
+
     fn replyOkCount(self: *EpollServer, id: u32, count: usize) void {
-        var buf: [32]u8 = undefined;
+        const slot = self.slotPtr(id);
+        var buf: [40]u8 = undefined;
+        if (slot.flags.v2) {
+            // Frame: u32be len, '+' type, "OK <n>".
+            var body: [24]u8 = undefined;
+            const text = std.fmt.bufPrint(&body, "OK {d}", .{count}) catch unreachable;
+            std.mem.writeInt(u32, buf[0..4], @intCast(1 + text.len), .big);
+            buf[4] = '+';
+            @memcpy(buf[5..][0..text.len], text);
+            if (self.appendReplyBytes(id, buf[0 .. 5 + text.len]))
+                self.markDirtyAssumePending(id);
+            return;
+        }
         const text = std.fmt.bufPrint(&buf, "+OK {d}\n", .{count}) catch unreachable;
         if (self.appendReplyBytes(id, text)) self.markDirtyAssumePending(id);
     }
@@ -861,7 +950,11 @@ pub const EpollServer = struct {
                 continue;
             }
             _ = self.subs.swapRemove(i);
-            _ = self.store.unsubscribe(sub.channel, sub.subscriber());
+            if (sub.pattern) {
+                _ = self.store.unsubscribePattern(sub.channel, sub.subscriber());
+            } else {
+                _ = self.store.unsubscribe(sub.channel, sub.subscriber());
+            }
             SubCtx.release(sub);
         }
     }
@@ -1088,34 +1181,93 @@ pub const EpollServer = struct {
     /// points into scratch or the in buffer).
     fn execLine(self: *EpollServer, id: u32, line: []const u8) ExecOutcome {
         const slot = self.slotPtr(id);
-        // SUBSCRIBE is connection state owned by this reactor
-        // (delivery queues, disconnect cleanup), so it is
+        // Subscription commands and HELLO are connection
+        // state owned by this reactor (delivery queues,
+        // disconnect cleanup, framing switch), so they are
         // intercepted here for BOTH raw and VM execution —
-        // the guest never sees it. Cheap gate first: only a
-        // line whose first token could be SUBSCRIBE pays the
-        // full parse.
+        // the guest never sees them. Cheap gate first: only a
+        // line whose first token could be one of them pays
+        // the full parse.
         {
             var start: usize = 0;
             while (start < line.len and line[start] == ' ') : (start += 1) {}
-            if (start < line.len and line[start] == 'S' and
-                std.mem.startsWith(u8, line[start..], "SUBSCRIBE") and
-                (start + 9 == line.len or line[start + 9] == ' ' or
-                    (start + 10 == line.len and line[start + 9] == '\r')))
-            {
+            const rest = line[start..];
+            const gated = switch (if (rest.len > 0) rest[0] else 0) {
+                'S' => std.mem.startsWith(u8, rest, "SUBSCRIBE"),
+                'P' => std.mem.startsWith(u8, rest, "PSUBSCRIBE") or
+                    std.mem.startsWith(u8, rest, "PUNSUBSCRIBE"),
+                'U' => std.mem.startsWith(u8, rest, "UNSUBSCRIBE"),
+                'H' => std.mem.startsWith(u8, rest, "HELLO"),
+                else => false,
+            };
+            if (gated) {
                 const parsed = Store.parseCommand(line);
-                if (!parsed.args_valid) {
-                    if (self.appendReplyBytes(id, "-ERR wrong number of arguments for SUBSCRIBE\n"))
+                switch (parsed.kind) {
+                    .subscribe, .psubscribe, .unsubscribe, .punsubscribe => {
+                        if (!parsed.args_valid) {
+                            var buf: [80]u8 = undefined;
+                            const text = std.fmt.bufPrint(
+                                &buf,
+                                "-ERR wrong number of arguments for {s}\n",
+                                .{parsed.kind.wireName()},
+                            ) catch unreachable;
+                            if (self.appendReplyBytes(id, text))
+                                self.markDirtyAssumePending(id);
+                            return .ok;
+                        }
+                        const channel = parsed.tokens[1];
+                        if (!Store.validToken(channel)) {
+                            if (self.appendReplyBytes(id, "-ERR key must be printable ASCII, 1-256 bytes\n"))
+                                self.markDirtyAssumePending(id);
+                            return .ok;
+                        }
+                        const pattern = parsed.kind == .psubscribe or
+                            parsed.kind == .punsubscribe;
+                        if (pattern and !pubsub_mod.validPattern(channel)) {
+                            if (self.appendReplyBytes(id, "-ERR invalid pattern\n"))
+                                self.markDirtyAssumePending(id);
+                            return .ok;
+                        }
+                        switch (parsed.kind) {
+                            .subscribe, .psubscribe => self.subscribeConn(id, channel, pattern),
+                            else => self.unsubscribeOneConn(id, channel, pattern),
+                        }
+                        return if (slot.fd < 0) .dead else .ok;
+                    },
+                    .hello => {
+                        if (!parsed.args_valid) {
+                            if (self.appendReplyBytes(id, "-ERR wrong number of arguments for HELLO\n"))
+                                self.markDirtyAssumePending(id);
+                            return .ok;
+                        }
+                        const args = parsed.tokens[1..parsed.count];
+                        if (args.len == 0 or std.mem.eql(u8, args[0], "1")) {
+                            if (self.appendReplyBytes(id, "+HELLO 1\n"))
+                                self.markDirtyAssumePending(id);
+                            return .ok;
+                        }
+                        if (!std.mem.eql(u8, args[0], "2")) {
+                            if (self.appendReplyBytes(id, "-ERR unsupported protocol version\n"))
+                                self.markDirtyAssumePending(id);
+                            return .ok;
+                        }
+                        if (self.executor != null) {
+                            // VM guest speaks v1 lines only
+                            // (documented divergence).
+                            if (self.appendReplyBytes(id, "-ERR HELLO 2 requires an epoll connection\n"))
+                                self.markDirtyAssumePending(id);
+                            return .ok;
+                        }
+                        // Reply in v1 framing, then every byte
+                        // after this line is framed (spec).
+                        // processConn routes on slot.flags.v2.
+                        if (!self.appendReplyBytes(id, "+HELLO 2\n")) return .dead;
+                        slot.flags.v2 = true;
                         self.markDirtyAssumePending(id);
-                    return .ok;
+                        return .ok;
+                    },
+                    else => {},
                 }
-                const channel = parsed.tokens[1];
-                if (!Store.validToken(channel)) {
-                    if (self.appendReplyBytes(id, "-ERR key must be printable ASCII, 1-256 bytes\n"))
-                        self.markDirtyAssumePending(id);
-                    return .ok;
-                }
-                self.subscribeConn(id, channel);
-                return if (slot.fd < 0) .dead else .ok;
             }
         }
         if (self.executor) |executor| {
@@ -1164,7 +1316,7 @@ pub const EpollServer = struct {
         else
             null;
         if (parsed.args_valid) switch (parsed.kind) {
-            .set, .del, .incr, .incrby, .decr, .addset, .delset, .expire => self.wrote_wal = true,
+            .set, .del, .incr, .incrby, .decr, .addset, .delset, .expire, .hset, .hdel, .hincrby => self.wrote_wal = true,
             else => {},
         };
         // Pass 5: every command executes directly on this reactor
@@ -1247,6 +1399,194 @@ pub const EpollServer = struct {
         }
     }
 
+    /// Append one v2 error frame (`-` type + message).
+    fn appendFrameError(self: *EpollServer, id: u32, msg: []const u8) void {
+        var buf: [128]u8 = undefined;
+        std.debug.assert(msg.len + 5 <= buf.len);
+        std.mem.writeInt(u32, buf[0..4], @intCast(1 + msg.len), .big);
+        buf[4] = '-';
+        @memcpy(buf[5..][0..msg.len], msg);
+        if (self.appendReplyBytes(id, buf[0 .. 5 + msg.len]))
+            self.markDirtyAssumePending(id);
+    }
+
+    /// Fatal framing error: error frame, drop buffered input,
+    /// close after the reply flushes (spec).
+    fn frameFatal(self: *EpollServer, id: u32, msg: []const u8) void {
+        const slot = self.slotPtr(id);
+        self.appendFrameError(id, msg);
+        if (slot.in_idx != no_buf) {
+            self.releaseBuf(slot.in_idx);
+            slot.in_idx = no_buf;
+            slot.in_off = 0;
+        }
+        slot.flags.close_after_send = true;
+        self.markDirty(id);
+    }
+
+    /// Execute one v2 request frame payload. Subscription
+    /// commands are intercepted here exactly as in execLine;
+    /// HELLO inside v2 is an unknown command (executeParsed).
+    fn execFrame(self: *EpollServer, id: u32, payload: []const u8) ExecOutcome {
+        const slot = self.slotPtr(id);
+        const parsed = Store.parseFrame(payload) catch {
+            self.frameFatal(id, "ERR malformed frame");
+            return .quit;
+        };
+        switch (parsed.kind) {
+            .subscribe, .psubscribe, .unsubscribe, .punsubscribe => {
+                if (!parsed.args_valid) {
+                    var buf: [80]u8 = undefined;
+                    const text = std.fmt.bufPrint(
+                        &buf,
+                        "ERR wrong number of arguments for {s}",
+                        .{parsed.kind.wireName()},
+                    ) catch unreachable;
+                    self.appendFrameError(id, text);
+                    return .ok;
+                }
+                const channel = parsed.tokens[1];
+                if (!Store.validToken(channel)) {
+                    self.appendFrameError(
+                        id,
+                        "ERR key must be printable ASCII, 1-256 bytes",
+                    );
+                    return .ok;
+                }
+                const pattern = parsed.kind == .psubscribe or
+                    parsed.kind == .punsubscribe;
+                if (pattern and !pubsub_mod.validPattern(channel)) {
+                    self.appendFrameError(id, "ERR invalid pattern");
+                    return .ok;
+                }
+                switch (parsed.kind) {
+                    .subscribe, .psubscribe => self.subscribeConn(id, channel, pattern),
+                    else => self.unsubscribeOneConn(id, channel, pattern),
+                }
+                return if (slot.fd < 0) .dead else .ok;
+            },
+            else => {},
+        }
+        const shard_hint: ?usize = if (parsed.args_valid and parsed.key != null)
+            self.store.ownerIndexHash(parsed.key_hash)
+        else
+            null;
+        if (parsed.args_valid) switch (parsed.kind) {
+            .set, .del, .incr, .incrby, .decr, .addset, .delset, .expire, .hset, .hdel, .hincrby => self.wrote_wal = true,
+            else => {},
+        };
+        const out_buf = self.replyTarget(id) catch {
+            self.markDead(id);
+            return .dead;
+        };
+        const result = self.store.executeParsed(parsed, out_buf, shard_hint) catch |err| {
+            self.finalizeReply(id);
+            if (err == error.ActorCrashed) {
+                _ = self.crashes.fetchAdd(1, .monotonic);
+                std.debug.print(
+                    "epoll: connection actor crashed (fd {d}); server continues\n",
+                    .{slot.fd},
+                );
+                self.markDead(id);
+                return .dead;
+            }
+            self.appendFrameError(id, "ERR internal error");
+            return .ok;
+        };
+        self.finalizeReply(id);
+        self.markDirtyAssumePending(id);
+        return if (result == .quit) .quit else .ok;
+    }
+
+    /// v2 counterpart of processConn's line loop: buffered
+    /// frames only (a frame can be 1 MiB, far past scratch).
+    /// Returns commands executed.
+    fn processFrames(self: *EpollServer, id: u32, command_cap: usize) usize {
+        var commands: usize = 0;
+        var may_recv = true;
+        while (commands < command_cap) {
+            const slot = self.slotPtr(id);
+            if (slot.fd < 0 or slot.flags.close_after_send or
+                slot.flags.peer_eof) break;
+            if (slot.in_idx == no_buf) {
+                slot.in_idx = self.obtainBuf() catch {
+                    self.markDead(id);
+                    return commands;
+                };
+                slot.in_off = 0;
+            }
+            const in_buf = &self.bufs.items[slot.in_idx].?;
+            const buffered = in_buf.items[slot.in_off..];
+            if (buffered.len >= 4) {
+                const payload_len = std.mem.readInt(u32, buffered[0..4], .big);
+                if (payload_len == 0) {
+                    self.frameFatal(id, "ERR malformed frame");
+                    break;
+                }
+                if (payload_len > kv_mod.max_frame_payload_len) {
+                    self.frameFatal(id, "ERR frame too large");
+                    break;
+                }
+                if (buffered.len >= 4 + payload_len) {
+                    const outcome = self.execFrame(
+                        id,
+                        buffered[4 .. 4 + payload_len],
+                    );
+                    if (outcome == .dead or slot.fd < 0) return commands;
+                    if (slot.in_idx == no_buf) {
+                        // frameFatal dropped the buffer.
+                        commands += 1;
+                        break;
+                    }
+                    const in_buf2 = &self.bufs.items[slot.in_idx].?;
+                    slot.in_off += 4 + payload_len;
+                    if (slot.in_off == in_buf2.items.len) {
+                        self.releaseBuf(slot.in_idx);
+                        slot.in_idx = no_buf;
+                        slot.in_off = 0;
+                    } else if (slot.in_off >= 4096) {
+                        const rest = in_buf2.items[slot.in_off..];
+                        std.mem.copyForwards(u8, in_buf2.items[0..rest.len], rest);
+                        in_buf2.shrinkRetainingCapacity(rest.len);
+                        slot.in_off = 0;
+                    }
+                    commands += 1;
+                    if (outcome == .quit) {
+                        slot.flags.close_after_send = true;
+                        break;
+                    }
+                    continue;
+                }
+            }
+            if (slot.flags.read_paused or !may_recv) break;
+            // Grow toward the announced frame size (bounded by
+            // the payload cap checked above), in chunks.
+            var want: usize = 4096;
+            if (buffered.len >= 4) {
+                const payload_len = std.mem.readInt(u32, buffered[0..4], .big);
+                want = @min(4 + payload_len - buffered.len, 256 * 1024);
+                if (want == 0) want = 4096;
+            }
+            in_buf.ensureUnusedCapacity(self.allocator, want) catch {
+                self.markDead(id);
+                return commands;
+            };
+            const spare = in_buf.allocatedSlice()[in_buf.items.len..];
+            const n = sys.recv(slot.fd, spare, 0) catch |err| {
+                if (err == error.WouldBlock or err == error.Interrupted) break;
+                self.markDead(id);
+                return commands;
+            };
+            if (n == 0) {
+                self.peerEof(id);
+                break;
+            }
+            in_buf.items.len += n;
+            may_recv = n == spare.len;
+        }
+        return commands;
+    }
+
     /// Process at most `command_cap` commands for one connection
     /// (the per-connection fairness cap, further bounded by the
     /// round budget processReady has left). Returns the number
@@ -1261,6 +1601,10 @@ pub const EpollServer = struct {
             const slot = self.slotPtr(id);
             if (slot.fd < 0 or slot.flags.close_after_send or
                 slot.flags.peer_eof) break;
+            if (slot.flags.v2) {
+                commands += self.processFrames(id, command_cap - commands);
+                break;
+            }
             if (slot.in_idx != no_buf) {
                 // Buffered path: partial line / leftover pipeline.
                 const in_buf = &self.bufs.items[slot.in_idx].?;
@@ -1348,6 +1692,10 @@ pub const EpollServer = struct {
                     quit = true;
                     break;
                 }
+                // HELLO 2 upgraded this connection: the rest
+                // of the buffer is frame bytes, not lines.
+                // Stash it below; the outer loop routes v2.
+                if (slot.flags.v2) break;
             }
             if (quit) {
                 slot.flags.close_after_send = true;
@@ -1357,7 +1705,8 @@ pub const EpollServer = struct {
                 // Partial line or budget-exhausted leftover: stash
                 // in a pooled buffer; the buffered path (or the
                 // fairness requeue) picks it up from there.
-                if (simd_mod.indexOfNewline(data) == null and
+                if (!slot.flags.v2 and
+                    simd_mod.indexOfNewline(data) == null and
                     data.len > max_line_len)
                 {
                     self.lineTooLong(id);
@@ -1400,7 +1749,17 @@ pub const EpollServer = struct {
     fn hasBufferedLine(self: *EpollServer, slot: *const Slot) bool {
         if (slot.in_idx == no_buf) return false;
         const buf = self.bufs.items[slot.in_idx].?;
-        return simd_mod.indexOfNewline(buf.items[slot.in_off..]) != null;
+        const buffered = buf.items[slot.in_off..];
+        if (slot.flags.v2) {
+            if (buffered.len < 4) return false;
+            const payload_len = std.mem.readInt(u32, buffered[0..4], .big);
+            // Complete frame, or a header processFrames must
+            // reject (malformed / oversize).
+            return payload_len == 0 or
+                payload_len > kv_mod.max_frame_payload_len or
+                buffered.len >= 4 + payload_len;
+        }
+        return simd_mod.indexOfNewline(buffered) != null;
     }
 
     fn processReady(self: *EpollServer) !usize {

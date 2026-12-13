@@ -51,6 +51,39 @@ func (b *Batch) HasSet(key, member string) *Batch {
 }
 
 // Len returns the number of queued commands.
+func (b *Batch) Card(key string) *Batch {
+	b.cmds = append(b.cmds, Card(key))
+	return b
+}
+func (b *Batch) Members(key string) *Batch {
+	b.cmds = append(b.cmds, Members(key))
+	return b
+}
+func (b *Batch) Publish(channel, message string) *Batch {
+	b.cmds = append(b.cmds, Publish(channel, message))
+	return b
+}
+func (b *Batch) HDel(key, field string) *Batch {
+	b.cmds = append(b.cmds, HDel(key, field))
+	return b
+}
+func (b *Batch) HGetAll(key string) *Batch {
+	b.cmds = append(b.cmds, HGetAll(key))
+	return b
+}
+func (b *Batch) HLen(key string) *Batch {
+	b.cmds = append(b.cmds, HLen(key))
+	return b
+}
+func (b *Batch) HIncrBy(key, field string, delta int64) *Batch {
+	b.cmds = append(b.cmds, HIncrBy(key, field, delta))
+	return b
+}
+func (b *Batch) Channels(pattern string) *Batch {
+	b.cmds = append(b.cmds, Channels(pattern))
+	return b
+}
+
 func (b *Batch) Len() int { return len(b.cmds) }
 
 // Reset empties the batch, keeping its capacity for reuse.
@@ -75,11 +108,6 @@ func (b *Batch) DelSet(key, member string) *Batch {
 	b.cmds = append(b.cmds, DelSet(key, member))
 	return b
 }
-func (b *Batch) Card(key string) *Batch { b.cmds = append(b.cmds, Card(key)); return b }
-func (b *Batch) Publish(channel string, payload []byte) *Batch {
-	b.cmds = append(b.cmds, Publish(channel, payload))
-	return b
-}
 func (b *Batch) HSet(key, field, value string) *Batch {
 	b.cmds = append(b.cmds, HSet(key, field, value))
 	return b
@@ -95,7 +123,7 @@ func (b *Batch) Add(cmd Cmd) *Batch { b.cmds = append(b.cmds, cmd); return b }
 // Envelope sends the batch as one BATCH frame (v2; Pipeline on v1).
 // Not a transaction: per-slot results report partial failure.
 func (c *Client) Envelope(b *Batch, results []Result) ([]Result, error) {
-	if c.proto != 2 {
+	if c.wire != wireV221 {
 		return c.PipelineInto(b.cmds, results)
 	}
 	return c.execV2Into(b.cmds, results, true)

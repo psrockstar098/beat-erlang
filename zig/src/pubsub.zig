@@ -1,7 +1,10 @@
-//! Node-local pub/sub broker (docs/protocol.md: PUBLISH reaches
-//! subscribers on the same node only, at most once, no
-//! persistence, no UNSUBSCRIBE — a subscription lasts until the
-//! connection closes).
+//! Pub/sub broker (docs/protocol.md): exact + glob-pattern
+//! subscriptions, at-most-once delivery, no persistence.
+//! Cross-node forwarding lives in gossip.zig: it calls publish()
+//! here for remote messages and announces this node's channels
+//! so CHANNELS can merge peers' channels (remote registry
+//! below). One publish delivers at most one copy per subscriber
+//! even when an exact and a pattern subscription both match.
 //!
 //! The broker knows nothing about sockets. A subscriber is a
 //! callback triple:
@@ -34,6 +37,11 @@ pub const Subscriber = struct {
     deliver_fn: *const fn (ctx: *anyopaque, channel: []const u8, msg: []const u8) bool,
     retain_fn: ?*const fn (ctx: *anyopaque) void = null,
     release_fn: ?*const fn (ctx: *anyopaque) void = null,
+    /// Connection identity for exact+pattern dedupe: one
+    /// connection may hold several SubCtx (one per subscribe),
+    /// so ctx alone does not identify the connection. 0 = use
+    /// ctx identity.
+    conn_id: u64 = 0,
 
     fn retain(self: Subscriber) void {
         if (self.retain_fn) |f| f(self.ctx);
@@ -42,26 +50,63 @@ pub const Subscriber = struct {
         if (self.release_fn) |f| f(self.ctx);
     }
     fn same(self: Subscriber, other: Subscriber) bool {
-        return self.ctx == other.ctx and self.deliver_fn == other.deliver_fn;
+        if (self.deliver_fn != other.deliver_fn) return false;
+        if (self.conn_id != 0 and other.conn_id != 0)
+            return self.conn_id == other.conn_id;
+        return self.ctx == other.ctx;
     }
 };
 
 pub const Broker = struct {
     mutex: sys.Mutex = .{},
     channels: std.StringHashMap(std.ArrayList(Subscriber)),
+    /// Glob-pattern subscriptions, keyed by pattern text.
+    patterns: std.StringHashMap(std.ArrayList(Subscriber)),
+    /// Peers' announced channels, per announcing node id, for
+    /// CHANNELS merging. Entries expire (see announceRemote);
+    /// a peer that goes silent drops out of CHANNELS.
+    remote: std.StringHashMap(RemoteChannels),
+
+    pub const RemoteChannels = struct {
+        channels: std.ArrayList([]u8) = .empty,
+        expiry_ms: i64 = 0,
+
+        fn deinit(self: *RemoteChannels, allocator: std.mem.Allocator) void {
+            for (self.channels.items) |ch| allocator.free(ch);
+            self.channels.deinit(allocator);
+        }
+    };
 
     pub fn init(allocator: std.mem.Allocator) Broker {
-        return .{ .channels = std.StringHashMap(std.ArrayList(Subscriber)).init(allocator) };
+        return .{
+            .channels = std.StringHashMap(std.ArrayList(Subscriber)).init(allocator),
+            .patterns = std.StringHashMap(std.ArrayList(Subscriber)).init(allocator),
+            .remote = std.StringHashMap(RemoteChannels).init(allocator),
+        };
     }
 
     pub fn deinit(self: *Broker, allocator: std.mem.Allocator) void {
-        var it = self.channels.iterator();
+        deinitSubMap(&self.channels, allocator);
+        deinitSubMap(&self.patterns, allocator);
+        var rit = self.remote.iterator();
+        while (rit.next()) |e| {
+            e.value_ptr.deinit(allocator);
+            allocator.free(e.key_ptr.*);
+        }
+        self.remote.deinit();
+    }
+
+    fn deinitSubMap(
+        map: *std.StringHashMap(std.ArrayList(Subscriber)),
+        allocator: std.mem.Allocator,
+    ) void {
+        var it = map.iterator();
         while (it.next()) |e| {
             for (e.value_ptr.items) |sub| sub.release();
             e.value_ptr.deinit(allocator);
             allocator.free(e.key_ptr.*);
         }
-        self.channels.deinit();
+        map.deinit();
     }
 
     /// Subscribe `sub` to `channel`. Idempotent per (channel,
@@ -75,12 +120,33 @@ pub const Broker = struct {
         channel: []const u8,
         sub: Subscriber,
     ) !bool {
+        return self.subscribeIn(&self.channels, allocator, channel, sub);
+    }
+
+    /// PSUBSCRIBE: same idempotence/retention as subscribe(),
+    /// keyed by glob pattern.
+    pub fn subscribePattern(
+        self: *Broker,
+        allocator: std.mem.Allocator,
+        pattern: []const u8,
+        sub: Subscriber,
+    ) !bool {
+        return self.subscribeIn(&self.patterns, allocator, pattern, sub);
+    }
+
+    fn subscribeIn(
+        self: *Broker,
+        map: *std.StringHashMap(std.ArrayList(Subscriber)),
+        allocator: std.mem.Allocator,
+        channel: []const u8,
+        sub: Subscriber,
+    ) !bool {
         self.mutex.lock();
         defer self.mutex.unlock();
-        const gop = try self.channels.getOrPut(channel);
+        const gop = try map.getOrPut(channel);
         if (!gop.found_existing) {
             gop.key_ptr.* = allocator.dupe(u8, channel) catch |err| {
-                _ = self.channels.remove(channel);
+                _ = map.remove(channel);
                 return err;
             };
             gop.value_ptr.* = .empty;
@@ -103,11 +169,30 @@ pub const Broker = struct {
         channel: []const u8,
         sub: Subscriber,
     ) bool {
+        return self.unsubscribeIn(&self.channels, allocator, channel, sub);
+    }
+
+    pub fn unsubscribePattern(
+        self: *Broker,
+        allocator: std.mem.Allocator,
+        pattern: []const u8,
+        sub: Subscriber,
+    ) bool {
+        return self.unsubscribeIn(&self.patterns, allocator, pattern, sub);
+    }
+
+    fn unsubscribeIn(
+        self: *Broker,
+        map: *std.StringHashMap(std.ArrayList(Subscriber)),
+        allocator: std.mem.Allocator,
+        channel: []const u8,
+        sub: Subscriber,
+    ) bool {
         var removed: ?Subscriber = null;
         {
             self.mutex.lock();
             defer self.mutex.unlock();
-            const list = self.channels.getPtr(channel) orelse return false;
+            const list = map.getPtr(channel) orelse return false;
             for (list.items, 0..) |existing, i| {
                 if (existing.same(sub)) {
                     removed = list.swapRemove(i);
@@ -116,7 +201,7 @@ pub const Broker = struct {
             }
             if (removed == null) return false;
             if (list.items.len == 0) {
-                const kv = self.channels.fetchRemove(channel).?;
+                const kv = map.fetchRemove(channel).?;
                 var owned_list = kv.value;
                 owned_list.deinit(allocator);
                 allocator.free(kv.key);
@@ -138,24 +223,69 @@ pub const Broker = struct {
         channel: []const u8,
         msg: []const u8,
     ) usize {
-        // Snapshot under the lock. The common fan-out is small:
-        // stack snapshot up to 16 subscribers, heap beyond.
+        // Snapshot under the lock: exact subscribers plus
+        // pattern subscribers whose glob matches, deduped by
+        // subscriber identity (one copy per connection even
+        // when both match — protocol spec). The common fan-out
+        // is small: stack snapshot up to 16, heap beyond. With
+        // no pattern subscriptions (the hot path) this is the
+        // old exact-only snapshot plus one empty-map check.
         var stack_buf: [16]Subscriber = undefined;
-        var heap_buf: ?[]Subscriber = null;
-        defer if (heap_buf) |b| allocator.free(b);
-        var snapshot: []Subscriber = undefined;
+        var heap_list: std.ArrayList(Subscriber) = .empty;
+        defer heap_list.deinit(allocator);
+        var snapshot: []Subscriber = stack_buf[0..0];
         {
             self.mutex.lock();
             defer self.mutex.unlock();
-            const list = self.channels.get(channel) orelse return 0;
-            if (list.items.len == 0) return 0;
-            if (list.items.len <= stack_buf.len) {
-                @memcpy(stack_buf[0..list.items.len], list.items);
-                snapshot = stack_buf[0..list.items.len];
-            } else {
-                heap_buf = allocator.dupe(Subscriber, list.items) catch return 0;
-                snapshot = heap_buf.?;
+            const exact = self.channels.get(channel);
+            const exact_len = if (exact) |list| list.items.len else 0;
+            if (exact_len == 0 and self.patterns.count() == 0) return 0;
+            var count: usize = 0;
+            const addSub = struct {
+                fn call(
+                    stack: []Subscriber,
+                    heap: *std.ArrayList(Subscriber),
+                    alloc: std.mem.Allocator,
+                    n: *usize,
+                    sub: Subscriber,
+                ) bool {
+                    // Dedupe against everything already taken.
+                    const taken = if (heap.items.len > 0) heap.items else stack[0..n.*];
+                    for (taken) |existing| {
+                        if (existing.same(sub)) return true;
+                    }
+                    if (heap.items.len > 0 or n.* == stack.len) {
+                        if (heap.items.len == 0) {
+                            heap.appendSlice(alloc, stack[0..n.*]) catch return false;
+                        }
+                        heap.append(alloc, sub) catch return false;
+                    } else {
+                        stack[n.*] = sub;
+                    }
+                    n.* += 1;
+                    return true;
+                }
+            }.call;
+            if (exact) |list| {
+                for (list.items) |sub| {
+                    if (!addSub(&stack_buf, &heap_list, allocator, &count, sub))
+                        break;
+                }
             }
+            if (self.patterns.count() > 0) {
+                var pit = self.patterns.iterator();
+                while (pit.next()) |e| {
+                    if (!globMatch(e.key_ptr.*, channel)) continue;
+                    for (e.value_ptr.items) |sub| {
+                        if (!addSub(&stack_buf, &heap_list, allocator, &count, sub))
+                            break;
+                    }
+                }
+            }
+            snapshot = if (heap_list.items.len > 0)
+                heap_list.items
+            else
+                stack_buf[0..count];
             for (snapshot) |sub| sub.retain();
         }
         var queued: usize = 0;
@@ -172,7 +302,222 @@ pub const Broker = struct {
         const list = self.channels.get(channel) orelse return 0;
         return list.items.len;
     }
+
+    /// CHANNELS: distinct channels with at least one exact
+    /// subscriber — this node's plus peers' unexpired announced
+    /// channels — filtered by `pattern` (null = all), sorted
+    /// bytewise. Appends owned dupes to `out`; caller frees
+    /// each item. Pattern subscriptions never create channels.
+    pub fn channelsInto(
+        self: *Broker,
+        allocator: std.mem.Allocator,
+        pattern: ?[]const u8,
+        now_ms: i64,
+        out: *std.ArrayList([]u8),
+    ) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var seen = std.StringHashMap(void).init(allocator);
+        defer seen.deinit();
+        var it = self.channels.keyIterator();
+        while (it.next()) |key| {
+            if (pattern) |pat| {
+                if (!globMatch(pat, key.*)) continue;
+            }
+            try seen.put(key.*, {});
+        }
+        var rit = self.remote.valueIterator();
+        while (rit.next()) |remote| {
+            if (remote.expiry_ms <= now_ms) continue;
+            for (remote.channels.items) |ch| {
+                if (pattern) |pat| {
+                    if (!globMatch(pat, ch)) continue;
+                }
+                try seen.put(ch, {});
+            }
+        }
+        var kit = seen.keyIterator();
+        while (kit.next()) |key| {
+            const owned = try allocator.dupe(u8, key.*);
+            out.append(allocator, owned) catch |err| {
+                allocator.free(owned);
+                return err;
+            };
+        }
+        std.mem.sort([]u8, out.items, {}, struct {
+            fn lt(_: void, a: []u8, b: []u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lt);
+    }
+
+    /// This node's exact-subscription channels (owned dupes,
+    /// caller frees each), for gossip announcement.
+    pub fn localChannels(
+        self: *Broker,
+        allocator: std.mem.Allocator,
+        out: *std.ArrayList([]u8),
+    ) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var it = self.channels.keyIterator();
+        while (it.next()) |key| {
+            const owned = try allocator.dupe(u8, key.*);
+            out.append(allocator, owned) catch |err| {
+                allocator.free(owned);
+                return err;
+            };
+        }
+    }
+
+    /// Replace peer `node`'s announced channel set (gossip
+    /// SUBS). The set expires at `expiry_ms`; a silent peer's
+    /// channels leave CHANNELS then. Bounded by the caller
+    /// (gossip caps channels per announcement).
+    pub fn announceRemote(
+        self: *Broker,
+        allocator: std.mem.Allocator,
+        node: []const u8,
+        channels: []const []const u8,
+        expiry_ms: i64,
+    ) !void {
+        // Dupe everything before taking the lock.
+        var owned: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (owned.items) |ch| allocator.free(ch);
+            owned.deinit(allocator);
+        }
+        for (channels) |ch| {
+            const copy = try allocator.dupe(u8, ch);
+            owned.append(allocator, copy) catch |err| {
+                allocator.free(copy);
+                return err;
+            };
+        }
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const gop = try self.remote.getOrPut(node);
+        if (!gop.found_existing) {
+            gop.key_ptr.* = allocator.dupe(u8, node) catch |err| {
+                _ = self.remote.remove(node);
+                return err;
+            };
+            gop.value_ptr.* = .{};
+        }
+        gop.value_ptr.deinit(allocator);
+        gop.value_ptr.* = .{ .channels = owned, .expiry_ms = expiry_ms };
+        owned = .empty; // ownership moved
+    }
 };
+
+/// Glob match for PSUBSCRIBE patterns / CHANNELS filter
+/// (docs/protocol.md): `*` any run, `?` one byte, `[abc]` /
+/// `[a-z]` / `[^abc]` byte class, `\\` escapes the next byte.
+/// Iterative with star backtracking; patterns and channels are
+/// at most 256 bytes, so the worst case is small and bounded.
+pub fn globMatch(pattern: []const u8, text: []const u8) bool {
+    var p: usize = 0;
+    var t: usize = 0;
+    var star_p: ?usize = null;
+    var star_t: usize = 0;
+    while (t < text.len) {
+        if (p < pattern.len) {
+            const pc = pattern[p];
+            if (pc == '*') {
+                star_p = p;
+                star_t = t;
+                p += 1;
+                continue;
+            }
+            if (matchOne(pattern, p, text[t])) |next_p| {
+                p = next_p;
+                t += 1;
+                continue;
+            }
+        }
+        if (star_p) |sp| {
+            // Let the last star swallow one more byte.
+            p = sp + 1;
+            star_t += 1;
+            t = star_t;
+            continue;
+        }
+        return false;
+    }
+    while (p < pattern.len and pattern[p] == '*') p += 1;
+    return p == pattern.len;
+}
+
+/// Match one pattern unit at `p` against byte `ch`; returns the
+/// pattern index just past the unit, or null on no match.
+/// Assumes a valid pattern (validPattern); an unterminated `[`
+/// simply never matches.
+fn matchOne(pattern: []const u8, p: usize, ch: u8) ?usize {
+    switch (pattern[p]) {
+        '?' => return p + 1,
+        '\\' => {
+            if (p + 1 >= pattern.len) return null;
+            return if (pattern[p + 1] == ch) p + 2 else null;
+        },
+        '[' => {
+            var i = p + 1;
+            var negate = false;
+            if (i < pattern.len and pattern[i] == '^') {
+                negate = true;
+                i += 1;
+            }
+            var matched = false;
+            var first = true;
+            while (i < pattern.len and (pattern[i] != ']' or first)) {
+                first = false;
+                if (pattern[i] == '\\' and i + 1 < pattern.len) {
+                    if (pattern[i + 1] == ch) matched = true;
+                    i += 2;
+                } else if (i + 2 < pattern.len and pattern[i + 1] == '-' and
+                    pattern[i + 2] != ']')
+                {
+                    if (ch >= pattern[i] and ch <= pattern[i + 2])
+                        matched = true;
+                    i += 3;
+                } else {
+                    if (pattern[i] == ch) matched = true;
+                    i += 1;
+                }
+            }
+            if (i >= pattern.len) return null; // unterminated
+            return if (matched != negate) i + 1 else null;
+        },
+        else => return if (pattern[p] == ch) p + 1 else null,
+    }
+}
+
+/// Pattern syntax check (docs/protocol.md): unterminated `[`
+/// or trailing `\\` is invalid. Token rules (printable,
+/// 1-256) are checked by the caller.
+pub fn validPattern(pattern: []const u8) bool {
+    var i: usize = 0;
+    while (i < pattern.len) : (i += 1) {
+        switch (pattern[i]) {
+            '\\' => {
+                if (i + 1 >= pattern.len) return false;
+                i += 1;
+            },
+            '[' => {
+                i += 1;
+                if (i < pattern.len and pattern[i] == '^') i += 1;
+                var first = true;
+                while (i < pattern.len and (pattern[i] != ']' or first)) {
+                    first = false;
+                    if (pattern[i] == '\\') i += 1;
+                    i += 1;
+                }
+                if (i >= pattern.len) return false;
+            },
+            else => {},
+        }
+    }
+    return true;
+}
 
 const testing = std.testing;
 
@@ -243,4 +588,74 @@ test "pubsub: subscribe idempotent, publish counts queued, unsubscribe stops del
     // Owner reference only: every broker/publish retain released.
     try testing.expectEqual(@as(usize, 1), a.refs);
     try testing.expectEqual(@as(usize, 1), b.refs);
+}
+
+test "pubsub: glob match and pattern validation" {
+    try testing.expect(globMatch("*", "anything"));
+    try testing.expect(globMatch("*", ""));
+    try testing.expect(globMatch("news:*", "news:tech"));
+    try testing.expect(!globMatch("news:*", "sports:tech"));
+    try testing.expect(globMatch("p:*", "p:123"));
+    try testing.expect(globMatch("a?c", "abc"));
+    try testing.expect(!globMatch("a?c", "ac"));
+    try testing.expect(globMatch("[abc]x", "bx"));
+    try testing.expect(!globMatch("[abc]x", "dx"));
+    try testing.expect(globMatch("[a-z]x", "qx"));
+    try testing.expect(globMatch("[^a-z]x", "1x"));
+    try testing.expect(!globMatch("[^a-z]x", "qx"));
+    try testing.expect(globMatch("a\\*b", "a*b"));
+    try testing.expect(!globMatch("a\\*b", "axb"));
+    try testing.expect(globMatch("*a*b*", "xxaybzz"));
+    try testing.expect(!globMatch("*a*b*", "xxbyazz"));
+    try testing.expect(globMatch("[]]x", "]x"));
+    try testing.expect(validPattern("news:*"));
+    try testing.expect(validPattern("[a-z]"));
+    try testing.expect(!validPattern("[a-z"));
+    try testing.expect(!validPattern("abc\\"));
+    try testing.expect(!validPattern("["));
+}
+
+test "pubsub: pattern delivery dedupes exact+pattern, channels merge remote" {
+    const alloc = testing.allocator;
+    var broker = Broker.init(alloc);
+    defer broker.deinit(alloc);
+    var a = FakeSub{};
+    defer a.deinit();
+    var b = FakeSub{};
+    defer b.deinit();
+
+    try testing.expect(try broker.subscribe(alloc, "news:tech", a.subscriber()));
+    try testing.expect(try broker.subscribePattern(alloc, "news:*", a.subscriber()));
+    try testing.expect(try broker.subscribePattern(alloc, "news:*", b.subscriber()));
+    // a matches exact + pattern but gets one copy; count is 2.
+    try testing.expectEqual(@as(usize, 2), broker.publish(alloc, "news:tech", "hi"));
+    try testing.expectEqual(@as(usize, 1), a.received.items.len);
+    try testing.expectEqual(@as(usize, 1), b.received.items.len);
+    try testing.expectEqual(@as(usize, 0), broker.publish(alloc, "sports", "hi"));
+
+    // CHANNELS: local exact only (pattern creates none), plus
+    // unexpired remote announcements, pattern-filtered, sorted.
+    try broker.announceRemote(alloc, "node-b", &.{ "news:tech", "p:1", "p:2" }, 10_000);
+    try broker.announceRemote(alloc, "node-c", &.{"old:chan"}, 500);
+    var chans: std.ArrayList([]u8) = .empty;
+    defer {
+        for (chans.items) |ch| alloc.free(ch);
+        chans.deinit(alloc);
+    }
+    try broker.channelsInto(alloc, null, 1_000, &chans);
+    try testing.expectEqual(@as(usize, 3), chans.items.len);
+    try testing.expectEqualStrings("news:tech", chans.items[0]);
+    try testing.expectEqualStrings("p:1", chans.items[1]);
+    try testing.expectEqualStrings("p:2", chans.items[2]);
+    for (chans.items) |ch| alloc.free(ch);
+    chans.clearRetainingCapacity();
+    try broker.channelsInto(alloc, "p:*", 1_000, &chans);
+    try testing.expectEqual(@as(usize, 2), chans.items.len);
+
+    // Unsubscribe pattern stops pattern delivery; exact remains.
+    try testing.expect(broker.unsubscribePattern(alloc, "news:*", a.subscriber()));
+    try testing.expect(broker.unsubscribePattern(alloc, "news:*", b.subscriber()));
+    try testing.expectEqual(@as(usize, 1), broker.publish(alloc, "news:tech", "again"));
+    try testing.expectEqual(@as(usize, 2), a.received.items.len);
+    try testing.expectEqual(@as(usize, 1), b.received.items.len);
 }

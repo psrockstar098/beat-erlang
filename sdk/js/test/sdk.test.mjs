@@ -323,3 +323,74 @@ test("localAddress source bind connects", async () => {
   await c.ping();
   await c.close();
 });
+test("hash verbs exact semantics (v1)", async () => {
+  const c = await connect(opts);
+  const h = uniq("h");
+  assert.equal(await c.hlen(h), 0);
+  assert.equal(await c.hget(h, "f"), null);
+  assert.deepEqual(await c.hgetAll(h), {});
+  assert.equal(await c.hset(h, "name", "alice"), true);
+  assert.equal(await c.hset(h, "name", "bob"), false);
+  assert.equal(await c.hset(h, "age", "30"), true);
+  assert.equal(await c.hget(h, "name"), "bob");
+  assert.equal(await c.hlen(h), 2);
+  assert.deepEqual(await c.hgetAll(h), { age: "30", name: "bob" });
+  assert.equal(await c.hincrBy(h, "count", 5), 5);
+  assert.equal(await c.hincrBy(h, "count", -2), 3);
+  assert.equal(await c.hincrBy(h, "zero", 0), 0);
+  await assert.rejects(c.hincrBy(h, "name", 1),
+    (e) => kind(e) === "server");
+  assert.equal(await c.hdel(h, "name"), true);
+  assert.equal(await c.hdel(h, "name"), false);
+  await c.close();
+});
+
+test("HELLO 2: binary + empty + large values, hash binary", async () => {
+  const c = await connect({ ...opts, protocol: 2 });
+  const k = uniq("bin"), h = uniq("hb");
+  const payload = Buffer.from([0, 1, 2, 10, 32, 255, 0, 65]);
+  await c.set(k, payload);
+  assert.deepEqual(await c.get(k), payload);
+  await c.set(k, Buffer.alloc(0));
+  assert.deepEqual(await c.get(k), Buffer.alloc(0));
+  const big = Buffer.alloc(100000, 0x61);
+  await c.set(k, big);
+  assert.deepEqual(await c.get(k), big);
+  assert.equal(await c.hset(h, "f", payload), true);
+  assert.deepEqual(await c.hget(h, "f"), payload);
+  assert.deepEqual(await c.hgetAll(h), { f: payload });
+  assert.equal(await c.hincrBy(h, "n", 7), 7);
+  await c.ping();
+  await c.close();
+});
+
+test("v1 GET of binary value -> server error, conn usable", async () => {
+  const c2 = await connect({ ...opts, protocol: 2 });
+  const k = uniq("binv1");
+  await c2.set(k, Buffer.from([0, 65]));
+  await c2.close();
+  const c = await connect(opts);
+  await assert.rejects(c.get(k), (e) => kind(e) === "server");
+  await c.ping();
+  await c.close();
+});
+
+test("psubscribe + channels + unsubscribe counts", async () => {
+  const base = uniq("room");
+  const got = [];
+  const sub = await subscribe({ ...opts, pattern: true }, `${base}:*`,
+    (m) => got.push(m));
+  const c = await connect(opts);
+  assert.equal(await c.publish(`${base}:1`, "hello"), 1);
+  assert.equal(await c.publish(`${base}:2`, "world"), 1);
+  assert.equal(await c.publish(uniq("other"), "nope"), 0);
+  await new Promise((r) => setTimeout(r, 150));
+  assert.deepEqual(got, ["hello", "world"]);
+  // Pattern subs do not create channels.
+  assert.deepEqual(await c.channels(`${base}:*`), []);
+  const exact = await subscribe(opts, `${base}:1`, () => {});
+  assert.deepEqual(await c.channels(`${base}:*`), [`${base}:1`]);
+  await exact.close();
+  await sub.close();
+  await c.close();
+});

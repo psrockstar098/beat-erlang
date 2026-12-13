@@ -159,8 +159,8 @@ func (c *Client) Reconnect(ctx context.Context, policy Backoff) error {
 	}
 	c.conn, c.fd = nc.conn, nc.fd
 	c.deadlineAt = nc.deadlineAt
-	c.proto, c.hello = nc.proto, nc.hello
-	c.fastCounted = nc.fastCounted
+	c.wire, c.v2, c.hello = nc.wire, nc.v2, nc.hello
+	c.fastSlot = nc.fastSlot
 	c.inLo, c.inHi = 0, 0
 	c.closed = false
 	// Redial + HELLO done; restore subscriptions, then the hook.

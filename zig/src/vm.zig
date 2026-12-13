@@ -65,6 +65,22 @@
 //!           env.kv_ttl(kp,kl,out) i32        (0 + i64 at out, -2 bad key)
 //!           env.kv_publish(cp,cl,mp,ml) i32  (queued count, -2 bad
 //!                                              channel, -3 bad message)
+//!           env.kv_hset(kp,kl,fp,fl,vp,vl) i32 (1 new, 0 existing,
+//!                                              -2 bad token, -3 bad value)
+//!           env.kv_hget(kp,kl,fp,fl,op,oc) i32 (full len, -1 missing,
+//!                                              -2 bad token, -4 HELLO 2)
+//!           env.kv_hdel(kp,kl,fp,fl) i32    (1 removed, 0 absent, -2)
+//!           env.kv_hlen(kp,kl) i32          (count, -2 bad key)
+//!           env.kv_hincrby(kp,kl,fp,fl,delta,out) i32
+//!                                             (0 + i64, -2, -3 overflow,
+//!                                              -4 not an integer)
+//!           env.kv_hgetall(kp,kl,op,oc) i32 (reply len, -2, -3 > buf,
+//!                                              -4 HELLO 2)
+//!           env.kv_channels(pp,pl,op,oc) i32 (reply len; pl 0 = no
+//!                                              pattern, -2 bad pattern,
+//!                                              -3 > buf)
+//!   kv_get also returns -4 when the value needs HELLO 2 (the
+//!   guest speaks v1 lines only; HELLO 2 is host-rejected).
 //!   SUBSCRIBE is host-intercepted in the epoll layer (both
 //!   raw and VM): subscriptions are connection state, and
 //!   deliveries bypass the guest entirely.
@@ -308,6 +324,13 @@ pub const Vm = struct {
         try lk.defineFuncCtx("env", "kv_expire", ctx, fn (*Caller, i32, i32, i64) i32, hostKvExpire);
         try lk.defineFuncCtx("env", "kv_ttl", ctx, fn (*Caller, i32, i32, i32) i32, hostKvTtl);
         try lk.defineFuncCtx("env", "kv_publish", ctx, fn (*Caller, i32, i32, i32, i32) i32, hostKvPublish);
+        try lk.defineFuncCtx("env", "kv_hset", ctx, fn (*Caller, i32, i32, i32, i32, i32, i32) i32, hostKvHSet);
+        try lk.defineFuncCtx("env", "kv_hget", ctx, fn (*Caller, i32, i32, i32, i32, i32, i32) i32, hostKvHGet);
+        try lk.defineFuncCtx("env", "kv_hdel", ctx, fn (*Caller, i32, i32, i32, i32) i32, hostKvHDel);
+        try lk.defineFuncCtx("env", "kv_hlen", ctx, fn (*Caller, i32, i32) i32, hostKvHLen);
+        try lk.defineFuncCtx("env", "kv_hincrby", ctx, fn (*Caller, i32, i32, i32, i32, i64, i32) i32, hostKvHIncrBy);
+        try lk.defineFuncCtx("env", "kv_hgetall", ctx, fn (*Caller, i32, i32, i32, i32) i32, hostKvHGetAll);
+        try lk.defineFuncCtx("env", "kv_channels", ctx, fn (*Caller, i32, i32, i32, i32) i32, hostKvChannels);
     }
 
     /// Instantiate into a dead actor. On any failure the new
@@ -986,9 +1009,20 @@ fn hostKvGet(caller: *Caller, kp: i32, kl: i32, op: i32, oc: i32) i32 {
         .oob => return -1,
     };
     const out = outFrom(mem, op, oc) orelse return -1;
-    // Returns the full value length; > out.len means truncated.
-    const n = vm.store.getIntoSlice(key, out) orelse return -1;
-    return @intCast(@min(n, std.math.maxInt(i32)));
+    // Via getInto (v1): a binary/large/empty value is -4
+    // (value requires HELLO 2), never raw bytes into the
+    // guest's line reply. Returns the full value length;
+    // > out.len means truncated.
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(vm.allocator);
+    vm.store.getInto(key, &buf) catch |err| {
+        return if (err == error.ValueRequiresHello2) -4 else -1;
+    };
+    if (std.mem.eql(u8, buf.items, "$-1")) return -1;
+    const value = buf.items[1..]; // strip '$'
+    const n = @min(value.len, out.len);
+    @memcpy(out[0..n], value[0..n]);
+    return @intCast(@min(value.len, std.math.maxInt(i32)));
 }
 
 fn hostKvSet(caller: *Caller, kp: i32, kl: i32, vp: i32, vl: i32) i32 {
@@ -1172,6 +1206,158 @@ fn hostKvPublish(caller: *Caller, cp: i32, cl: i32, mp: i32, ml: i32) i32 {
         .oob => return -1,
     };
     return @intCast(@min(vm.store.publish(channel, msg), std.math.maxInt(i32)));
+}
+
+
+fn hostKvHSet(caller: *Caller, kp: i32, kl: i32, fp: i32, fl: i32, vp: i32, vl: i32) i32 {
+    const vm = caller.data(Vm);
+    const mem = guestMem(caller) orelse return -1;
+    const key = switch (tokenFrom(mem, kp, kl)) {
+        .ok => |t| t,
+        .bad => return -2,
+        .oob => return -1,
+    };
+    const field = switch (tokenFrom(mem, fp, fl)) {
+        .ok => |t| t,
+        .bad => return -2,
+        .oob => return -1,
+    };
+    const value = switch (valueFrom(mem, vp, vl)) {
+        .ok => |t| t,
+        .bad => return -3,
+        .oob => return -1,
+    };
+    const is_new = vm.store.hset(key, field, value) catch return -1;
+    return if (is_new) 1 else 0;
+}
+
+/// Like kv_get for a hash field: full value len, -1 missing,
+/// -2 bad token, -4 value requires HELLO 2.
+fn hostKvHGet(caller: *Caller, kp: i32, kl: i32, fp: i32, fl: i32, op: i32, oc: i32) i32 {
+    const vm = caller.data(Vm);
+    const mem = guestMem(caller) orelse return -1;
+    const key = switch (tokenFrom(mem, kp, kl)) {
+        .ok => |t| t,
+        .bad => return -2,
+        .oob => return -1,
+    };
+    const field = switch (tokenFrom(mem, fp, fl)) {
+        .ok => |t| t,
+        .bad => return -2,
+        .oob => return -1,
+    };
+    const out = outFrom(mem, op, oc) orelse return -1;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(vm.allocator);
+    vm.store.hgetInto(key, field, false, &buf) catch |err| {
+        return if (err == error.ValueRequiresHello2) -4 else -1;
+    };
+    if (std.mem.eql(u8, buf.items, "$-1")) return -1;
+    const value = buf.items[1..]; // strip '$'
+    const n = @min(value.len, out.len);
+    @memcpy(out[0..n], value[0..n]);
+    return @intCast(@min(value.len, std.math.maxInt(i32)));
+}
+
+fn hostKvHDel(caller: *Caller, kp: i32, kl: i32, fp: i32, fl: i32) i32 {
+    const vm = caller.data(Vm);
+    const mem = guestMem(caller) orelse return -1;
+    const key = switch (tokenFrom(mem, kp, kl)) {
+        .ok => |t| t,
+        .bad => return -2,
+        .oob => return -1,
+    };
+    const field = switch (tokenFrom(mem, fp, fl)) {
+        .ok => |t| t,
+        .bad => return -2,
+        .oob => return -1,
+    };
+    const removed = vm.store.hdel(key, field) catch return -1;
+    return if (removed) 1 else 0;
+}
+
+fn hostKvHLen(caller: *Caller, kp: i32, kl: i32) i32 {
+    const vm = caller.data(Vm);
+    const mem = guestMem(caller) orelse return -1;
+    const key = switch (tokenFrom(mem, kp, kl)) {
+        .ok => |t| t,
+        .bad => return -2,
+        .oob => return -1,
+    };
+    return @intCast(@min(vm.store.hlen(key), std.math.maxInt(i32)));
+}
+
+/// 0 + i64 at out; -2 bad token, -3 overflow, -4 field not
+/// an integer, -1 error.
+fn hostKvHIncrBy(caller: *Caller, kp: i32, kl: i32, fp: i32, fl: i32, delta: i64, out_ptr: i32) i32 {
+    const vm = caller.data(Vm);
+    const mem = guestMem(caller) orelse return -1;
+    const key = switch (tokenFrom(mem, kp, kl)) {
+        .ok => |t| t,
+        .bad => return -2,
+        .oob => return -1,
+    };
+    const field = switch (tokenFrom(mem, fp, fl)) {
+        .ok => |t| t,
+        .bad => return -2,
+        .oob => return -1,
+    };
+    const out = outFrom(mem, out_ptr, 8) orelse return -1;
+    const value = vm.store.hincrby(key, field, delta) catch |err| {
+        return switch (err) {
+            error.Overflow => -3,
+            error.NotInteger => -4,
+            else => -1,
+        };
+    };
+    std.mem.writeInt(i64, out[0..8], value, .little);
+    return 0;
+}
+
+/// Writes the HGETALL reply body (`*<2n>\n$f\n$v\n...`) into
+/// guest memory. Reply len, -2 bad key, -3 reply > buffer,
+/// -4 a value requires HELLO 2, -1 error.
+fn hostKvHGetAll(caller: *Caller, kp: i32, kl: i32, op: i32, oc: i32) i32 {
+    const vm = caller.data(Vm);
+    const mem = guestMem(caller) orelse return -1;
+    const key = switch (tokenFrom(mem, kp, kl)) {
+        .ok => |t| t,
+        .bad => return -2,
+        .oob => return -1,
+    };
+    const out = outFrom(mem, op, oc) orelse return -1;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(vm.allocator);
+    vm.store.hgetAllInto(key, false, &buf) catch |err| {
+        return if (err == error.ValueRequiresHello2) -4 else -1;
+    };
+    if (buf.items.len > out.len) return -3;
+    @memcpy(out[0..buf.items.len], buf.items);
+    return @intCast(buf.items.len);
+}
+
+/// Writes the CHANNELS reply body (`*n\n$chan\n...`); pattern
+/// length 0 means no pattern. Reply len, -2 bad pattern,
+/// -3 reply > buffer, -1 error.
+fn hostKvChannels(caller: *Caller, pp: i32, pl: i32, op: i32, oc: i32) i32 {
+    const vm = caller.data(Vm);
+    const mem = guestMem(caller) orelse return -1;
+    var pattern: ?[]const u8 = null;
+    if (pl != 0) {
+        pattern = switch (tokenFrom(mem, pp, pl)) {
+            .ok => |t| t,
+            .bad => return -2,
+            .oob => return -1,
+        };
+        if (!@import("pubsub.zig").validPattern(pattern.?)) return -2;
+    }
+    const out = outFrom(mem, op, oc) orelse return -1;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(vm.allocator);
+    vm.store.channelsInto(pattern, false, &buf) catch return -1;
+    if (buf.items.len > out.len) return -3;
+    @memcpy(out[0..buf.items.len], buf.items);
+    return @intCast(buf.items.len);
 }
 
 // -- tests -----------------------------------------------------------------

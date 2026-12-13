@@ -58,6 +58,10 @@ const kv_mod = @import("kv.zig");
 pub const gossip_port_offset: u16 = 1000;
 pub const suspect_timeout_ms: i64 = 3000;
 pub const dead_timeout_ms: i64 = 8000;
+/// Bounded PUB dedupe ring entries.
+const pub_seen_cap: usize = 4096;
+/// Largest gossip message sent over UDP; bigger rides TCP.
+const max_udp_msg_len: usize = 60000;
 
 pub const PeerStatus = enum { alive, suspect, dead };
 
@@ -105,6 +109,11 @@ pub const Gossip = struct {
     udp_blocked: std.atomic.Value(bool) = .init(false),
     seq: std.atomic.Value(u64) = .init(0),
     ops_received: std.atomic.Value(u64) = .init(0),
+    /// Cross-node publish dedupe ring (see publishForward).
+    pub_seq: std.atomic.Value(u64) = .init(0),
+    pub_mutex: sys.Mutex = .{},
+    pub_seen: std.ArrayList(u64) = .empty,
+    pub_seen_next: usize = 0,
 
     /// `peers` are "host:tcp_port" strings. The UDP address used for a
     /// peer is host:(tcp_port + 1000).
@@ -243,6 +252,7 @@ pub const Gossip = struct {
         // must stay open — and its number un-reused — until every
         // one of them has exited.
         sys.close(self.sock);
+        self.pub_seen.deinit(self.allocator);
         self.tcp_fds.deinit(self.allocator);
         for (self.peers.items(.host)) |host| self.allocator.free(host);
         self.peers.deinit(self.allocator);
@@ -278,6 +288,13 @@ pub const Gossip = struct {
     /// UDP is blocked (see the module doc). The bytes are identical on
     /// both transports; the TCP side is newline-framed.
     fn sendToAddr(self: *Gossip, addr: *const sys.SockaddrIn, data: []const u8) void {
+        // Binary values / forwarded messages can exceed a
+        // datagram: those ride the TCP side (same bytes,
+        // newline-framed) instead of truncating.
+        if (data.len > max_udp_msg_len) {
+            self.sendTcp(addr, data);
+            return;
+        }
         if (!self.udp_blocked.load(.acquire)) {
             _ = sys.sendto(self.sock, data, 0, @ptrCast(addr), @sizeOf(sys.SockaddrIn)) catch |err| {
                 // Remember the failure: every later send would fail the
@@ -386,7 +403,8 @@ pub const Gossip = struct {
         if (addrs.items.len == 0) return;
 
         if (self.io) |io| {
-            if (!self.udp_blocked.load(.acquire) and
+            if (msg.len <= max_udp_msg_len and
+                !self.udp_blocked.load(.acquire) and
                 self.replicateBatch(io, addrs.items, msg))
             {
                 return;
@@ -521,23 +539,29 @@ pub const Gossip = struct {
             sys.close(fd);
             _ = self.tcp_conns.fetchSub(1, .release);
         }
-        var buf: [16384]u8 = undefined;
-        var len: usize = 0;
+        // Heap buffer, grown to the largest legitimate line
+        // (OP with a 1 MiB binary value base64-encoded, plus
+        // header): the old fixed 16 KiB stack buffer dropped
+        // connections carrying big values.
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(self.allocator);
+        const max_line_len = 2 * 1024 * 1024;
+        var chunk: [65536]u8 = undefined;
         while (self.running.load(.acquire)) {
-            const n = sys.recv(fd, buf[len..], 0) catch break;
+            const n = sys.recv(fd, &chunk, 0) catch break;
             if (n == 0) break; // peer closed
-            len += n;
+            buf.appendSlice(self.allocator, chunk[0..n]) catch break;
             var pos: usize = 0;
-            while (std.mem.indexOfScalar(u8, buf[pos..len], '\n')) |nl| {
-                const line = buf[pos .. pos + nl];
+            while (std.mem.indexOfScalar(u8, buf.items[pos..], '\n')) |nl| {
+                const line = buf.items[pos .. pos + nl];
                 if (line.len > 0) self.handleMessage(line, from, true);
                 pos += nl + 1;
             }
             if (pos > 0) {
-                std.mem.copyForwards(u8, buf[0 .. len - pos], buf[pos..len]);
-                len -= pos;
+                std.mem.copyForwards(u8, buf.items[0 .. buf.items.len - pos], buf.items[pos..]);
+                buf.shrinkRetainingCapacity(buf.items.len - pos);
             }
-            if (len == buf.len) break; // overlong line; drop the connection
+            if (buf.items.len > max_line_len) break; // overlong line; drop
         }
     }
 
@@ -552,6 +576,10 @@ pub const Gossip = struct {
 
     fn isOpVerb(token: []const u8) bool {
         return std.mem.eql(u8, token, "SET") or
+            std.mem.eql(u8, token, "SETB") or
+            std.mem.eql(u8, token, "HSET") or
+            std.mem.eql(u8, token, "HSETB") or
+            std.mem.eql(u8, token, "HDEL") or
             std.mem.eql(u8, token, "DEL") or
             std.mem.eql(u8, token, "INCR") or
             std.mem.eql(u8, token, "NEGCR") or
@@ -587,6 +615,14 @@ pub const Gossip = struct {
             if (nextToken(data, &pos)) |port_text| {
                 advertised_port = std.fmt.parseInt(u16, port_text, 10) catch null;
             }
+        } else if (std.mem.eql(u8, kind, "PUB") or std.mem.eql(u8, kind, "SUBS")) {
+            // PUB <origin> <port> <seq> <channel> <b64>
+            // SUBS <node> <port> <chan,chan,...|->
+            const port_text = nextToken(data, &pos) orelse return;
+            advertised_port = std.fmt.parseInt(u16, port_text, 10) catch return;
+            while (pos < data.len and data[pos] == ' ') pos += 1;
+            if (pos >= data.len) return;
+            payload = data[pos..];
         } else if (std.mem.eql(u8, kind, "SYNC_REQ")) {
             if (nextToken(data, &pos)) |port_text| {
                 advertised_port = std.fmt.parseInt(u16, port_text, 10) catch null;
@@ -639,6 +675,8 @@ pub const Gossip = struct {
         // ACK needs no gate — it only records liveness, which the
         // match above already restricts to configured peers.
         if (!matched and (std.mem.eql(u8, kind, "OP") or
+            std.mem.eql(u8, kind, "PUB") or
+            std.mem.eql(u8, kind, "SUBS") or
             std.mem.eql(u8, kind, "SYNC_REQ") or
             std.mem.eql(u8, kind, "PING"))) return;
 
@@ -671,6 +709,49 @@ pub const Gossip = struct {
                 return;
             };
             _ = self.ops_received.fetchAdd(1, .monotonic);
+        } else if (std.mem.eql(u8, kind, "PUB")) {
+            // payload = "<seq> <channel> <b64>"; sender = origin.
+            var ppos: usize = 0;
+            const seq_text = nextToken(payload.?, &ppos) orelse return;
+            const pub_seq = std.fmt.parseInt(u64, seq_text, 10) catch return;
+            const channel = nextToken(payload.?, &ppos) orelse return;
+            const encoded = nextToken(payload.?, &ppos) orelse return;
+            if (!kv_mod.Store.validToken(channel)) return;
+            if (self.markPubSeen(sender, pub_seq)) return;
+            const msg = kv_mod.decodeBinaryValue(self.allocator, encoded) orelse return;
+            defer self.allocator.free(msg);
+            if (msg.len > kv_mod.max_forwarded_msg_len) return;
+            _ = self.store.publishLocal(channel, msg);
+            // Forward to every peer with OUR sender port (the
+            // origin stays in the origin field for dedupe):
+            // verbatim forwarding would fail the next hop's
+            // sender check (source IP + advertised port) in
+            // any topology past two nodes. Dedupe at each
+            // node (origin included) stops the loop.
+            const wire = std.fmt.allocPrint(
+                self.allocator,
+                "PUB {s} {d} {s}",
+                .{ sender, self.gossip_port, payload.? },
+            ) catch return;
+            defer self.allocator.free(wire);
+            self.broadcast(wire);
+        } else if (std.mem.eql(u8, kind, "SUBS")) {
+            // payload = "<chan,chan,...|->"; sender = node.
+            var chans: std.ArrayList([]const u8) = .empty;
+            defer chans.deinit(self.allocator);
+            if (!std.mem.eql(u8, payload.?, "-")) {
+                var it = std.mem.splitScalar(u8, payload.?, ',');
+                while (it.next()) |ch| {
+                    if (!kv_mod.Store.validToken(ch)) return;
+                    chans.append(self.allocator, ch) catch return;
+                    if (chans.items.len > 4096) return;
+                }
+            }
+            self.store.announceRemote(
+                sender,
+                chans.items,
+                sys.wallMilliNow() + 15000,
+            );
         } else if (std.mem.eql(u8, kind, "SYNC_REQ")) {
             self.sendFullState(&dest);
         }
@@ -702,9 +783,11 @@ pub const Gossip = struct {
     /// overlong line would kill the batched TCP connection).
     fn sendFullState(self: *Gossip, to: *const sys.SockaddrIn) void {
         const store = self.store;
-        // Longest payload the peer will accept (SET with a
-        // 4096-byte value; see validateReplicatedPayload).
-        const max_payload = 8192;
+        // Longest payload the peer will accept (SETB/HSETB
+        // with a 1 MiB value base64-encoded; see
+        // validateReplicatedPayload). Oversize messages ride
+        // TCP via sendToAddr.
+        const max_payload = 1400000;
         var skipped_oversize: usize = 0;
         var tcp_fd: ?sys.fd_t = null;
         defer if (tcp_fd) |fd| {
@@ -741,13 +824,20 @@ pub const Gossip = struct {
                     // Namespaces are independent: a value and a
                     // counter on one key both sync.
                     if (expired(shard, e.key_ptr.slice(), now_ms)) continue;
-                    const payload_len = "SET ".len + e.key_ptr.slice().len + 1 + e.value_ptr.slice().len;
-                    if (payload_len > max_payload) {
-                        skipped_oversize += 1;
-                        continue;
+                    const value = e.value_ptr.slice();
+                    if (kv_mod.v1Representable(value)) {
+                        const msg = std.fmt.allocPrint(self.allocator, "OP {s} {d} SET {s} {s}", .{ self.node_id, self.gossip_port, e.key_ptr.slice(), value }) catch continue;
+                        msgs.append(self.allocator, msg) catch self.allocator.free(msg);
+                    } else {
+                        const encoded = kv_mod.encodeBinaryValue(self.allocator, value) catch continue;
+                        defer self.allocator.free(encoded);
+                        if (encoded.len > max_payload) {
+                            skipped_oversize += 1;
+                            continue;
+                        }
+                        const msg = std.fmt.allocPrint(self.allocator, "OP {s} {d} SETB {s} {s}", .{ self.node_id, self.gossip_port, e.key_ptr.slice(), encoded }) catch continue;
+                        msgs.append(self.allocator, msg) catch self.allocator.free(msg);
                     }
-                    const msg = std.fmt.allocPrint(self.allocator, "OP {s} {d} SET {s} {s}", .{ self.node_id, self.gossip_port, e.key_ptr.slice(), e.value_ptr.slice() }) catch continue;
-                    msgs.append(self.allocator, msg) catch self.allocator.free(msg);
                 }
                 var cit = shard.counters.iterator();
                 while (cit.next()) |e| {
@@ -797,6 +887,27 @@ pub const Gossip = struct {
                         msgs.append(self.allocator, msg) catch self.allocator.free(msg);
                     }
                 }
+                var hit = shard.hashes.iterator();
+                while (hit.next()) |e| {
+                    if (expired(shard, e.key_ptr.slice(), now_ms)) continue;
+                    var fit = e.value_ptr.*.fields.iterator();
+                    while (fit.next()) |f| {
+                        const value = f.value_ptr.slice();
+                        if (kv_mod.v1Representable(value)) {
+                            const msg = std.fmt.allocPrint(self.allocator, "OP {s} {d} HSET {s} {s} {s}", .{ self.node_id, self.gossip_port, e.key_ptr.slice(), f.key_ptr.slice(), value }) catch continue;
+                            msgs.append(self.allocator, msg) catch self.allocator.free(msg);
+                        } else {
+                            const encoded = kv_mod.encodeBinaryValue(self.allocator, value) catch continue;
+                            defer self.allocator.free(encoded);
+                            if (encoded.len > max_payload) {
+                                skipped_oversize += 1;
+                                continue;
+                            }
+                            const msg = std.fmt.allocPrint(self.allocator, "OP {s} {d} HSETB {s} {s} {s}", .{ self.node_id, self.gossip_port, e.key_ptr.slice(), f.key_ptr.slice(), encoded }) catch continue;
+                            msgs.append(self.allocator, msg) catch self.allocator.free(msg);
+                        }
+                    }
+                }
                 // Deadlines last per shard, after the state they
                 // expire: a peer applying in order never sees
                 // EXPIREAT for a key it has not received yet
@@ -838,9 +949,104 @@ pub const Gossip = struct {
 
     fn logSkippedOversize(count: usize) void {
         std.debug.print(
-            "gossip: full-state sync skipped {d} oversize entr{s} (payload > 8192B; peer would reject)\n",
+            "gossip: full-state sync skipped {d} oversize entr{s} (payload over peer cap; peer would reject)\n",
             .{ count, if (count == 1) "y" else "ies" },
         );
+    }
+
+
+    /// Cross-node PUBLISH forwarding (Store publish hook).
+    /// Wire: `PUB <origin> <gossip_port> <seq> <channel>
+    /// <base64url-msg|~>`. At-most-once per node: a bounded
+    /// ring of (origin, seq) hashes dedupes, so forwarding
+    /// to every peer (including back toward the origin)
+    /// terminates. No persistence: a peer that is down or
+    /// drops the datagram misses the message (spec).
+    pub fn publishForward(self: *Gossip, channel: []const u8, msg: []const u8) void {
+        const seq = self.pub_seq.fetchAdd(1, .monotonic) + 1;
+        _ = self.markPubSeen(self.node_id, seq);
+        const encoded = kv_mod.encodeBinaryValue(self.allocator, msg) catch return;
+        defer self.allocator.free(encoded);
+        const wire = std.fmt.allocPrint(
+            self.allocator,
+            "PUB {s} {d} {d} {s} {s}",
+            .{ self.node_id, self.gossip_port, seq, channel, encoded },
+        ) catch return;
+        defer self.allocator.free(wire);
+        self.broadcast(wire);
+    }
+
+    /// Send to every non-dead peer (snapshot under lock,
+    /// send outside it; TCP fallback can block).
+    fn broadcast(self: *Gossip, wire: []const u8) void {
+        var addrs: std.ArrayList(sys.SockaddrIn) = .empty;
+        defer addrs.deinit(self.allocator);
+        self.mutex.lock();
+        for (self.peers.items(.status), self.peers.items(.addr)) |status, addr| {
+            if (status != .dead) addrs.append(self.allocator, addr) catch break;
+        }
+        self.mutex.unlock();
+        for (addrs.items) |*addr| self.sendToAddr(addr, wire);
+    }
+
+    /// Record (origin, seq); returns true when already seen.
+    fn markPubSeen(self: *Gossip, origin: []const u8, seq: u64) bool {
+        var hasher = std.hash.Wyhash.init(0xBEA7);
+        hasher.update(origin);
+        hasher.update(std.mem.asBytes(&seq));
+        const key = hasher.final();
+        self.pub_mutex.lock();
+        defer self.pub_mutex.unlock();
+        for (self.pub_seen.items) |seen| {
+            if (seen == key) return true;
+        }
+        if (self.pub_seen.items.len < pub_seen_cap) {
+            self.pub_seen.append(self.allocator, key) catch {};
+        } else {
+            self.pub_seen.items[self.pub_seen_next] = key;
+            self.pub_seen_next = (self.pub_seen_next + 1) % pub_seen_cap;
+        }
+        return false;
+    }
+
+    /// Announce this node's exact-subscription channels to
+    /// every peer (CHANNELS merges peers' sets; they expire
+    /// ~15 s after the last announcement). One message,
+    /// sorted, truncated to fit a datagram — channels past
+    /// the cap are simply not announced (documented limit).
+    /// Wire: `SUBS <node> <gossip_port> <chan,chan,...|->`.
+    fn announceSubs(self: *Gossip) void {
+        var chans: std.ArrayList([]u8) = .empty;
+        defer {
+            for (chans.items) |ch| self.allocator.free(ch);
+            chans.deinit(self.allocator);
+        }
+        self.store.localChannels(&chans) catch return;
+        std.mem.sort([]u8, chans.items, {}, struct {
+            fn lt(_: void, a: []u8, b: []u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lt);
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(self.allocator);
+        wire.appendSlice(self.allocator, "SUBS ") catch return;
+        wire.appendSlice(self.allocator, self.node_id) catch return;
+        var port_buf: [16]u8 = undefined;
+        const port_text = std.fmt.bufPrint(&port_buf, " {d} ", .{self.gossip_port}) catch return;
+        wire.appendSlice(self.allocator, port_text) catch return;
+        if (chans.items.len == 0) {
+            wire.append(self.allocator, '-') catch return;
+        } else {
+            var first = true;
+            for (chans.items) |ch| {
+                if (wire.items.len + ch.len + 1 > 60000) break;
+                if (!first) wire.append(self.allocator, ',') catch return;
+                first = false;
+                wire.appendSlice(self.allocator, ch) catch return;
+            }
+            if (first) wire.append(self.allocator, '-') catch return;
+        }
+        self.broadcast(wire.items);
     }
 
     fn tickLoop(self: *Gossip) void {
@@ -897,6 +1103,7 @@ pub const Gossip = struct {
                     self.sendToAddr(&addr, msg);
                 } else |_| {}
             }
+            if (tick % 5 == 0) self.announceSubs();
             if (sync_addrs.items.len > 0) {
                 if (self.io) |io| {
                     // One Io.Group task per peer: a dead peer's
@@ -942,6 +1149,13 @@ fn resolveIpv4(host: []const u8) ?u32 {
 pub fn replicateCallback(ctx: *anyopaque, op_payload: []const u8) void {
     const gossip: *Gossip = @ptrCast(@alignCast(ctx));
     gossip.replicate(op_payload);
+}
+
+/// Publish hook for `Store.setPublisher`: forwards local
+/// PUBLISHes to peers. `ctx` is the `*Gossip`.
+pub fn publishCallback(ctx: *anyopaque, channel: []const u8, msg: []const u8) void {
+    const gossip: *Gossip = @ptrCast(@alignCast(ctx));
+    gossip.publishForward(channel, msg);
 }
 
 test "gossip: two nodes replicate a write within 5s" {
@@ -1191,8 +1405,9 @@ test "gossip: full-state sync batches one TCP connection, skips oversize" {
     // Regression: sendFullState silently dropped entries whose
     // formatted message exceeded 2048B and, on UDP-blocked hosts,
     // opened one TCP connection per key. Now the whole sync is
-    // one connection and oversize entries (payload > 8192B, which
-    // the peer's validator rejects) are skipped + logged.
+    // one connection and oversize entries (payload over the
+    // full-state cap, which the peer's validator rejects) are
+    // skipped + logged.
     const alloc = std.testing.allocator;
     var store = kv_mod.Store.init(alloc, "node-a", null, null);
     defer store.deinit();
@@ -1201,10 +1416,13 @@ test "gossip: full-state sync batches one TCP connection, skips oversize" {
     _ = try store.incr("sync-ctr");
     const tag = try store.addSet("sync-set", "m1");
     alloc.free(tag);
-    // Oversize value (>4096), only reachable via an unvalidated
-    // load path; its sync payload exceeds the 8192 cap.
-    const big: [9000]u8 = @splat('v');
-    try store.putValueDirect("sync-big", &big);
+    // Oversize value (>1 MiB HELLO 2 cap), only reachable via an
+    // unvalidated load path; its SETB sync payload exceeds the
+    // full-state cap and must be skipped, not truncated.
+    const big = try alloc.alloc(u8, 1100000);
+    defer alloc.free(big);
+    @memset(big, 'v');
+    try store.putValueDirect("sync-big", big);
 
     var gossip = Gossip{
         .allocator = alloc,

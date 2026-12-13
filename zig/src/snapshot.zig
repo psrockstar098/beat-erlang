@@ -3,7 +3,10 @@
 //! Format (all tokens are single, space-free, so the format is line based):
 //!   SNAP1
 //!   SHA256 <hex of the body that follows>
-//!   K <key> <value>            plain KV pair (value <=4096)
+//!   K <key> <value>            plain KV pair (v1 value)
+//!   KB <key> <b64url|~>        binary/large KV pair (HELLO 2)
+//!   H <key> <field> <value>    hash field (v1 value)
+//!   HB <key> <field> <b64url|~>  hash field, binary value
 //!   C <key> <pos>;<neg>        PN-Counter state (each half
 //!                              node:count,...; pre-PN snapshots
 //!                              have no ';' and load pos-only)
@@ -54,7 +57,14 @@ fn saveShard(shard: *Store.Shard, allocator: std.mem.Allocator, w: *std.Io.Write
     var vit = shard.values.iterator();
     while (vit.next()) |e| {
         if (expired(shard, e.key_ptr.slice(), now)) continue;
-        try w.print("K {s} {s}\n", .{ e.key_ptr.slice(), e.value_ptr.slice() });
+        const value = e.value_ptr.slice();
+        if (kv_mod.v1Representable(value)) {
+            try w.print("K {s} {s}\n", .{ e.key_ptr.slice(), value });
+        } else {
+            const encoded = try kv_mod.encodeBinaryValue(allocator, value);
+            defer allocator.free(encoded);
+            try w.print("KB {s} {s}\n", .{ e.key_ptr.slice(), encoded });
+        }
     }
     var cit = shard.counters.iterator();
     while (cit.next()) |e| {
@@ -72,6 +82,22 @@ fn saveShard(shard: *Store.Shard, allocator: std.mem.Allocator, w: *std.Io.Write
         }
         for (e.value_ptr.removesItems()) |*pair| {
             try w.print("R {s} {s} {s}\n", .{ key, pair.member.slice(), pair.tag.slice() });
+        }
+    }
+    var hit = shard.hashes.iterator();
+    while (hit.next()) |e| {
+        const key = e.key_ptr.slice();
+        if (expired(shard, key, now)) continue;
+        var fit = e.value_ptr.*.fields.iterator();
+        while (fit.next()) |f| {
+            const value = f.value_ptr.slice();
+            if (kv_mod.v1Representable(value)) {
+                try w.print("H {s} {s} {s}\n", .{ key, f.key_ptr.slice(), value });
+            } else {
+                const encoded = try kv_mod.encodeBinaryValue(allocator, value);
+                defer allocator.free(encoded);
+                try w.print("HB {s} {s} {s}\n", .{ key, f.key_ptr.slice(), encoded });
+            }
         }
     }
     var eit = shard.expiry.iterator();
@@ -199,6 +225,23 @@ fn loadWithCap(store: *Store, path: []const u8, cap: usize) !usize {
             // 256B key + 256B member + 85B tag needs 606B, the old
             // buffer held 576B.
             try store.putValueDirect(key, value);
+            applied += 1;
+        } else if (std.mem.eql(u8, kind, "KB")) {
+            const encoded = it.next() orelse continue;
+            const value = kv_mod.decodeBinaryValue(allocator, encoded) orelse continue;
+            defer allocator.free(value);
+            try store.putValueDirect(key, value);
+            applied += 1;
+        } else if (std.mem.eql(u8, kind, "H") or std.mem.eql(u8, kind, "HB")) {
+            const field = it.next() orelse continue;
+            const raw = it.next() orelse continue;
+            if (kind.len == 2) {
+                const value = kv_mod.decodeBinaryValue(allocator, raw) orelse continue;
+                defer allocator.free(value);
+                try store.putHashDirect(key, field, value);
+            } else {
+                try store.putHashDirect(key, field, raw);
+            }
             applied += 1;
         } else if (std.mem.eql(u8, kind, "C")) {
             const text = it.next() orelse continue;

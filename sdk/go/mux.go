@@ -68,15 +68,15 @@ type MuxOptions struct {
 func DialMux(addr string, mo MuxOptions) (*MuxClient, error) {
 	opts := mo.Options
 	opts.NoFastPath = true // reader goroutine + netpoller, by design
-	if opts.Protocol == ProtocolAuto {
-		opts.Protocol = ProtocolV2
+	if opts.Protocol == ProtocolAuto || opts.Protocol == ProtocolV2 {
+		opts.Protocol = ProtocolV2Only
 	}
 	opts.FeaturesRequired |= FeatureHasID
 	c, err := ConnectOptions(addr, opts)
 	if err != nil {
 		return nil, err
 	}
-	if c.proto != 2 || !c.hello.HasFeature(FeatureHasID) {
+	if c.wire != wireV221 || !c.hello.HasFeature(FeatureHasID) {
 		_ = c.Close()
 		return nil, &Error{Code: CodeFeature, State: NotExecuted, kind: KindServer,
 			Message: "MuxClient requires v2 with HAS_ID"}
@@ -261,7 +261,7 @@ func (m *MuxClient) flush(batch []*muxReq) bool {
 func (m *MuxClient) reader() {
 	defer m.wg.Done()
 	for {
-		f, err := m.c.readReply()
+		f, err := m.c.readReplyV221()
 		if err != nil {
 			select {
 			case <-m.done:
@@ -361,9 +361,9 @@ func (m *MuxClient) Reconnect(ctx context.Context, policy Backoff) error {
 	go m.reader()
 	m.subs = subs
 	for _, s := range subs {
-		cmd := Subscribe(s.channel)
+		cmd := SubscribeCmd(s.channel)
 		if s.pattern {
-			cmd = PSubscribe(s.channel)
+			cmd = PSubscribeCmd(s.channel)
 		}
 		if _, err := m.Submit(cmd); err != nil {
 			return err
@@ -380,7 +380,7 @@ func (m *MuxClient) Reconnect(ctx context.Context, policy Backoff) error {
 // Subscribe registers a subscription; pushes go to Options.OnPush
 // (required for mux, since replies are read by the reader goroutine).
 func (m *MuxClient) Subscribe(channel string) error {
-	if _, err := m.Submit(Subscribe(channel)); err != nil {
+	if _, err := m.Submit(SubscribeCmd(channel)); err != nil {
 		return err
 	}
 	m.subs = appendUnique(m.subs, sub{channel: channel})
@@ -388,7 +388,7 @@ func (m *MuxClient) Subscribe(channel string) error {
 }
 
 func (m *MuxClient) PSubscribe(pattern string) error {
-	if _, err := m.Submit(PSubscribe(pattern)); err != nil {
+	if _, err := m.Submit(PSubscribeCmd(pattern)); err != nil {
 		return err
 	}
 	m.subs = appendUnique(m.subs, sub{channel: pattern, pattern: true})

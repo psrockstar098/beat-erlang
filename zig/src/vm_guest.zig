@@ -53,6 +53,13 @@ extern "env" fn kv_incrby(kp: [*]const u8, kl: i32, delta: i64, out: *i64) i32;
 extern "env" fn kv_expire(kp: [*]const u8, kl: i32, seconds: i64) i32;
 extern "env" fn kv_ttl(kp: [*]const u8, kl: i32, out: *i64) i32;
 extern "env" fn kv_publish(cp: [*]const u8, cl: i32, mp: [*]const u8, ml: i32) i32;
+extern "env" fn kv_hset(kp: [*]const u8, kl: i32, fp: [*]const u8, fl: i32, vp: [*]const u8, vl: i32) i32;
+extern "env" fn kv_hget(kp: [*]const u8, kl: i32, fp: [*]const u8, fl: i32, op: [*]u8, oc: i32) i32;
+extern "env" fn kv_hdel(kp: [*]const u8, kl: i32, fp: [*]const u8, fl: i32) i32;
+extern "env" fn kv_hlen(kp: [*]const u8, kl: i32) i32;
+extern "env" fn kv_hincrby(kp: [*]const u8, kl: i32, fp: [*]const u8, fl: i32, delta: i64, out: *i64) i32;
+extern "env" fn kv_hgetall(kp: [*]const u8, kl: i32, op: [*]u8, oc: i32) i32;
+extern "env" fn kv_channels(pp: [*]const u8, pl: i32, op: [*]u8, oc: i32) i32;
 
 pub const panic = std.debug.no_panic;
 
@@ -266,6 +273,7 @@ fn unknown(reply: *Reply) void {
 const err_key = "-ERR key must be printable ASCII, 1-256 bytes\n";
 const err_value = "-ERR value must be printable ASCII, 1-4096 bytes\n";
 const err_int = "-ERR value is not an integer or out of range\n";
+const err_hello2 = "-ERR value requires HELLO 2\n";
 
 fn wrongArgs(reply: *Reply, cmd: []const u8) void {
     reply.add("-ERR wrong number of arguments for ");
@@ -289,6 +297,8 @@ fn run(cmd: []const u8, args: []const []const u8, argc: usize, reply: *Reply) bo
                     const n = kv_get(args[0].ptr, @intCast(args[0].len), reply.buf.ptr + 1, cap);
                     if (n == -2) {
                         reply.add(err_key);
+                    } else if (n == -4) {
+                        reply.add(err_hello2);
                     } else if (n < 0) {
                         reply.add("$-1\n");
                     } else if (n > cap) {
@@ -420,6 +430,73 @@ fn run(cmd: []const u8, args: []const []const u8, argc: usize, reply: *Reply) bo
                             reply.addInt(value);
                             reply.add("\n");
                         }
+                    }
+                }
+            } else if (cmd[0] == 'H' and eql(cmd, "HSET")) {
+                if (argc != 3) {
+                    wrongArgs(reply, "HSET");
+                } else {
+                    const rc = kv_hset(args[0].ptr, @intCast(args[0].len), args[1].ptr, @intCast(args[1].len), args[2].ptr, @intCast(args[2].len));
+                    if (rc == -2) {
+                        reply.add(err_key);
+                    } else if (rc == -3) {
+                        reply.add(err_value);
+                    } else if (rc < 0) {
+                        reply.add("-ERR store error\n");
+                    } else {
+                        reply.add(":");
+                        reply.addInt(rc);
+                        reply.add("\n");
+                    }
+                }
+            } else if (cmd[0] == 'H' and eql(cmd, "HGET")) {
+                if (argc != 2) {
+                    wrongArgs(reply, "HGET");
+                } else {
+                    const cap: i32 = @intCast(reply.buf.len - 2);
+                    const n = kv_hget(args[0].ptr, @intCast(args[0].len), args[1].ptr, @intCast(args[1].len), reply.buf.ptr + 1, cap);
+                    if (n == -2) {
+                        reply.add(err_key);
+                    } else if (n == -4) {
+                        reply.add(err_hello2);
+                    } else if (n < 0) {
+                        reply.add("$-1\n");
+                    } else if (n > cap) {
+                        reply.add("-ERR value too large\n");
+                    } else {
+                        reply.buf[0] = '$';
+                        reply.len = 1 + @as(usize, @intCast(n));
+                        reply.add("\n");
+                    }
+                }
+            } else if (cmd[0] == 'H' and eql(cmd, "HDEL")) {
+                if (argc != 2) {
+                    wrongArgs(reply, "HDEL");
+                } else {
+                    const rc = kv_hdel(args[0].ptr, @intCast(args[0].len), args[1].ptr, @intCast(args[1].len));
+                    if (rc == -2) {
+                        reply.add(err_key);
+                    } else if (rc < 0) {
+                        reply.add("-ERR store error\n");
+                    } else {
+                        reply.add(":");
+                        reply.addInt(rc);
+                        reply.add("\n");
+                    }
+                }
+            } else if (cmd[0] == 'H' and eql(cmd, "HLEN")) {
+                if (argc != 1) {
+                    wrongArgs(reply, "HLEN");
+                } else {
+                    const rc = kv_hlen(args[0].ptr, @intCast(args[0].len));
+                    if (rc == -2) {
+                        reply.add(err_key);
+                    } else if (rc < 0) {
+                        reply.add("-ERR store error\n");
+                    } else {
+                        reply.add(":");
+                        reply.addInt(rc);
+                        reply.add("\n");
                     }
                 }
             } else if (cmd[0] == 'C' and eql(cmd, "CARD")) {
@@ -560,6 +637,46 @@ fn run(cmd: []const u8, args: []const []const u8, argc: usize, reply: *Reply) bo
                         reply.len = @intCast(n);
                     }
                 }
+            } else if (cmd[0] == 'H' and eql(cmd, "HGETALL")) {
+                if (argc != 1) {
+                    wrongArgs(reply, "HGETALL");
+                } else {
+                    const cap: i32 = @intCast(reply.buf.len);
+                    const n = kv_hgetall(args[0].ptr, @intCast(args[0].len), reply.buf.ptr, cap);
+                    if (n == -2) {
+                        reply.add(err_key);
+                    } else if (n == -4) {
+                        reply.add(err_hello2);
+                    } else if (n == -3) {
+                        reply.add("-ERR value too large\n");
+                    } else if (n < 0) {
+                        reply.add("-ERR store error\n");
+                    } else {
+                        reply.len = @intCast(n);
+                    }
+                }
+            } else if (cmd[0] == 'H' and eql(cmd, "HINCRBY")) {
+                if (argc != 3) {
+                    wrongArgs(reply, "HINCRBY");
+                } else if (parseStrictI64(args[2])) |delta| {
+                    var value: i64 = 0;
+                    const rc = kv_hincrby(args[0].ptr, @intCast(args[0].len), args[1].ptr, @intCast(args[1].len), delta, &value);
+                    if (rc == -2) {
+                        reply.add(err_key);
+                    } else if (rc == -3) {
+                        reply.add("-ERR increment or decrement would overflow\n");
+                    } else if (rc == -4) {
+                        reply.add("-ERR hash value is not an integer\n");
+                    } else if (rc != 0) {
+                        reply.add("-ERR store error\n");
+                    } else {
+                        reply.add(":");
+                        reply.addInt(value);
+                        reply.add("\n");
+                    }
+                } else {
+                    reply.add(err_int);
+                }
             } else if (cmd[0] == 'P' and eql(cmd, "PUBLISH")) {
                 if (argc != 2) {
                     wrongArgs(reply, "PUBLISH");
@@ -575,6 +692,34 @@ fn run(cmd: []const u8, args: []const []const u8, argc: usize, reply: *Reply) bo
                         reply.add(":");
                         reply.addInt(rc);
                         reply.add("\n");
+                    }
+                }
+            } else unknown(reply);
+        },
+        8 => {
+            if (cmd[0] == 'C' and eql(cmd, "CHANNELS")) {
+                if (argc > 1) {
+                    wrongArgs(reply, "CHANNELS");
+                } else {
+                    const cap: i32 = @intCast(reply.buf.len);
+                    const pp: [*]const u8 = if (argc == 1) args[0].ptr else reply.buf.ptr;
+                    const pl: i32 = if (argc == 1) @intCast(args[0].len) else 0;
+                    const n = kv_channels(pp, pl, reply.buf.ptr, cap);
+                    if (n == -2) {
+                        // Host returns -2 for both a bad token
+                        // and an invalid pattern; distinguish by
+                        // re-checking token shape here.
+                        if (argc == 1 and validToken(args[0])) {
+                            reply.add("-ERR invalid pattern\n");
+                        } else {
+                            reply.add(err_key);
+                        }
+                    } else if (n == -3) {
+                        reply.add("-ERR value too large\n");
+                    } else if (n < 0) {
+                        reply.add("-ERR store error\n");
+                    } else {
+                        reply.len = @intCast(n);
                     }
                 }
             } else unknown(reply);

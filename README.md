@@ -20,7 +20,10 @@ thousands of concurrent connections. Measured, not claimed:
 One distributed key-value/echo program, four ways, one benchmark —
 same protocol ([docs/protocol.md](docs/protocol.md): `SET`/`GET`/`DEL`,
 `INCRBY`/`DECR`, `ADDSET`/`DELSET`/`CARD`/`MEMBERS`, `EXPIRE`/`TTL`,
-pub/sub, 4096-byte values), same durability, numbers published as measured,
+`HSET`/`HGET`/`HDEL`/`HGETALL`/`HLEN`/`HINCRBY`, cross-node
+pub/sub with `PSUBSCRIBE`/`CHANNELS`, 4096-byte v1 values and
+binary-safe 1 MiB values over `HELLO 2` framing), same durability,
+numbers published as measured,
 including where Zig loses:
 
 | Variant | What it is |
