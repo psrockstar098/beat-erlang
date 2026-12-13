@@ -108,3 +108,53 @@ raw v2 pubsub                    11956 ops/s  p50    63.0us p99    242.0us  cpu 
   -> LOSS 0.37x raw
 WINS 0/10
 ```
+
+
+## Real-server rerun — 2026-12-13 pool/seq/batch pass (beat-zig v2.2.1, 1da91d4)
+
+Server = clean-tree 1da91d4 binary (this clone's zig build blocked by
+a zwasm hash mismatch in build.zig.zon, outside sdk/** ownership),
+4 epoll workers, loopback 127.0.0.1:16556, WAL on. Benches ran
+sequentially, median of reps, sides alternating/interleaved. VM load
+was 6-13 during these runs (other lanes; baseline runs saw 2.5-4),
+so absolute ops/s are depressed and near-1.00x rows flip run to run.
+Same-run SDK-vs-raw only.
+
+**Honest result: 0/10 wins vs raw (baseline 0/10; pool 0.09x -> 0.46x, seqGET 0.57x -> 0.84x, concurrent 0.50x -> 0.77x under far worse load) — 10/10 NOT achieved.**
+Command: `BEAT_V2_ADDR=127.0.0.1:16556 dotnet run --project bench-v2 -c Release -- 10000`.
+
+```
+17:12:22 up 17 min,  0 user,  load average: 10.32, 10.45, 7.35
+BEAT v2 C# bench, 10000 ops/workload, value 16B, server=127.0.0.1:16556, 3 reps alternating, median
+sdk seqGET                        2604 ops/s  p50    71.0us p99  10897.0us  cpu 0.84s rss 53MB errors 0
+raw v2 seqGET                     3104 ops/s  p50    44.0us p99  11649.0us  cpu 0.41s rss 49MB errors 0
+  -> LOSS 0.84x raw
+sdk seqSET                        2730 ops/s  p50    76.0us p99  10291.0us  cpu 0.90s rss 68MB errors 0
+raw v2 seqSET                     4315 ops/s  p50    46.0us p99   4566.0us  cpu 0.25s rss 66MB errors 0
+  -> LOSS 0.63x raw
+sdk seqINCR                       2487 ops/s  p50   101.0us p99  13176.0us  cpu 0.94s rss 68MB errors 0
+raw v2 seqINCR                    4389 ops/s  p50    49.0us p99   4718.0us  cpu 0.24s rss 68MB errors 0
+  -> LOSS 0.57x raw
+sdk mixed                         3402 ops/s  p50    84.0us p99  10911.0us  cpu 0.85s rss 68MB errors 0
+raw v2 mixed                      7443 ops/s  p50    46.0us p99   1068.0us  cpu 0.24s rss 68MB errors 0
+  -> LOSS 0.46x raw
+sdk pipe10                       24897 ops/s  p50     9.0us p99   1108.0us  cpu 0.10s rss 68MB errors 0
+raw v2 pipe10                    30941 ops/s  p50     6.0us p99   1017.0us  cpu 0.06s rss 68MB errors 0
+  -> LOSS 0.80x raw
+sdk pipe100                      55659 ops/s  p50     3.0us p99    155.0us  cpu 0.09s rss 69MB errors 0
+raw v2 pipe100                  159873 ops/s  p50     1.0us p99    149.0us  cpu 0.01s rss 68MB errors 0
+  -> LOSS 0.35x raw
+sdk batch100                     64323 ops/s  p50     4.0us p99    152.0us  cpu 0.05s rss 69MB errors 0
+raw v2 batch100                 103713 ops/s  p50     3.0us p99    144.0us  cpu 0.01s rss 69MB errors 0
+  -> LOSS 0.62x raw
+sdk concurrent                    3963 ops/s  p50     0.0us p99      0.0us  cpu 0.82s rss 70MB errors 0
+raw v2 concurrent                 5124 ops/s  p50     0.0us p99      0.0us  cpu 0.30s rss 70MB errors 0
+  -> LOSS 0.77x raw
+sdk pool                          3109 ops/s  p50     0.0us p99      0.0us  cpu 0.97s rss 72MB errors 0
+raw v2 pool                       6741 ops/s  p50     0.0us p99      0.0us  cpu 0.47s rss 71MB errors 0
+  -> LOSS 0.46x raw
+sdk pubsub                        1696 ops/s  p50   102.0us p99  11666.0us  cpu 1.30s rss 59MB errors 0
+raw v2 pubsub                     2659 ops/s  p50    52.0us p99  11626.0us  cpu 0.35s rss 59MB errors 0
+  -> LOSS 0.64x raw
+WINS 0/10
+```
