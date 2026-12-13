@@ -58,3 +58,53 @@ subscriber + 1 publisher, reader consumes every push. SDK
 prepared-frame/wire caches apply to repeated identical hot ops
 and reused pipeline/batch command lists (documented performance
 shape, same as the v1 SDKs).
+
+
+## Real-server run — 2026-12-13 (beat-zig v2.2.1, 1da91d4)
+
+Server built in this clone (`zig build -Dcpu=baseline`, ReleaseFast,
+4 epoll workers, loopback 127.0.0.1:16556, WAL on). Benches ran
+sequentially, one language at a time; each harness reports the median
+of its reps with sides alternating/interleaved. VM is a 1.5-CPU quota
+shared with other lanes (load at start of this run is the first line
+below), so sequential rows are RTT/scheduler-bound and ratios near
+1.00x flip run to run. Same-run SDK-vs-raw only.
+
+**Honest result: 5/10 wins vs raw — 10/10 NOT achieved.**
+Command: `BEAT_V2_ADDR=127.0.0.1:16556 BENCH_OPS=10000 make bench-v2`.
+
+```
+16:38:18 up  2:28,  0 user,  load average: 4.23, 3.13, 3.32
+BEAT v2 Erlang bench, 10000 ops/workload, value 16B, server=127.0.0.1:16556, 3 reps alternating, median
+sdk seqGET 11999 ops/s  p50 62us p99 718us  cpu 426ms mem 16MB errors 0
+raw v2 seqGET 11494 ops/s  p50 58us p99 237us  cpu 432ms mem 16MB errors 0
+  -> WIN 1.04x raw
+sdk seqSET 4863 ops/s  p50 99us p99 4566us  cpu 808ms mem 16MB errors 0
+raw v2 seqSET 6343 ops/s  p50 85us p99 3369us  cpu 668ms mem 16MB errors 0
+  -> LOSS 0.77x raw
+sdk seqINCR 5061 ops/s  p50 92us p99 4695us  cpu 775ms mem 16MB errors 0
+raw v2 seqINCR 5496 ops/s  p50 89us p99 4961us  cpu 751ms mem 16MB errors 0
+  -> LOSS 0.92x raw
+sdk mixed 5577 ops/s  p50 90us p99 4808us  cpu 745ms mem 16MB errors 0
+raw v2 mixed 5185 ops/s  p50 90us p99 4526us  cpu 726ms mem 16MB errors 0
+  -> WIN 1.08x raw
+sdk pipe10 31443 ops/s  p50 15us p99 491us  cpu 74ms mem 16MB errors 0
+raw v2 pipe10 35099 ops/s  p50 14us p99 642us  cpu 44ms mem 16MB errors 0
+  -> LOSS 0.90x raw
+sdk pipe100 128251 ops/s  p50 5us p99 52us  cpu 41ms mem 16MB errors 0
+raw v2 pipe100 163180 ops/s  p50 3us p99 55us  cpu 27ms mem 16MB errors 0
+  -> LOSS 0.79x raw
+sdk batch100 166875 ops/s  p50 3us p99 51us  cpu 31ms mem 16MB errors 0
+raw v2 batch100 147291 ops/s  p50 4us p99 53us  cpu 10ms mem 16MB errors 0
+  -> WIN 1.13x raw
+sdk concurrent 9038 ops/s  p50 0us p99 0us  cpu 540ms mem 18MB errors 0
+raw v2 concurrent 8929 ops/s  p50 0us p99 0us  cpu 475ms mem 16MB errors 0
+  -> WIN 1.01x raw
+sdk pool 5380 ops/s  p50 0us p99 0us  cpu 1269ms mem 18MB errors 0
+raw v2 pool 8468 ops/s  p50 0us p99 0us  cpu 585ms mem 16MB errors 0
+  -> LOSS 0.64x raw
+sdk pubsub 7894 ops/s  p50 103us p99 413us  cpu 468ms mem 17MB errors 0
+raw v2 pubsub 7700 ops/s  p50 93us p99 831us  cpu 507ms mem 17MB errors 0
+  -> WIN 1.03x raw
+WINS 5/10
+```

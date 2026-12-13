@@ -62,3 +62,64 @@ target: MOCK v2 (client overhead only, not server ceiling) scale=1
 
 done. Ceilings: 2-CPU VM shared with other lanes; mock server is Node single-thread per process.
 ```
+
+
+## Real-server run — 2026-12-13 (beat-zig v2.2.1, 1da91d4)
+
+Server built in this clone (`zig build -Dcpu=baseline`, ReleaseFast,
+4 epoll workers, loopback 127.0.0.1:16556, WAL on). Benches ran
+sequentially, one language at a time; each harness reports the median
+of its reps with sides alternating/interleaved. VM is a 1.5-CPU quota
+shared with other lanes (load at start of this run is the first line
+below), so sequential rows are RTT/scheduler-bound and ratios near
+1.00x flip run to run. Same-run SDK-vs-raw only.
+
+**Honest result: 4/10 wins vs raw — 10/10 NOT achieved.**
+Command: `BEAT_ADDR=127.0.0.1:16556 node bench/bench-v2.mjs`.
+
+```
+16:28:39 up  2:18,  0 user,  load average: 2.39, 3.27, 3.71
+target: real server 127.0.0.1:16556 scale=1
+
+1 sequential GET (12000 ops/side/rep, median of 5, interleaved)
+  sdk         9212 ops/s  0.95x raw  p50 70us p99 404us  cpu 58.7% rssΔ 1.88MB errors 0
+  raw         9650 ops/s            p50 68us p99 329us  cpu 57.8% rssΔ 1.88MB errors 0
+
+2 sequential SET (12000 ops/side/rep, median of 5, interleaved)
+  sdk         5294 ops/s  0.98x raw  p50 87us p99 4739us  cpu 32.8% rssΔ 0.38MB errors 0
+  raw         5405 ops/s            p50 89us p99 4687us  cpu 32.8% rssΔ 0.38MB errors 0
+
+3 sequential INCR (12000 ops/side/rep, median of 5, interleaved)
+  sdk         4942 ops/s  1.00x raw  p50 86us p99 4908us  cpu 31.3% rssΔ 0.13MB errors 0
+  raw         4928 ops/s            p50 86us p99 4968us  cpu 30.8% rssΔ 0.13MB errors 0
+
+4 mixed sequential GET/SET/INCR/GET (48000 ops/side/rep, median of 5, interleaved)
+  sdk         5746 ops/s  0.97x raw  p50 90us p99 1698us  cpu 38% rssΔ 0.75MB errors 0
+  raw         5908 ops/s            p50 83us p99 1658us  cpu 36.4% rssΔ 0MB errors 0
+
+5 pipeline-10 GET (12000 ops/side/rep, median of 5, interleaved)
+  sdk        85726 ops/s  0.95x raw  cpu 68.5% rssΔ 4.75MB errors 0
+  raw        90508 ops/s            cpu 59.9% rssΔ 0.25MB errors 0
+
+6 pipeline-100 GET (12000 ops/side/rep, median of 5, interleaved)
+  sdk       385401 ops/s  1.01x raw  cpu 41.4% rssΔ 0MB errors 0
+  raw       382535 ops/s            cpu 56.5% rssΔ 0MB errors 0
+
+7 batch-100 envelope GET (raw=pipeline-100) (12000 ops/side/rep, median of 5, interleaved)
+  sdk       482125 ops/s  1.05x raw  cpu 73.2% rssΔ 0.88MB errors 0
+  raw       460814 ops/s            cpu 50.5% rssΔ 0MB errors 0
+
+8 concurrent 64 in-flight GET, 1 conn (24000 ops/side/rep, median of 5, interleaved)
+  sdk       155218 ops/s  3.66x raw  cpu 59.8% rssΔ 0.5MB errors 0
+  raw        42419 ops/s            cpu 69.8% rssΔ 2.79MB errors 0
+
+9 pool 8 conns, 64 workers GET (24000 ops/side/rep, median of 5, interleaved)
+  sdk        29036 ops/s  0.79x raw  cpu 66.1% rssΔ 3.25MB errors 0
+  raw        36654 ops/s            cpu 70.5% rssΔ 22.63MB errors 0
+
+10 pubsub publish-pipeline-100 -> 1 subscriber (deliveries/s) (10000 ops/side/rep, median of 5, interleaved)
+  sdk       209783 ops/s  0.99x raw  cpu 78.6% rssΔ 1.88MB errors 0
+  raw       210952 ops/s            cpu 71.4% rssΔ 1.88MB errors 0
+
+done. Ceilings: 2-CPU VM shared with other lanes; mock server is Node single-thread per process.
+```

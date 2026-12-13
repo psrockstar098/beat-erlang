@@ -62,3 +62,64 @@ target: MOCK v2 (client overhead only) scale=1
 
 done. Ceilings: 2-CPU VM shared with other lanes; mock is PHP single-process select loop.
 ```
+
+
+## Real-server run — 2026-12-13 (beat-zig v2.2.1, 1da91d4)
+
+Server built in this clone (`zig build -Dcpu=baseline`, ReleaseFast,
+4 epoll workers, loopback 127.0.0.1:16556, WAL on). Benches ran
+sequentially, one language at a time; each harness reports the median
+of its reps with sides alternating/interleaved. VM is a 1.5-CPU quota
+shared with other lanes (load at start of this run is the first line
+below), so sequential rows are RTT/scheduler-bound and ratios near
+1.00x flip run to run. Same-run SDK-vs-raw only.
+
+**Honest result: 3/10 wins vs raw — 10/10 NOT achieved.**
+Command: `BEAT_ADDR=127.0.0.1:16556 php bench/bench-v2.php`.
+
+```
+16:33:22 up  2:23,  0 user,  load average: 1.57, 2.56, 3.32
+target: real server 127.0.0.1:16556 scale=1
+
+1 sequential GET (3000 ops/side/rep, median of 5, interleaved)
+  sdk        15936 ops/s  0.97x raw  p50 51us p99 165us  cpu 57.3% rssΔ 0MB errors 0
+  raw        16347 ops/s            p50 50us p99 128us  cpu 58.2% rssΔ 0MB errors 0
+
+2 sequential SET (3000 ops/side/rep, median of 5, interleaved)
+  sdk         5740 ops/s  0.90x raw  p50 74us p99 5042us  cpu 25.8% rssΔ 0MB errors 0
+  raw         6353 ops/s            p50 67us p99 2529us  cpu 23.9% rssΔ 0MB errors 0
+
+3 sequential INCR (3000 ops/side/rep, median of 5, interleaved)
+  sdk         5828 ops/s  1.00x raw  p50 74us p99 4948us  cpu 25.5% rssΔ 0MB errors 0
+  raw         5800 ops/s            p50 72us p99 4686us  cpu 24.7% rssΔ 0MB errors 0
+
+4 mixed sequential GET/SET/INCR/GET (12000 ops/side/rep, median of 5, interleaved)
+  sdk         7198 ops/s  0.95x raw  p50 72us p99 1295us  cpu 32.4% rssΔ 0MB errors 0
+  raw         7570 ops/s            p50 65us p99 1285us  cpu 28% rssΔ 0MB errors 0
+
+5 pipeline-10 GET (12000 ops/side/rep, median of 5, interleaved)
+  sdk       111899 ops/s  0.97x raw  cpu 58.8% rssΔ 0MB errors 0
+  raw       115611 ops/s            cpu 51.9% rssΔ 0MB errors 0
+
+6 pipeline-100 GET (12000 ops/side/rep, median of 5, interleaved)
+  sdk       299436 ops/s  1.01x raw  cpu 55% rssΔ 0MB errors 0
+  raw       297635 ops/s            cpu 43% rssΔ 0MB errors 0
+
+7 batch-100 envelope GET (raw=pipeline-100) (12000 ops/side/rep, median of 5, interleaved)
+  sdk       324857 ops/s  0.96x raw  cpu 60.4% rssΔ 0MB errors 0
+  raw       337497 ops/s            cpu 56.3% rssΔ 0MB errors 0
+
+8 concurrent 8 conns x pipeline-100 GET (select) (24000 ops/side/rep, median of 5, interleaved)
+  sdk       481348 ops/s  0.94x raw  cpu 76.1% rssΔ 0MB errors 0
+  raw       510642 ops/s            cpu 64.3% rssΔ 0MB errors 0
+
+9 pool rotating sequential GET, 8 conns (3000 ops/side/rep, median of 5, interleaved)
+  sdk        13121 ops/s  1.03x raw  p50 65us p99 247us  cpu 52.1% rssΔ 0MB errors 0
+  raw        12773 ops/s            p50 66us p99 268us  cpu 49.9% rssΔ 0MB errors 0
+
+10 pubsub publish-pipeline-100 -> 1 subscriber (deliveries/s) (9000 ops/side/rep, median of 5, interleaved)
+  sdk        91455 ops/s  0.74x raw  cpu 60.2% rssΔ 4MB errors 0
+  raw       124208 ops/s            cpu 47% rssΔ 4MB errors 0
+
+done. Ceilings: 2-CPU VM shared with other lanes; mock is PHP single-process select loop.
+```
