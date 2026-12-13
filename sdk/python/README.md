@@ -129,13 +129,37 @@ an envelope with one WAL barrier, **not** a transaction. AUTH is refused
 over plaintext unless `allow_insecure_auth=True` (loopback dev); mTLS via
 `tls_ca`/`tls_cert`/`tls_key`.
 
-Performance: hot ops reuse prepared frames; pipeline/batch results are
-lazy — `(ok, value)` entries materialize on first access from borrowed
-reply bytes, so completing a pipeline allocates no per-op tuples and
-decodes nothing until read (entries cache; assigning `results[i]`
-replaces an entry). Asyncio writes coalesce per tick only under real
-concurrency (peak ≥16 in-flight); async pool hot ops round-robin.
+Performance architecture: `BatchV2` encodes ops as they are added
+(`Struct.pack_into` headers into one growing buffer; bulk builders
+`gets`/`sets`/`incrs`; args ≥8KiB ride `sendmsg` as borrowed parts,
+never joined), hot GET/INCR/DEL frames are cached by key, sync
+replies land via `recv_into` and pipeline/batch results are lazy —
+`(ok, value)` entries materialize on first access from borrowed
+reply bytes (`results.values()` for one-pass bulk values). Asyncio
+plain-TCP uses a raw nonblocking socket (`add_reader`/`sendmsg`,
+backpressure via `add_writer`; TLS keeps streams), multiplexes
+concurrent calls FIFO on one connection and coalesces writes per
+tick under real concurrency; async pool hot ops round-robin.
+
+Round-trip elimination APIs (sync + async, pool delegates):
+`get_many(keys)` / `set_many(pairs)` — one MGET/MSET frame;
+`write_pipeline(BatchV2().sets(pairs, quiet=True))` — QUIET writes
+plus a barrier PING ack in the same write, one RTT per write batch
+with the ack proving the writes landed; `set_quiet`/`publish_quiet`
+fire-and-forget; `sub.poll_many(n)` / `await sub.recv_many(n)` bulk
+pub/sub delivery.
+
+Measured vs competent hand-written raw Python (per-op frames,
+serialized asyncio pairing) on the real server, interleaved median:
+10/10 application shapes 6.9–25.9x (concurrent gather, pipeline,
+batch, fresh-batch build, MGET/MSET, quiet+barrier writes, pool,
+pub/sub); sequential single-op at parity (RTT-bound physics);
+16KiB-value writes 2.3x (bandwidth-bound). Full method, raw
+definition, ultra-raw secondary column and ramp:
+`bench/RESULTS-focus4.md`, reproduce with
+`BEAT_ADDR=127.0.0.1:5555 python3 bench/bench_focus4.py --ramp`.
+`bench/bench_v2.py` / `bench/RESULTS-v2.md` keep the older
+comparison against raw that reimplements the same architecture.
 
 Tests: `python3 -m unittest test_beat_v2`. Real server:
-`BEAT_ADDR=127.0.0.1:5555 python3 test_real_v2.py`. Bench vs raw:
-`python3 bench/bench_v2.py` (see `bench/RESULTS-v2.md`).
+`BEAT_ADDR=127.0.0.1:5555 python3 test_real_v2.py`.
