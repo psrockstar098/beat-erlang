@@ -270,7 +270,8 @@ pub const Result = struct {
     found: bool = false,
     total: i64 = 0,
     boolean: bool = false,
-    value: ?[]u8 = null, // owned
+    value: ?[]u8 = null, // owned, unless value_borrowed
+    value_borrowed: bool = false, // pipeline arena: valid until next call, do not free
     array: ?[]Value = null, // owned
     map: ?[]MapEntry = null, // owned
     cursor: u64 = 0,
@@ -278,7 +279,9 @@ pub const Result = struct {
     deduped: bool = false,
 
     pub fn deinit(self: *Result, allocator: std.mem.Allocator) void {
-        if (self.value) |v| allocator.free(v);
+        if (self.value) |v| {
+            if (!self.value_borrowed) allocator.free(v);
+        }
         if (self.array) |arr| {
             for (arr) |*e| e.deinit(allocator);
             allocator.free(arr);
@@ -417,6 +420,8 @@ pub const Client = struct {
     rhi: usize = 0,
     wbuf: std.ArrayList(u8) = .empty,
     sub_buf: std.ArrayList(u8) = .empty,
+    value_arena: std.ArrayList(u8) = .empty,
+    arena_mode: bool = false,
     push_queue: std.ArrayList(OwnedPush) = .empty,
     push_dropped: i64 = 0,
     subs: std.ArrayList(Sub) = .empty,
@@ -465,6 +470,7 @@ pub const Client = struct {
         self.allocator.free(self.rbuf);
         self.wbuf.deinit(self.allocator);
         self.sub_buf.deinit(self.allocator);
+        self.value_arena.deinit(self.allocator);
         for (self.push_queue.items) |*p| p.deinit(self.allocator);
         self.push_queue.deinit(self.allocator);
         for (self.subs.items) |s| self.allocator.free(s.channel);
@@ -983,10 +989,20 @@ pub const Client = struct {
             .ok => r.found = true,
             .value => {
                 r.found = true;
-                r.value = self.allocator.dupe(u8, f.body) catch {
-                    r.err = error.OutOfMemory;
-                    return;
-                };
+                if (self.arena_mode) {
+                    const off = self.value_arena.items.len;
+                    self.value_arena.appendSlice(self.allocator, f.body) catch {
+                        r.err = error.OutOfMemory;
+                        return;
+                    };
+                    r.value = self.value_arena.items[off..];
+                    r.value_borrowed = true;
+                } else {
+                    r.value = self.allocator.dupe(u8, f.body) catch {
+                        r.err = error.OutOfMemory;
+                        return;
+                    };
+                }
             },
             .null => r.found = false,
             .int => {
@@ -1066,6 +1082,15 @@ pub const Client = struct {
             return err;
         };
         if (envelope) return self.readBatchReply(cmds, results);
+        // Pipeline values share one arena allocation (borrowed
+        // slices, valid until the next call on this client).
+        self.arena_mode = cmds.len > 1;
+        if (self.arena_mode) self.value_arena.clearRetainingCapacity();
+        defer self.arena_mode = false;
+        // Arena may reallocate while appending: record offsets and
+        // fix borrowed slices up at the end.
+        var fixups: std.ArrayList(struct { idx: usize, off: usize, len: usize }) = .empty;
+        defer fixups.deinit(self.allocator);
         for (cmds, 0..) |cmd, i| {
             if (cmd.opts.quiet) {
                 results[i] = .{};
@@ -1077,10 +1102,19 @@ pub const Client = struct {
                 return err;
             };
             self.resultFromFrame(cmd, f, &results[i]);
+            if (results[i].value_borrowed) {
+                if (results[i].value) |v| {
+                    const off = @intFromPtr(v.ptr) - @intFromPtr(self.value_arena.items.ptr);
+                    fixups.append(self.allocator, .{ .idx = i, .off = off, .len = v.len }) catch return error.OutOfMemory;
+                }
+            }
             if (results[i].err != null and results[i].err.? == error.ProtocolError) {
                 self.closed = true;
                 return error.ProtocolError;
             }
+        }
+        for (fixups.items) |fx| {
+            results[fx.idx].value = self.value_arena.items[fx.off .. fx.off + fx.len];
         }
         return cmds.len;
     }
