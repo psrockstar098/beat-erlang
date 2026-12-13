@@ -151,3 +151,59 @@ SDK vs raw per language, 10 workloads, 10/10 target: owned by
 the SDK lanes (sdk/* bench vs raw in each language); this lane
 provides the server-side v1/v2/raw reference those numbers
 compare against. Not claimed here.
+
+## CI proof run 49120035895 (fb4b5c1, 4 vCPU/16 GB runner)
+
+Matrix reps1 2 s, ramp idle 2 s + active 3 s. Server CPU/RSS
+sampling matched the prlimit wrapper this run (0% / 7.2 MB
+constant = invalid, fixed after); ops/latency/held/errors are
+client-measured and valid. Client CPU is sum across procs.
+
+Sequential: v1 24,790 ops/s p50 32.6us p99 193.9us; v2 24,736
+p50 32.6us p99 197.8us; raw1 38,540 p50 25.7us p99 49.5us;
+raw2 33,791 p50 27.9us p99 54.6us.
+100 conns pipeline1: v1 172,438 p50 576us p99 1,153us; v2
+170,568 p50 576us p99 1,176us; raw1 173,364 p99 731us; raw2
+176,979 p99 636us.
+Pipeline10: v1 1,543,625; v2 1,520,675; raw1 1,643,645; raw2
+1,624,630. Pipeline100: v1 5,610,700 p50 1,747us p99 4,175us;
+v2 5,842,350 p50 1,614us p99 4,344us; raw1 6,745,350; raw2
+7,103,200. Batch10: v1 1,527,590; v2 1,529,710; raw ~1.67M.
+Batch100: v1 5,629,900; v2 5,825,300; raw1 6,730,050; raw2
+7,117,791.
+Mixed 100 conns: v1 168,161; v2 169,402; raw1 170,060; raw2
+179,354. Mixed pipeline10: v1 1,250,645; v2 999,535; raw
+collapsed (113,140 / 66,622, same anomaly as VM, prebuilt-round
+key reuse interacts with server set state; not a raw ceiling).
+Hot-key: v1 162,376; v2 162,464; raw1 164,420; raw2 165,192,
+p50 ~600us p99 ~1,150us all.
+Value 16B: v1 156,524; v2 156,232; raw ~145k. 256B: v1
+154,490; v2 152,548; raw ~151k. 4KB: v1 143,881 p99 1,405us;
+v2 145,459 p99 1,223us; raw ~75k (same prebuilt-key anomaly).
+64KB v2 only: v2 11,152 ops/s p50 1,614us p99 4,990us; raw2
+4,446.
+Pubsub 500 subs: v1 3,548 publish/s, 1,769,221 push/s; v2
+4,010 publish/s, 2,007,320 push/s (+13%); raw1 4,005 /
+2,000,128; raw2 4,198 / 2,097,425. 0 errors.
+
+Ramp, every level held idle and active, 0 errors, 0 connect
+errors, all four styles:
+50,000: v1 148,722 ops/s p50 332ms p99 484ms; v2 147,514 p50
+339ms p99 513ms; raw1 176,214; raw2 175,425. 13 client procs.
+100,000: v1 140,823 p50 691ms p99 912ms; v2 137,691 p50 705ms
+p99 1,007ms; raw1 172,463; raw2 171,492. 16 procs x 6,250.
+150,000: v1 135,235 p50 1,112ms p99 1,496ms; v2 136,420 p50
+1,112ms p99 1,438ms; raw1 161,658; raw2 162,627. 16 x 9,375.
+200,000: v1 133,592 p50 1,496ms p99 1,974ms p99.9 2,095ms; v2
+128,614 p50 1,496ms p99 1,974ms; raw1 159,478 p50 1,203ms p99
+1,588ms; raw2 155,616 p50 1,227ms p99 1,685ms. 16 x 12,500.
+Latency at pipeline1 is queueing arithmetic (held / ops/s);
+throughput holds ~130-176k ops/s from 50k to 200k, no cliff.
+Client CPU 135-176% of one core total across procs: load
+generator and server share the runner, so these are floors.
+
+Verdict update: on a clean host v2 == v1 within noise on small
+ops (sequential, pipeline1, hot-key, values), v2 +3-4% at
+pipeline100/batch100, +13% pubsub fanout, and v2 alone carries
+64KB values. Raw prebuilt ceilings sit 15-35% above both at
+depth. The spec opcode framing remains the unlanded jump.

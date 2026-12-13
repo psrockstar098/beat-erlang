@@ -119,7 +119,14 @@ class Server:
                 except OSError:
                     continue
                 if self.data_dir in cmd and "beat-zig" in cmd:
-                    return int(pid)
+                    # sudo/prlimit wrappers carry the same cmdline;
+                    # the real server's exe is the binary itself.
+                    try:
+                        exe = os.readlink(f"/proc/{pid}/exe")
+                    except OSError:
+                        continue
+                    if exe.endswith("beat-zig"):
+                        return int(pid)
             time.sleep(0.1)
         return self.proc.pid
 
