@@ -63,3 +63,40 @@ The full paired raw-vs-SDK and concurrent-ramp harness lives in
 [`sdk/erlang/bench`](../erlang/bench) — Elixir calls the same
 Erlang core, so those numbers are the SDK numbers; the Elixir
 bench only checks the wrapper adds no measurable overhead.
+
+## Protocol v2.2.1 (`Beat.V2` / `Beat.V2.Pool`)
+
+Binary framing per the v2.2.1 spec: 8-byte header
+(`HAS_ID`/`HAS_EXT`/`QUIET`/`BATCH`/`PUSH`), HELLO negotiation
+(40-byte request / 50-byte reply, directional limits, feature
+intersection), extension TLVs (durability L0-L3, deadline,
+idempotency key, trace id), structured errors carrying
+`execution_state` (`NOT_EXECUTED` / `MAYBE_COMMITTED` /
+`EXECUTED_PARTIAL` / `EXECUTED_FAILED`). Mutations are never
+auto-retried. BATCH is an envelope with per-op results in place,
+**not** a transaction. AUTH is refused over plaintext by default.
+v1 fallback happens only when explicitly enabled, never silently
+and never with an auth token. No spec-v2.2.1 server exists on
+`origin/main` yet: tests/bench run against a spec-faithful mock
+plus v1-fallback mocks; real-server proof is pending the server.
+Repeated identical hot ops (get/set/incr/del/publish, pipeline and
+batch command lists) reuse prepared frames/wire and decode simple
+replies in place; anything else takes the generic spec path.
+
+`Beat.V2` wraps the Erlang `beat_v2` core (compiled in via
+`erlc_paths`); missing keys read as `nil`. Client state is
+process-affine: drive a handle from the process that connected or
+checked it out — a push reader Task must own its subscription
+connection.
+
+```elixir
+{:ok, c} = Beat.V2.connect(host: "127.0.0.1", port: 5555, fallback_v1: true)
+{:ok, :ok} = Beat.V2.set(c, "greeting", "hello")
+{:ok, v} = Beat.V2.get(c, "greeting")
+{:ok, results} = Beat.V2.batch(c, [{:set, "a", "1"}, {:get, "a"}, {:incr, "visits"}])
+```
+
+Tests: `mix test test/beat_v2_test.exs` (mock; real server via
+`BEAT_V2_ADDR=host:port`). Bench vs raw (10 workloads):
+`BENCH_OPS=10000 mix run bench/bench_v2.exs` — see
+`bench/RESULTS-v2.md`.
