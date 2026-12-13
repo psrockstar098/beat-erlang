@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 )
 
 // Pool is a bounded pool of Clients for concurrent use. A Client is
@@ -22,28 +23,15 @@ import (
 // are discarded on Release and replaced lazily on the next Acquire;
 // the pool never retries an operation for you.
 type Pool struct {
-	mu      sync.Mutex
-	idle    []*Client
-	waiters []*poolWaiter // FIFO; Release hands off to the head only
-	total   int           // idle + checked out + dialing, never over size
-	size    int
-	shut    bool
-	dial    func(ctx context.Context) (*Client, error)
-	ping    bool
-	closed  chan struct{}
-	once    sync.Once
+	idle   chan *Client
+	slots  chan struct{} // token per free checkout slot
+	size   int
+	shut   atomic.Bool
+	dial   func(ctx context.Context) (*Client, error)
+	ping   bool
+	closed chan struct{}
+	once   sync.Once
 }
-
-// poolWaiter is one blocked Acquire. ch receives the handed-off
-// client, or nil meaning "state changed, retry" (slot freed,
-// pool closed). Buffered so Release never blocks.
-type poolWaiter struct {
-	ch chan *Client
-}
-
-var poolWaiterPool = sync.Pool{New: func() any {
-	return &poolWaiter{ch: make(chan *Client, 1)}
-}}
 
 // PoolOptions configures NewPool. Set Addr (plus Options) for the
 // normal case, or Dial for full control (tests, custom TLS, ...).
@@ -88,10 +76,15 @@ func NewPool(opts PoolOptions) (*Pool, error) {
 		}
 	}
 	p := &Pool{
+		idle:   make(chan *Client, size),
+		slots:  make(chan struct{}, size),
 		size:   size,
 		closed: make(chan struct{}),
 		dial:   dial,
 		ping:   opts.PingOnAcquire,
+	}
+	for i := 0; i < size; i++ {
+		p.slots <- struct{}{}
 	}
 	if opts.Prewarm {
 		for i := 0; i < size; i++ {
@@ -100,29 +93,10 @@ func NewPool(opts PoolOptions) (*Pool, error) {
 				p.Close()
 				return nil, err
 			}
-			p.mu.Lock()
-			p.idle = append(p.idle, c)
-			p.total++
-			p.mu.Unlock()
+			p.idle <- c
 		}
 	}
 	return p, nil
-}
-
-// wakeOneLocked hands c (or nil = retry) to the head waiter.
-// Returns false when nobody is waiting. Caller holds mu.
-func (p *Pool) wakeOneLocked(c *Client) bool {
-	if len(p.waiters) == 0 {
-		return false
-	}
-	w := p.waiters[0]
-	p.waiters[0] = nil
-	p.waiters = p.waiters[1:]
-	if len(p.waiters) == 0 {
-		p.waiters = p.waiters[:0]
-	}
-	w.ch <- c
-	return true
 }
 
 // Acquire checks out a client, blocking until one is free, ctx is
@@ -140,158 +114,63 @@ func (p *Pool) TryAcquire(ctx context.Context) (*Client, error) {
 }
 
 func (p *Pool) acquire(ctx context.Context, block bool) (*Client, error) {
-	pinged := false
-	for {
-		p.mu.Lock()
-		if p.shut {
-			p.mu.Unlock()
-			return nil, ErrClosed
-		}
-		if n := len(p.idle); n > 0 {
-			c := p.idle[n-1]
-			p.idle[n-1] = nil
-			p.idle = p.idle[:n-1]
-			p.mu.Unlock()
-			if c.IsClosed() {
-				_ = c.Close()
-				p.discard()
-				continue
-			}
-			if p.ping && !pinged {
-				pinged = true
-				if err := c.PingContext(ctx); err != nil {
-					_ = c.Close()
-					p.discard()
-					continue
-				}
-			}
-			return c, nil
-		}
-		if p.total < p.size {
-			p.total++
-			p.mu.Unlock()
-			c, err := p.dial(ctx)
-			if err != nil {
-				p.discard()
-				return nil, err
-			}
-			return c, nil
-		}
-		if !block {
-			p.mu.Unlock()
-			return nil, ErrPoolExhausted
-		}
-		w := poolWaiterPool.Get().(*poolWaiter)
-		p.waiters = append(p.waiters, w)
-		p.mu.Unlock()
-		if ctx.Done() == nil && !p.ping {
-			// No cancellation possible: wait on hand-off/close only.
+	if p.shut.Load() {
+		return nil, ErrClosed
+	}
+	if block {
+		if ctx.Done() == nil {
 			select {
-			case c := <-w.ch:
-				poolWaiterPool.Put(w)
-				if c == nil {
-					continue
-				}
-				if c.IsClosed() {
-					_ = c.Close()
-					p.discard()
-					continue
-				}
-				return c, nil
+			case <-p.slots:
 			case <-p.closed:
-				p.mu.Lock()
-				queued := false
-				for i, x := range p.waiters {
-					if x == w {
-						p.waiters = append(p.waiters[:i], p.waiters[i+1:]...)
-						queued = true
-						break
-					}
-				}
-				p.mu.Unlock()
-				if !queued {
-					if c := <-w.ch; c != nil {
-						_ = c.Close()
-						p.discard()
-					}
-				}
-				poolWaiterPool.Put(w)
+				return nil, ErrClosed
+			}
+		} else {
+			select {
+			case <-p.slots:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-p.closed:
 				return nil, ErrClosed
 			}
 		}
+	} else {
 		select {
-		case c := <-w.ch:
-			poolWaiterPool.Put(w)
-			if c == nil {
-				continue // slot freed / pool closed: re-check state
-			}
+		case <-p.slots:
+		default:
+			return nil, ErrPoolExhausted
+		}
+	}
+	// Slot token held: reuse idle or dial. Bound holds because
+	// dialing only happens with a token and no idle client.
+	if p.shut.Load() {
+		p.slots <- struct{}{}
+		return nil, ErrClosed
+	}
+	pinged := false
+	for {
+		select {
+		case c := <-p.idle:
 			if c.IsClosed() {
 				_ = c.Close()
-				p.discard()
 				continue
 			}
 			if p.ping && !pinged {
 				pinged = true
 				if err := c.PingContext(ctx); err != nil {
 					_ = c.Close()
-					p.discard()
 					continue
 				}
 			}
 			return c, nil
-		case <-ctx.Done():
-			p.mu.Lock()
-			for i, x := range p.waiters {
-				if x == w {
-					p.waiters = append(p.waiters[:i], p.waiters[i+1:]...)
-					p.mu.Unlock()
-					poolWaiterPool.Put(w)
-					return nil, ctx.Err()
-				}
-			}
-			p.mu.Unlock()
-			// Already dequeued: a hand-off is in flight. Take it
-			// and put the client back so it is not lost.
-			if c := <-w.ch; c != nil {
-				p.Release(c)
-			}
-			poolWaiterPool.Put(w)
-			return nil, ctx.Err()
-		case <-p.closed:
-			// Close wakes every waiter with nil; loop re-checks
-			// shut and returns ErrClosed. But if our waiter was
-			// already handed a client, that send wins the race
-			// below via the ch case on the next iteration only
-			// if we stay queued — instead drain here.
-			p.mu.Lock()
-			queued := false
-			for i, x := range p.waiters {
-				if x == w {
-					p.waiters = append(p.waiters[:i], p.waiters[i+1:]...)
-					queued = true
-					break
-				}
-			}
-			p.mu.Unlock()
-			if !queued {
-				if c := <-w.ch; c != nil {
-					_ = c.Close()
-					p.discard()
-				}
-			}
-			poolWaiterPool.Put(w)
-			return nil, ErrClosed
+		default:
 		}
+		c, err := p.dial(ctx)
+		if err != nil {
+			p.slots <- struct{}{}
+			return nil, err
+		}
+		return c, nil
 	}
-}
-
-// discard drops one slot (broken client / failed dial) and wakes
-// waiters so a replacement can be dialed.
-func (p *Pool) discard() {
-	p.mu.Lock()
-	p.total--
-	p.wakeOneLocked(nil)
-	p.mu.Unlock()
 }
 
 // Release returns a client to the pool. A broken or closed client is
@@ -301,20 +180,22 @@ func (p *Pool) Release(c *Client) {
 	if c == nil {
 		return
 	}
-	p.mu.Lock()
-	if p.shut || c.IsClosed() {
-		p.total--
-		p.wakeOneLocked(nil)
-		p.mu.Unlock()
+	if p.shut.Load() || c.IsClosed() {
 		_ = c.Close()
+		p.slots <- struct{}{}
 		return
 	}
-	if p.wakeOneLocked(c) {
-		p.mu.Unlock()
-		return
+	p.idle <- c
+	if p.shut.Load() {
+		// Close may have drained idle before this send landed:
+		// reclaim and close one idle client so none leaks.
+		select {
+		case c2 := <-p.idle:
+			_ = c2.Close()
+		default:
+		}
 	}
-	p.idle = append(p.idle, c)
-	p.mu.Unlock()
+	p.slots <- struct{}{}
 }
 
 // Do acquires a client, runs fn with it, and releases it. The
@@ -377,17 +258,15 @@ func (p *Pool) Ping(ctx context.Context) error {
 // Acquire calls return ErrClosed. Safe to call more than once.
 func (p *Pool) Close() {
 	p.once.Do(func() {
-		p.mu.Lock()
-		p.shut = true
+		p.shut.Store(true)
 		close(p.closed)
-		idle := p.idle
-		p.idle = nil
-		p.total -= len(idle)
-		for p.wakeOneLocked(nil) {
-		}
-		p.mu.Unlock()
-		for _, c := range idle {
-			_ = c.Close()
+		for {
+			select {
+			case c := <-p.idle:
+				_ = c.Close()
+			default:
+				return
+			}
 		}
 	})
 }
@@ -395,8 +274,4 @@ func (p *Pool) Close() {
 // Size returns the pool bound; Idle returns clients currently idle
 // (for metrics/health endpoints).
 func (p *Pool) Size() int { return p.size }
-func (p *Pool) Idle() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return len(p.idle)
-}
+func (p *Pool) Idle() int { return len(p.idle) }
