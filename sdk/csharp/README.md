@@ -93,3 +93,47 @@ dotnet run --project example -c Release -- 127.0.0.1:5555
 
 No NuGet packages anywhere: library, tests, bench and example build
 offline from the BCL alone.
+
+## Protocol v2.2.1 (`Beat.V2`)
+
+Binary framing per the v2.2.1 spec: 8-byte header
+(`HAS_ID`/`HAS_EXT`/`QUIET`/`BATCH`/`PUSH`), HELLO negotiation
+(40-byte request / 50-byte reply, directional limits, feature
+intersection), extension TLVs (durability L0-L3, deadline,
+idempotency key, trace id), structured errors carrying
+`execution_state` (`NOT_EXECUTED` / `MAYBE_COMMITTED` /
+`EXECUTED_PARTIAL` / `EXECUTED_FAILED`). Mutations are never
+auto-retried. BATCH is an envelope with per-op results in place,
+**not** a transaction. AUTH is refused over plaintext by default.
+v1 fallback happens only when explicitly enabled, never silently
+and never with an auth token. No spec-v2.2.1 server exists on
+`origin/main` yet: tests/bench run against a spec-faithful mock
+plus v1-fallback mocks; real-server proof is pending the server.
+Repeated identical hot ops (get/set/incr/del/publish, pipeline and
+batch command lists) reuse prepared frames/wire and decode simple
+replies in place; anything else takes the generic spec path.
+
+```csharp
+var opts = Options.Addr("127.0.0.1:5555");
+opts.FallbackV1 = true;
+using (var c = Client.Connect(opts))
+{
+    c.Set("greeting", Encoding.UTF8.GetBytes("hello"));
+    string v = c.GetString("greeting");
+    var results = c.Batch(new List<Client.Cmd>
+    {
+        new Client.Cmd("set", "a", Encoding.UTF8.GetBytes("1")),
+        new Client.Cmd("get", "a"),
+        new Client.Cmd("incr", "visits"),
+    });
+}
+```
+
+Errors are `BeatV2Exception` with code, execution state and
+retryable flag. Fast-path timeout is a socket timeout per read.
+No NuGet packages: BCL only.
+
+Tests: `dotnet run --project test-v2 -c Release` (golden vectors
++ mock; real server via `BEAT_V2_ADDR=host:port`). Bench vs raw
+(10 workloads): `dotnet run --project bench-v2 -c Release --
+10000` — see `bench-v2/RESULTS-v2.md`.
