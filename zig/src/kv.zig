@@ -4802,7 +4802,7 @@ test "kv: sso key boundaries and entry sizes" {
     try testing.expectEqual(@as(usize, 16), @sizeOf(Key));
     try testing.expectEqual(@as(usize, 40), @sizeOf(crdt.GCounter));
     try testing.expectEqual(@as(usize, 48), @sizeOf(crdt.PNCounter));
-    try testing.expectEqual(@as(usize, 48), @sizeOf(crdt.OrSet));
+    try testing.expectEqual(@as(usize, 40), @sizeOf(crdt.OrSet));
 }
 
 test "kv: DELSET CARD MEMBERS sorted, re-add, WAL replay, tag_seq restore" {
