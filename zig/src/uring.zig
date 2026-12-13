@@ -87,9 +87,15 @@ const conn_chunk_len = 512;
 
 const Op = enum(u8) { accept = 1, recv = 2, send = 3, timeout = 4, cancel = 5 };
 
+/// user_data layout: op 8 bits | gen 24 bits | fd 32 bits.
+/// Generation wraps at 2^24 closes of one slab slot; a stale
+/// CQE surviving that many reuses of the same fd is not a
+/// reachable state (CQEs drain every batch).
+const gen_mask: u32 = 0x00ff_ffff;
+
 fn userData(op: Op, fd: i32, gen: u32) u64 {
     return (@as(u64, @backingInt(op)) << 56) |
-        (@as(u64, gen) << 32) |
+        (@as(u64, gen & gen_mask) << 32) |
         @as(u32, @bitCast(fd));
 }
 
@@ -97,7 +103,7 @@ fn decodeOp(ud: u64) Op {
     return @fromBackingInt(@as(u8, @truncate(ud >> 56)));
 }
 fn decodeGen(ud: u64) u32 {
-    return @truncate(ud >> 32);
+    return @as(u32, @truncate(ud >> 32)) & gen_mask;
 }
 fn decodeFd(ud: u64) sys.fd_t {
     return @bitCast(@as(u32, @truncate(ud)));
@@ -776,7 +782,7 @@ pub const UringServer = struct {
 
     fn liveConn(self: *UringServer, fd: sys.fd_t, gen: u32) ?*Conn {
         const conn = self.conns.get(fd) orelse return null;
-        if (conn.gen != gen) return null;
+        if (conn.gen & gen_mask != gen) return null;
         return conn;
     }
 
