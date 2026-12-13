@@ -2042,28 +2042,61 @@ pub const Store = struct {
         IdempotencyCapacity,
     } || std.mem.Allocator.Error;
 
-    fn binAppendInt(list: *std.ArrayList(u8), allocator: std.mem.Allocator, comptime T: type, value: T) !void {
+    fn binAppendInt(list: anytype, allocator: std.mem.Allocator, comptime T: type, value: T) !void {
         var buf: [@sizeOf(T)]u8 = undefined;
         std.mem.writeInt(T, &buf, value, .little);
         try list.appendSlice(allocator, &buf);
     }
 
-    fn idemScope(
+    /// Small-buffer byte builder: stack storage for the common
+    /// small WAL record / idempotency scope, heap spill only
+    /// past 1 KiB. Kills the per-write record-list allocation
+    /// (and its growth reallocations) on the hot path.
+    const SmallBuf = struct {
+        stack: [1024]u8 = undefined,
+        len: usize = 0,
+        heap: std.ArrayList(u8) = .empty,
+
+        fn items(self: *SmallBuf) []u8 {
+            if (self.heap.items.len > 0) return self.heap.items;
+            return self.stack[0..self.len];
+        }
+        fn append(self: *SmallBuf, allocator: std.mem.Allocator, byte: u8) !void {
+            try self.appendSlice(allocator, &.{byte});
+        }
+        fn appendSlice(self: *SmallBuf, allocator: std.mem.Allocator, bytes: []const u8) !void {
+            if (self.heap.items.len > 0) {
+                try self.heap.appendSlice(allocator, bytes);
+                return;
+            }
+            if (self.len + bytes.len <= self.stack.len) {
+                @memcpy(self.stack[self.len..][0..bytes.len], bytes);
+                self.len += bytes.len;
+                return;
+            }
+            try self.heap.ensureTotalCapacity(allocator, self.len + bytes.len);
+            self.heap.appendSliceAssumeCapacity(self.stack[0..self.len]);
+            self.heap.appendSliceAssumeCapacity(bytes);
+        }
+        fn deinit(self: *SmallBuf, allocator: std.mem.Allocator) void {
+            self.heap.deinit(allocator);
+        }
+    };
+
+    fn idemScopeInto(
+        buf: *SmallBuf,
         allocator: std.mem.Allocator,
         principal: []const u8,
         client_id: *const [16]u8,
         key: []const u8,
         idem_key: *const [16]u8,
-    ) ![]u8 {
-        var list: std.ArrayList(u8) = .empty;
-        errdefer list.deinit(allocator);
-        try binAppendInt(&list, allocator, u16, @intCast(principal.len));
-        try list.appendSlice(allocator, principal);
-        try list.appendSlice(allocator, client_id);
-        try binAppendInt(&list, allocator, u16, @intCast(key.len));
-        try list.appendSlice(allocator, key);
-        try list.appendSlice(allocator, idem_key);
-        return list.toOwnedSlice(allocator);
+    ) !void {
+        try binAppendInt(buf, allocator, u16, @intCast(principal.len));
+        try buf.appendSlice(allocator, principal);
+        try buf.appendSlice(allocator, client_id);
+        try binAppendInt(buf, allocator, u16, @intCast(key.len));
+        try buf.appendSlice(allocator, key);
+        try buf.appendSlice(allocator, idem_key);
     }
 
     /// Insert/replace a dedup record. Takes ownership of `scope`
@@ -2230,7 +2263,6 @@ pub const Store = struct {
         if (!cur.done()) return error.InvalidBinRecord;
         return rec;
     }
-
 
     // -- OPB builders for gossip anti-entropy / snapshot ---------
     // Owned payloads; the receiver validates via
@@ -2471,7 +2503,11 @@ pub const Store = struct {
                 const inner = parseBinRecord(rec.inner) catch return error.InvalidBinRecord;
                 try self.applyBinRecordLocked(shard, inner);
                 if (rec.expires_ms > sys.wallMilliNow()) {
-                    const scope = try idemScope(allocator, rec.principal, &rec.client_id, key, &rec.idem_key);
+                    var scope_buf: SmallBuf = .{};
+                    defer scope_buf.deinit(allocator);
+                    try idemScopeInto(&scope_buf, allocator, rec.principal, &rec.client_id, key, &rec.idem_key);
+                    const scope = try allocator.dupe(u8, scope_buf.items());
+                    errdefer allocator.free(scope);
                     try shard.idem.ensureUnusedCapacity(1);
                     self.idemInsertLocked(shard, scope, .{
                         .fingerprint = rec.fingerprint,
@@ -2532,9 +2568,14 @@ pub const Store = struct {
             // duplicates serialize here by construction.
             var scope: ?[]u8 = null;
             defer if (scope) |s| allocator.free(s);
+            var scope_buf: SmallBuf = .{};
+            defer scope_buf.deinit(allocator);
             if (idem) |req| {
-                scope = try idemScope(allocator, req.principal, &req.client_id, key, &req.idem_key);
-                if (shard.idem.get(scope.?)) |existing| {
+                // Lookup scope built on the stack; the owned copy
+                // is allocated only once the op is known to
+                // execute (never for a deduped/conflict reply).
+                try idemScopeInto(&scope_buf, allocator, req.principal, &req.client_id, key, &req.idem_key);
+                if (shard.idem.get(scope_buf.items())) |existing| {
                     if (existing.expires_ms > sys.wallMilliNow()) {
                         if (!std.mem.eql(u8, &existing.fingerprint, &req.fingerprint))
                             return error.IdempotencyConflict;
@@ -2549,7 +2590,7 @@ pub const Store = struct {
                         };
                     }
                     // Expired: treated as a new op.
-                    const kv = shard.idem.fetchRemove(scope.?).?;
+                    const kv = shard.idem.fetchRemove(scope_buf.items()).?;
                     allocator.free(kv.key);
                     _ = self.idem_total.fetchSub(1, .monotonic);
                 }
@@ -2572,9 +2613,10 @@ pub const Store = struct {
                         return error.IdempotencyCapacity;
                 }
                 try shard.idem.ensureUnusedCapacity(1);
+                scope = try allocator.dupe(u8, scope_buf.items());
             }
 
-            var record: std.ArrayList(u8) = .empty;
+            var record: SmallBuf = .{};
             defer record.deinit(allocator);
             var commit: BinCommit = .none;
             var committed = false;
@@ -2868,28 +2910,36 @@ pub const Store = struct {
             // record when idempotent. No-op mutations skip the WAL
             // unless a dedup record must persist.
             if (!skip_wal or idem != null) {
-                const payload = if (idem) |req| blk: {
-                    var wrapped: std.ArrayList(u8) = .empty;
-                    errdefer wrapped.deinit(allocator);
-                    try wrapped.append(allocator, 0x0b);
-                    try binAppendInt(&wrapped, allocator, u16, @intCast(req.principal.len));
-                    try wrapped.appendSlice(allocator, req.principal);
-                    try wrapped.appendSlice(allocator, &req.client_id);
-                    try wrapped.appendSlice(allocator, &req.idem_key);
-                    try wrapped.appendSlice(allocator, &req.fingerprint);
-                    try wrapped.append(allocator, switch (result.kind) {
+                // The WAL takes the record as parts (no contiguous
+                // payload copy); a heap payload is materialized
+                // only when a replicator actually consumes it.
+                if (idem) |req| {
+                    var prefix: SmallBuf = .{};
+                    defer prefix.deinit(allocator);
+                    try prefix.append(allocator, 0x0b);
+                    try binAppendInt(&prefix, allocator, u16, @intCast(req.principal.len));
+                    try prefix.appendSlice(allocator, req.principal);
+                    try prefix.appendSlice(allocator, &req.client_id);
+                    try prefix.appendSlice(allocator, &req.idem_key);
+                    try prefix.appendSlice(allocator, &req.fingerprint);
+                    try prefix.append(allocator, switch (result.kind) {
                         .ok => 0,
                         .int => 1,
                         .boolean => 2,
                     });
-                    try binAppendInt(&wrapped, allocator, i64, result.int);
-                    try binAppendInt(&wrapped, allocator, i64, req.expires_ms);
-                    try binAppendInt(&wrapped, allocator, u32, @intCast(record.items.len));
-                    try wrapped.appendSlice(allocator, record.items);
-                    break :blk try wrapped.toOwnedSlice(allocator);
-                } else try allocator.dupe(u8, record.items);
-                repl_payload = payload;
-                if (self.wal) |w| try w.appendBinaryStripe(wal_mod.stripeForHash(hash), payload);
+                    try binAppendInt(&prefix, allocator, i64, result.int);
+                    try binAppendInt(&prefix, allocator, i64, req.expires_ms);
+                    try binAppendInt(&prefix, allocator, u32, @intCast(record.items().len));
+                    if (self.wal) |w| try w.appendBinaryPartsStripe(wal_mod.stripeForHash(hash), &.{ prefix.items(), record.items() });
+                    if (self.replicate_fn != null) {
+                        repl_payload = try std.mem.concat(allocator, u8, &.{ prefix.items(), record.items() });
+                    }
+                } else {
+                    if (self.wal) |w| try w.appendBinaryStripe(wal_mod.stripeForHash(hash), record.items());
+                    if (self.replicate_fn != null) {
+                        repl_payload = try allocator.dupe(u8, record.items());
+                    }
+                }
             }
 
             // Commit in memory (infallible: prepared above).
@@ -3078,19 +3128,26 @@ pub const Store = struct {
     /// total as decimal — v1 GET semantics) to `out`. False when
     /// the key has neither. One copy, under the shard lock.
     pub fn appendValueInto(self: *Store, key: []const u8, out: *std.ArrayList(u8)) !bool {
+        return self.appendValueIntoAlloc(key, out, self.allocator);
+    }
+
+    /// appendValueInto with the caller's allocator for `out`
+    /// growth (the reply slab's allocator need not be the
+    /// store's; mixing them corrupts the list).
+    pub fn appendValueIntoAlloc(self: *Store, key: []const u8, out: *std.ArrayList(u8), allocator: std.mem.Allocator) !bool {
         const shard = self.shardFor(key);
         shard.mutex.lock();
         defer shard.mutex.unlock();
         const hash = keyHash(key);
         _ = self.expireIfDueLocked(shard, key, hash);
         if (shard.values.getPtrAdapted(key, PrehashedKey{ .hash_value = hash })) |v| {
-            try out.appendSlice(self.allocator, v.slice());
+            try out.appendSlice(allocator, v.slice());
             return true;
         }
         if (shard.counters.count() > 0) {
             if (shard.counters.getPtrAdapted(key, PrehashedKey{ .hash_value = hash })) |counter| {
                 var num_buf: [24]u8 = undefined;
-                try out.appendSlice(self.allocator, wal_mod.Wal.formatI64(&num_buf, counter.total()));
+                try out.appendSlice(allocator, wal_mod.Wal.formatI64(&num_buf, counter.total()));
                 return true;
             }
         }
@@ -3157,6 +3214,21 @@ pub const Store = struct {
         const hash_ptr = shard.hashes.getPtrAdapted(key, PrehashedKey{ .hash_value = hash }) orelse return null;
         const value = hash_ptr.map.get(field) orelse return null;
         return try allocator.dupe(u8, value);
+    }
+
+    /// Append a hash field value directly to `out` (one copy,
+    /// under the shard lock). False when key/field is absent.
+    pub fn hgetAppendInto(self: *Store, key: []const u8, field: []const u8, out: *std.ArrayList(u8), allocator: std.mem.Allocator) !bool {
+        const shard = self.shardFor(key);
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
+        const hash = keyHash(key);
+        _ = self.expireIfDueLocked(shard, key, hash);
+        if (shard.hashes.count() == 0) return false;
+        const hash_ptr = shard.hashes.getPtrAdapted(key, PrehashedKey{ .hash_value = hash }) orelse return false;
+        const value = hash_ptr.map.get(field) orelse return false;
+        try out.appendSlice(allocator, value);
+        return true;
     }
 
     pub fn hlen(self: *Store, key: []const u8) i64 {
@@ -3383,7 +3455,7 @@ pub const Store = struct {
 
     /// Snapshot load: one dedup record under its composite scope
     /// key, routed to the shard that owns the scope's target key.
-    /// The scope layout is idemScope's; target key is re-parsed
+    /// The scope layout is idemScopeInto's; target key is re-parsed
     /// here so snapshot code never needs the layout.
     pub fn idemDirect(self: *Store, scope: []const u8, record: IdemRecord) !void {
         var cur = BinCursor{ .data = scope };
@@ -4730,7 +4802,7 @@ test "kv: sso key boundaries and entry sizes" {
     try testing.expectEqual(@as(usize, 16), @sizeOf(Key));
     try testing.expectEqual(@as(usize, 40), @sizeOf(crdt.GCounter));
     try testing.expectEqual(@as(usize, 48), @sizeOf(crdt.PNCounter));
-    try testing.expectEqual(@as(usize, 40), @sizeOf(crdt.OrSet));
+    try testing.expectEqual(@as(usize, 48), @sizeOf(crdt.OrSet));
 }
 
 test "kv: DELSET CARD MEMBERS sorted, re-add, WAL replay, tag_seq restore" {

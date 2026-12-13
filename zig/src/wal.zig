@@ -271,14 +271,6 @@ const Stripe = struct {
         self.noteAppendedLocked();
     }
 
-    /// Buffer one already-framed record (binary B2 form) verbatim.
-    fn appendRaw(self: *Stripe, allocator: std.mem.Allocator, record: []const u8) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        try self.pending.appendSlice(allocator, record);
-        self.noteAppendedLocked();
-    }
-
     fn wakeFlushWaiters(self: *Stripe) void {
         _ = self.flush_gen.fetchAdd(1, .release);
         _ = std.os.linux.futex_3arg(
@@ -733,20 +725,24 @@ pub const Wal = struct {
     /// The payload may contain any bytes; replay frames it by
     /// length, never by scanning for a newline inside it.
     pub fn appendBinaryStripe(self: *Wal, stripe: usize, payload: []const u8) !void {
+        return self.appendBinaryPartsStripe(stripe, &.{payload});
+    }
+
+    /// appendBinaryStripe from parts: the record is checksummed
+    /// and copied once into the stripe buffer (appendParts) —
+    /// no intermediate contiguous record allocation/copy.
+    pub fn appendBinaryPartsStripe(self: *Wal, stripe: usize, parts: []const []const u8) !void {
         std.debug.assert(stripe < stripe_count);
-        std.debug.assert(payload.len <= max_binary_payload);
+        std.debug.assert(parts.len <= 16);
+        var payload_len: usize = 0;
+        for (parts) |part| payload_len += part.len;
+        std.debug.assert(payload_len <= max_binary_payload);
         var header_buf: [24]u8 = undefined;
-        const header = std.fmt.bufPrint(&header_buf, "B2 {d} ", .{payload.len}) catch unreachable;
-        const record_len = header.len + payload.len + 18; // ' ' + 16 hex + '\n'
-        const record = try self.allocator.alloc(u8, record_len);
-        defer self.allocator.free(record);
-        @memcpy(record[0..header.len], header);
-        @memcpy(record[header.len..][0..payload.len], payload);
-        const sum = checksumHex(record[0 .. header.len + payload.len]);
-        record[header.len + payload.len] = ' ';
-        @memcpy(record[header.len + payload.len + 1 ..][0..16], &sum);
-        record[record_len - 1] = '\n';
-        try self.stripes[stripe].appendRaw(self.allocator, record);
+        const header = std.fmt.bufPrint(&header_buf, "B2 {d} ", .{payload_len}) catch unreachable;
+        var combined: [17][]const u8 = undefined;
+        combined[0] = header;
+        for (parts, 0..) |part, i| combined[i + 1] = part;
+        try self.appendPartsStripe(stripe, combined[0 .. parts.len + 1]);
     }
 
     /// Records appended but not yet written to the kernel, all
