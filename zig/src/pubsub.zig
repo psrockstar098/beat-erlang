@@ -57,6 +57,8 @@ pub const Subscriber = struct {
     }
 };
 
+/// Node-local broker: at-most-once, no persistence. Cross-node
+/// forwarding is gossip.zig's job, not the broker's.
 pub const Broker = struct {
     mutex: sys.Mutex = .{},
     channels: std.StringHashMap(std.ArrayList(Subscriber)),

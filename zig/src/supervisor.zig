@@ -19,6 +19,7 @@ pub const ExitReason = actor_mod.ExitReason;
 /// Factory that rebuilds a restartable actor after a crash.
 pub const Factory = *const fn (sup: *Supervisor, allocator: std.mem.Allocator) anyerror!*Actor;
 
+/// Watches actors; notifies linked actors and restarts restartable ones.
 pub const Supervisor = struct {
     allocator: std.mem.Allocator,
     mutex: sys.Mutex = .{},

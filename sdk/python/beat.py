@@ -1,6 +1,6 @@
 """BEAT Python SDK — zero-dependency sync + asyncio clients.
 
-In lockstep with sdk/go and sdk/js (design: docs/sdk.md;
+In lockstep with sdk/js (design: docs/sdk.md;
 wire protocol: docs/protocol.md). One connection per client.
 
 Sync ``Client`` is not thread-safe; concurrency goes through ``Pool``
@@ -51,12 +51,15 @@ __all__ = [
 # ---------------------------------------------------------------- errors
 
 class BeatError(Exception):
+    """Base of every SDK failure. Branch on ``kind`` (same strings as JS), not the message."""
     kind = "error"
 
 class InvalidToken(BeatError):
+    """Token/value failed client-side validation; nothing was sent."""
     kind = "invalid_token"
 
 class ServerError(BeatError):
+    """Server replied ``-ERR``; ``server_message`` is its text verbatim."""
     kind = "server"
     def __init__(self, message):
         if isinstance(message, bytes):
@@ -65,24 +68,31 @@ class ServerError(BeatError):
         super().__init__(message)
 
 class BeatIOError(BeatError):
+    """Connection/IO failure. A write in flight may or may not have applied."""
     kind = "io"
 
 class BeatTimeout(BeatError):
+    """Deadline expired; the connection is killed (reply stream desync)."""
     kind = "timeout"
 
 class Closed(BeatError):
+    """Operation on a closed client/pool/subscription."""
     kind = "closed"
 
 class ProtocolError(BeatError):
+    """Reply did not match the protocol; connection cannot be trusted."""
     kind = "protocol"
 
 class PoolExhausted(BeatError):
+    """No pooled client became free within the acquire timeout."""
     kind = "pool_exhausted"
 
 class TLSError(BeatError):
+    """TLS handshake/verification failure while dialing."""
     kind = "tls"
 
 class Canceled(BeatError):
+    """Operation canceled by the caller."""
     kind = "canceled"
 
 class PipelineError(BeatIOError):
@@ -93,9 +103,11 @@ class PipelineError(BeatIOError):
         self.results = results
 
 def kind(err):
+    """Stable kind string for any SDK error (``"error"`` for foreign ones)."""
     return getattr(err, "kind", "error")
 
 def dial_retryable(err):
+    """True only when redialing may help (io/timeout). Never a reason to replay a write."""
     return kind(err) in ("io", "timeout")
 
 # ------------------------------------------------------------- validation
@@ -214,6 +226,7 @@ def _coerce(value, k):
 
 @dataclass
 class Backoff:
+    """Bounded dial-retry policy. Retries dialing only, never an operation."""
     attempts: int = 5
     initial: float = 0.1
     max_delay: float = 5.0
@@ -227,6 +240,7 @@ class Backoff:
         return max(0.0, d)
 
 def default_backoff():
+    """Default Backoff used by connect_with_backoff/reconnect."""
     return Backoff()
 
 # ------------------------------------------------------------------- TLS
@@ -748,9 +762,11 @@ class Client:
         return results
 
 def connect(host="127.0.0.1", port=5555, **kw):
+    """Dial one sync Client. Keyword args mirror Client (timeout, tls_*, decode_responses, addr=)."""
     return Client(host, port, **kw)
 
 def connect_with_backoff(host="127.0.0.1", port=5555, backoff=None, **kw):
+    """Dial with bounded backoff retries. Dialing only; no operation is replayed."""
     policy = backoff or default_backoff()
     last = None
     for attempt in range(policy.attempts):
@@ -948,6 +964,7 @@ class Subscription:
         self._client.subscribe(channel)
 
     def recv(self, timeout=None):
+        """Next (channel, message); raises BeatTimeout on expiry, Closed when ended."""
         if self._queue:
             return self._queue.popleft()
         c = self._client
@@ -985,6 +1002,7 @@ class Subscription:
         self._client.close()
 
 def subscribe(channel, host="127.0.0.1", port=5555, **kw):
+    """Subscribe on a dedicated connection (pushes would desync a request/response client)."""
     return Subscription(channel, host, port, **kw)
 
 # ------------------------------------------------------------ async client
@@ -1358,9 +1376,11 @@ class AsyncClient:
         self.close()
 
 async def aconnect(host="127.0.0.1", port=5555, **kw):
+    """Dial one AsyncClient (safe for concurrent tasks on one connection)."""
     return await AsyncClient(host, port, **kw).connect()
 
 async def aconnect_with_backoff(host="127.0.0.1", port=5555, backoff=None, **kw):
+    """Async dial with bounded backoff retries. Dialing only."""
     policy = backoff or default_backoff()
     last = None
     for attempt in range(policy.attempts):
@@ -1471,6 +1491,7 @@ class AsyncPool:
 # ------------------------------------------------------ async subscription
 
 class AsyncSubscription:
+    """Asyncio pub/sub delivery stream on a dedicated connection."""
     def __init__(self, channel, host="127.0.0.1", port=5555, **kw):
         self._channel = channel
         self._client = AsyncClient(host, port, **kw)
@@ -1500,4 +1521,5 @@ class AsyncSubscription:
         self._client.close()
 
 async def asubscribe(channel, host="127.0.0.1", port=5555, **kw):
+    """Async subscribe on a dedicated connection; see subscribe()."""
     return await AsyncSubscription(channel, host, port, **kw).connect()

@@ -62,6 +62,7 @@ fn sslErr(what: []const u8) void {
     }
 }
 
+/// mTLS listener (OpenSSL): client certificate required + verified.
 pub const TlsServer = struct {
     ctx: *c.SSL_CTX,
     listen_fd: sys.fd_t,

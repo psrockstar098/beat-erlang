@@ -59,6 +59,7 @@ const Worker = struct {
     }
 };
 
+/// Work-stealing pool: owners pop LIFO, thieves steal from the front.
 pub const Scheduler = struct {
     allocator: std.mem.Allocator,
     workers: []Worker,

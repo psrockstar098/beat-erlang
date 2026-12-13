@@ -74,6 +74,7 @@ _EXPECT = {"ping": "any", "get": "value", "hget": "value", "set": "ok",
 
 
 class BeatV2Error(Exception):
+    """Structured v2 failure: branch on kind/code/execution_state, not message. maybe_committed means check before retrying a write."""
     def __init__(self, kind, message, code=None,
                  execution_state="NOT_EXECUTED", retryable=False,
                  details=None):
@@ -88,6 +89,7 @@ class BeatV2Error(Exception):
 
 
 class ServerErrorV2(BeatV2Error):
+    """Server ERROR frame; code/code_name/details carry the structured payload."""
     def __init__(self, code, execution_state, retryable, details, server_message):
         super().__init__("server",
                          f"beat v2: {ERR.get(code, code)}: {server_message}",
@@ -105,6 +107,7 @@ def _proto(msg):
 
 
 def to_bytes(v, what="value"):
+    """Coerce a value to wire bytes; raises BeatV2Error on unsupported/oversize input."""
     if v is None:
         raise _local(f"{what} is required")
     if isinstance(v, bytes):
@@ -126,6 +129,7 @@ def idempotency_key():
 # ------------------------------------------------------------------- codec
 def build_ext(durability=None, deadline_ms=None, idempotency_key=None,
               trace_id=None):
+    """Encode extension TLVs (durability/deadline/idempotency/trace); None when empty."""
     parts = []
     if durability is not None:
         if not isinstance(durability, int) or not 0 <= durability <= 3:
@@ -150,6 +154,7 @@ def build_ext(durability=None, deadline_ms=None, idempotency_key=None,
 
 
 def parse_ext(buf, off, ext_len):
+    """Decode an extension TLV block into a dict; malformed input raises BeatV2Error."""
     ext = {}
     p, end = off + 2, off + ext_len
     while p < end:
@@ -182,6 +187,7 @@ def parse_ext(buf, off, ext_len):
 
 def encode_frame(opcode, key=None, args=None, quiet=False, corr_id=None,
                  ext=None, batch=False):
+    """Encode one v2 frame. Codec helpers are public for tests/golden vectors; prefer ClientV2."""
     key = key or b""
     args = args or b""
     ext = ext or b""
@@ -197,6 +203,7 @@ def encode_frame(opcode, key=None, args=None, quiet=False, corr_id=None,
 
 
 class Frame:
+    """One decoded reply frame (type, flags, corr id, ext, body, consumed)."""
     __slots__ = ("type", "flags", "id", "ext", "body", "consumed")
 
     def __init__(self, typ, flags, cid, ext, body, consumed):
@@ -266,6 +273,7 @@ def _element(buf, p, end, decode):
 
 
 def parse_array_body(body, decode=False, prefix=0):
+    """Decode an ARRAY reply body to a list (bytes unless decode=True)."""
     if len(body) < prefix + 4:
         raise _proto("truncated ARRAY")
     count = struct.unpack_from("<I", body, prefix)[0]
@@ -281,6 +289,7 @@ def parse_array_body(body, decode=False, prefix=0):
 
 
 def parse_map_body(body, decode=False):
+    """Decode a MAP reply body to a dict (bytes unless decode=True)."""
     if len(body) < 4:
         raise _proto("truncated MAP")
     count = struct.unpack_from("<I", body, 0)[0]
@@ -306,6 +315,7 @@ def parse_map_body(body, decode=False):
 
 
 def parse_error_body(body, ext=None):
+    """Build ServerErrorV2 from an ERROR frame body (+ ext, for execution_state)."""
     if len(body) < 6:
         raise _proto("truncated ERROR body")
     code = struct.unpack_from("<H", body, 0)[0]
@@ -349,6 +359,7 @@ def parse_error_body(body, ext=None):
 
 
 def parse_push_body(body, decode=False):
+    """Decode a PUSH body: channel/pattern/seq/epoch/message (+ gap flag)."""
     p = 0
 
     def read_str():
@@ -381,6 +392,7 @@ def encode_hello_request(features_supported=ALL_FEATURES, features_required=0,
                          max_push_payload_recv=MAX_PUSH, client_id=None,
                          client_name=None, sdk_name="beat-py",
                          sdk_version="0.2.0"):
+    """Encode the HELLO negotiation request frame."""
     tlvs = []
     for typ, v, mx in ((0x01, client_name, 64), (0x02, sdk_name, 64),
                        (0x03, sdk_version, 32)):
@@ -397,6 +409,7 @@ def encode_hello_request(features_supported=ALL_FEATURES, features_required=0,
 
 
 def decode_hello_reply(body):
+    """Decode HELLO reply into negotiated limits/features dict."""
     if len(body) < 50:
         raise _proto("HELLO reply fixed part < 50 bytes")
     (proto, features, max_key, max_value, max_frame, max_batch,
@@ -450,6 +463,7 @@ def _u16len(b, what):
 
 
 def encode_op(d, lim):
+    """Encode one op descriptor against negotiated limits; validates before sending."""
     name, opts = d["name"], d.get("opts") or {}
     if name not in OP and name.upper() not in OP:
         raise _local(f"unknown op {name}", 2)
@@ -573,6 +587,7 @@ def encode_op(d, lim):
 
 
 def feature_gate(d, features):
+    """Raise before sending when an op needs a feature HELLO did not grant."""
     opts = d.get("opts") or {}
     need = []
     if opts.get("quiet"):
@@ -598,6 +613,7 @@ def feature_gate(d, features):
 
 
 def convert(expect, frame, decode):
+    """Convert a reply frame to the op's Python result; ERROR frames raise."""
     typ, body = frame.type, frame.body
     if expect == "ok":
         if typ != REPLY["OK"]:
@@ -2541,6 +2557,7 @@ class AsyncClientV2(_Base):
 
 
 class AsyncPoolV2:
+    """Asyncio bounded pool of AsyncClientV2, exclusive checkout; hot ops may round-robin."""
     def __init__(self, size=8, **kw):
         self.size, self._kw = size, kw
         self._clients = []
@@ -2630,6 +2647,7 @@ for _m in ("ping", "incrby", "decrby",
 
 
 def connect_v2(*a, **kw):
+    """Dial + HELLO one sync ClientV2. No silent v1 downgrade (see connect_auto)."""
     return ClientV2.connect(*a, **kw)
 
 

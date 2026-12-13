@@ -23,6 +23,10 @@ comptime {
     }
 }
 
+// NOTE: wrappers below intentionally carry no per-function docs —
+// each is the raw syscall of the same name; the contract that
+// matters (errno -> error set) is uniform and stated once here:
+// failures return the Zig error for the errno, never a sentinel.
 pub const fd_t = linux.fd_t;
 
 /// IPv4 socket address (sin_family, sin_port, sin_addr, sin_zero).

@@ -66,9 +66,25 @@ Tests: Zig unit 49 passed, 3 skipped; Erlang eunit 11/11; smoke suites
 `./zig-out/bin/beat-test smoke|multi|vm|all`, plus harness
 kill-test/failover.
 
-## Benchmarks — CI ramp, 2026-12-12
+## Client SDKs
 
-## Latest results — CI ramp, 2026-12-12
+Two SDKs under `sdk/`, same API shape, each with its own README,
+example, tests and bench results. Both include a BEAT Protocol
+v2.2.1 client (HELLO, BATCH/QUIET, PUSH, extension TLVs, structured
+errors) with opt-in v1 fallback:
+
+| SDK | Path |
+|---|---|
+| JS/TS | [`sdk/js`](sdk/js) |
+| Python | [`sdk/python`](sdk/python) |
+
+SDKs ship in waves: **JS/TS + Python now**; next PHP + Java, then
+Go + Ruby, then C# + Erlang/Elixir. The other SDKs were removed
+from the tree on 2026-12-13 and archived (code intact in git
+history); they return in that sequence. Design and shared
+semantics: [docs/sdk.md](docs/sdk.md).
+
+## Benchmarks — CI ramp, 2026-12-12 — CI ramp, 2026-12-12
 
 Run [48983438623](https://github.com/psrockstar098/beat-erlang/actions/runs/48983438623),
 bench `20261212-141230` (pass 2: SSO inline keys, store memory −40%,
@@ -166,7 +182,9 @@ registered buffers, not more rings.
 - Erlang still wins on process isolation at scale, preemptive
   fairness (raw Zig has none), and hot code upgrades.
 - Language bindings (C/C++/Rust) come after the library beats
-  Erlang. SDKs ship in waves: **JS/TS + Python now**; next PHP + Java, then Go + Ruby, then C# + Erlang/Elixir. The other SDKs were removed from the tree on 2026-12-13 and archived (code intact in git history); they return in that sequence.
+  Erlang. Client SDKs are JS/TS + Python only for now (return
+  sequence in Client SDKs above); Zig is server/library only —
+  no Zig or C client SDK.
 - Security: hard-tested both sides 2026-12-12. Before fixes Erlang
   was less safe (unauthenticated gossip + unsafe deserialization =
   remote atom exhaustion); criticals fixed both sides, now roughly

@@ -224,6 +224,8 @@ const PushMsg = struct {
     close_conn: bool = false,
 };
 
+/// Opt-in io_uring path: epoll-multi speed at ~11x memory in CI,
+/// so it stays behind --uring until buffers shrink.
 pub const UringServer = struct {
     allocator: std.mem.Allocator,
     store: *Store,

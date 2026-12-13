@@ -47,11 +47,14 @@ pub const IdleFn = *const fn (actor: *Actor) anyerror!void;
 /// (e.g. closing the connection socket).
 pub const CleanupFn = *const fn (actor: *Actor) void;
 
+/// Spawn-time knobs (mailbox capacity, name); copied at spawn.
 pub const SpawnOptions = struct {
     on_idle: ?IdleFn = null,
     cleanup: ?CleanupFn = null,
 };
 
+/// One actor: own thread, bounded mailbox, handler-owned state.
+/// `send` fails with error.MailboxFull instead of blocking.
 pub const Actor = struct {
     id: u64,
     name: []const u8,

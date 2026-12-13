@@ -25,7 +25,10 @@ await pool.do((client) => client.set("k", "v"));
 await pool.close();
 ```
 
-## API parity with Go
+## API at a glance
+
+Same patterns and `kind` strings as the Python SDK
+([`sdk/python`](../python)); design: [`docs/sdk.md`](../../docs/sdk.md).
 
 | Pattern | JS |
 |---|---|

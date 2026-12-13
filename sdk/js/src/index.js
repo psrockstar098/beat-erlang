@@ -1,7 +1,7 @@
 // BEAT JS/TS SDK for Node >= 18 and Bun. Zero dependencies.
-// Protocol + patterns: docs/sdk.md (in lockstep with sdk/go).
+// Protocol + patterns: docs/sdk.md (in lockstep with sdk/python).
 //
-// One connection per Client. Unlike Go, a JS Client IS safe for
+// One connection per Client. A JS Client IS safe for
 // concurrent use: calls queue FIFO on the connection and writes are
 // coalesced per microtask tick into one socket write (auto-pipeline),
 // replies are matched in order (server guarantees per-connection FIFO).
@@ -15,7 +15,7 @@ import net from "node:net";
 import tls from "node:tls";
 
 // ---------------------------------------------------------------- errors
-// Taxonomy in lockstep with Go ErrorKind strings.
+// Taxonomy in lockstep with the Python SDK's kind strings.
 export class BeatError extends Error {
   constructor(kind, message, cause) {
     super(message);

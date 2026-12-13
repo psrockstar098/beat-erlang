@@ -368,6 +368,8 @@ const V2ConnState = struct {
     }
 };
 
+/// Default serving path (epoll multi-reactor). io_uring is opt-in
+/// via --uring; see uring.zig for why it is not the default.
 pub const EpollServer = struct {
     allocator: std.mem.Allocator,
     store: *Store,
