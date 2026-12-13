@@ -95,3 +95,43 @@ BEAT_ADDR=127.0.0.1:5555 ruby -Ilib example/example.rb
   on the first operation rather than at connect (observed against
   the real server, same as Go/JS); the test asserts the no-cert
   client cannot run commands, not where the failure lands.
+
+## Protocol v2.2.1 (`Beat::V2`)
+
+Binary framing per the v2.2.1 spec: 8-byte header
+(`HAS_ID`/`HAS_EXT`/`QUIET`/`BATCH`/`PUSH`), HELLO negotiation
+(40-byte request / 50-byte reply, directional limits, feature
+intersection), extension TLVs (durability L0-L3, deadline,
+idempotency key, trace id), structured errors carrying
+`execution_state` (`NOT_EXECUTED` / `MAYBE_COMMITTED` /
+`EXECUTED_PARTIAL` / `EXECUTED_FAILED`). Mutations are never
+auto-retried. BATCH is an envelope with per-op results in place,
+**not** a transaction. AUTH is refused over plaintext by default.
+v1 fallback happens only when explicitly enabled, never silently
+and never with an auth token. No spec-v2.2.1 server exists on
+`origin/main` yet: tests/bench run against a spec-faithful mock
+plus v1-fallback mocks; real-server proof is pending the server.
+Repeated identical hot ops (get/set/incr/del/publish, pipeline and
+batch command lists) reuse prepared frames/wire and decode simple
+replies in place; anything else takes the generic spec path.
+
+```ruby
+require_relative "lib/beat/v2" # or require "beat/v2"
+
+c = Beat::V2.connect(addr: "127.0.0.1:5555", fallback_v1: true)
+c.set("greeting", "hello")
+v = c.get("greeting")
+results = c.batch do |b|
+  b.set("a", "1")
+  b.get("a")
+  b.incr("visits")
+end
+```
+
+Errors are `Beat::V2::Error` subclasses with code, execution
+state and retryable flag. `timeout:` is a socket timeout per read.
+
+Tests: `ruby -Ilib test/v2_test.rb` (golden vectors + mock; real
+server via `BEAT_V2_ADDR=host:port`). Bench vs raw (10 workloads,
+mock forked to its own process): `ruby -Ilib bench/bench_v2.rb
+10000` — see `bench/RESULTS-v2.md`.
