@@ -395,5 +395,99 @@ class LazyResultsTest(unittest.TestCase):
             srv.close()
 
 
+class Focus4Test(unittest.TestCase):
+    """Auto-batch / bulk / quiet-barrier / sendmsg-parts architecture."""
+
+    def test_bulk_quiet_barrier_sync(self):
+        srv, port = start_mock()
+        try:
+            c = ClientV2.connect(port=port, decode="utf8")
+            pairs = [(f"k{i}", f"v{i}") for i in range(50)]
+            self.assertEqual(c.set_many(pairs), 50)
+            self.assertEqual(c.get_many([k for k, _ in pairs]),
+                             [v for _, v in pairs])
+            self.assertEqual(c.get_many(["k0", "missing"]), ["v0", None])
+            # fresh bulk-built batch, values() bulk materialization
+            r = c.pipeline(BatchV2().gets([k for k, _ in pairs]))
+            self.assertEqual(r.values(), [v for _, v in pairs])
+            # quiet writes + barrier ack proves they landed
+            c.write_pipeline(BatchV2().sets(
+                [(f"q{i}", f"w{i}") for i in range(20)], quiet=True))
+            self.assertEqual(c.get_many([f"q{i}" for i in range(20)]),
+                             [f"w{i}" for i in range(20)])
+            c.set_quiet("qk", "qv")
+            c.ping()
+            self.assertEqual(c.get("qk"), "qv")
+            # large value rides sendmsg parts, round-trips intact
+            big = b"x" * 100000
+            c.write_pipeline(BatchV2().set("big", big, quiet=True))
+            self.assertEqual(c.get("big"), big.decode())
+            c.set_many([("big2", big)])
+            self.assertEqual(len(c.get("big2")), 100000)
+            # incrs bulk builder + quiet
+            c.write_pipeline(BatchV2().incrs(["ctr"] * 10, quiet=True))
+            self.assertEqual(c.incr("ctr"), 11)
+            # poll_many drains a burst in one call
+            sub = c.subscribe("burst")
+            pub = BatchV2()
+            for i in range(30):
+                pub.publish("burst", f"m{i}", quiet=True)
+            c.write_pipeline(pub)
+            got = []
+            while len(got) < 30:
+                got.extend(sub.poll_many(30, timeout=5))
+            self.assertEqual([m["message"] for m in got],
+                             [f"m{i}" for i in range(30)])
+            sub.close()
+            c.close()
+        finally:
+            srv.close()
+
+    def test_bulk_quiet_barrier_async(self):
+        srv, port = start_mock()
+        try:
+            async def run():
+                c = await AsyncClientV2.connect(port=port, decode="utf8")
+                pairs = [(f"ak{i}", f"av{i}") for i in range(50)]
+                self.assertEqual(await c.set_many(pairs), 50)
+                self.assertEqual(await c.get_many([k for k, _ in pairs]),
+                                 [v for _, v in pairs])
+                await c.write_pipeline(BatchV2().sets(
+                    [(f"aq{i}", "w") for i in range(20)], quiet=True))
+                self.assertEqual(
+                    await c.get_many([f"aq{i}" for i in range(20)]),
+                    ["w"] * 20)
+                await c.set_quiet("aqk", "aqv")
+                await c.ping()
+                self.assertEqual(await c.get("aqk"), "aqv")
+                # mixed quiet + acked pipeline with barrier
+                r = await c.pipeline(
+                    BatchV2().set("m1", "1", quiet=True).get("m1"),
+                    barrier=True)
+                self.assertEqual(r.values(), [None, "1"])
+                sub = await c.subscribe("aburst")
+                pub = BatchV2()
+                for i in range(20):
+                    pub.publish("aburst", f"m{i}", quiet=True)
+                await c.write_pipeline(pub)
+                got = []
+                while len(got) < 20:
+                    got.extend(await sub.recv_many(20, timeout=5))
+                self.assertEqual(len(got), 20)
+                await sub.close()
+                pool = await AsyncPoolV2.create(size=4, port=port,
+                                                decode="utf8")
+                self.assertEqual(await pool.set_many(pairs), 50)
+                self.assertEqual(
+                    await pool.get_many([k for k, _ in pairs]),
+                    [v for _, v in pairs])
+                await pool.close()
+                await c.close()
+
+            asyncio.run(run())
+        finally:
+            srv.close()
+
+
 if __name__ == "__main__":
     unittest.main()
