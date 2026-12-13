@@ -7,6 +7,10 @@
     ".": {
       "default": "./src/index.js",
       "types": "./src/index.d.ts"
+    },
+    "./v2": {
+      "types": "./src/v2.d.ts",
+      "default": "./src/v2.js"
     }
   },
   "license": "MIT",
@@ -17,7 +21,9 @@
     "example": "node example/example.mjs",
     "test": "node --test test/sdk.test.mjs",
     "ramp": "node bench/ramp.mjs",
-    "typecheck": "tsc --noEmit --strict --target es2022 --module nodenext --moduleResolution nodenext test/types.ts"
+    "typecheck": "tsc --noEmit --strict --target es2022 --module nodenext --moduleResolution nodenext test/types.ts",
+    "test:v2": "node --test test/v2.test.mjs",
+    "bench:v2": "node bench/bench-v2.mjs"
   },
   "type": "module",
   "types": "./src/index.d.ts",

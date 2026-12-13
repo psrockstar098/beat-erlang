@@ -170,3 +170,36 @@ npx -p typescript tsc --noEmit --strict --target es2022 \
 
 New-command and pub/sub tests skip themselves against a real server
 that replies `-ERR` for them.
+
+## Protocol v2.2.1 (`beat-js/v2`)
+
+Binary framing per the v2.2.1 spec (8-byte header, HELLO negotiation with
+directional limits, BATCH envelope, QUIET, PUSH with per-channel seq/epoch,
+extension TLVs for durability L0–L3 / deadline / idempotency, structured
+errors). Zero dependencies, Node ≥ 18 and Bun, TS types in `src/v2.d.ts`.
+The v1 client above is unchanged; `connectAuto` falls back to it only with
+`allowV1Fallback: true` (never silently with an auth token).
+
+```js
+import { ClientV2, connectV2, connectAuto, PoolV2, BatchV2 } from "beat-js/v2";
+
+const c = await connectV2({ addr: "127.0.0.1:5555", decode: "utf8" });
+await c.set("greeting", "hello");            // binary-safe, up to 1MiB
+const v = await c.get("greeting");           // "hello" | null (Buffer by default)
+await c.set("k", "v", { durability: 3 });    // L3 WAL_FSYNCED ack
+await c.incrBy("visits", 1, { idempotencyKey: ClientV2.idempotencyKey() });
+const results = await c.batch(new BatchV2().get("greeting").incr("visits"));
+const sub = await c.subscribe("news", (m) => console.log(m.seq, m.message));
+```
+
+Errors are `BeatV2Error`/`ServerErrorV2` with `code`, `codeName`,
+`executionState` (`NOT_EXECUTED` / `MAYBE_COMMITTED` / `EXECUTED_PARTIAL` /
+`EXECUTED_FAILED`), `maybeCommitted`, `retryable`, `details`. Mutations are
+never auto-retried; reconnect redials + HELLO + resubscribes only. BATCH is
+an envelope with one WAL barrier, **not** a transaction. AUTH is refused
+over plaintext unless `allowInsecureAuth` (loopback dev); mTLS via
+`tls: {ca, cert, key, servername}`.
+
+Tests: `npm run test:v2` (golden vectors + mock). Real server:
+`BEAT_ADDR=127.0.0.1:5555 node test/real-v2.mjs`. Bench vs raw:
+`npm run bench:v2` (see `bench/RESULTS-v2.md`).
