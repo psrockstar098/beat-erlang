@@ -503,8 +503,6 @@ module Beat
         define_method(m) { |*a, **o| add(m, *a, **o) }
       end
 
-      private
-
       def append(frame, quiet, cursor)
         @wire << frame
         if quiet || cursor
@@ -522,6 +520,8 @@ module Beat
       %i[hello quit subscribe psubscribe unsubscribe batch].each do |m|
         define_method(m) { |*_a, **_o| raise InvalidError, "#{m} illegal inside BATCH [9A]" }
       end
+
+      private :append
     end
 
     class Client
