@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net8.0;netstandard2.1</TargetFrameworks>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <AssemblyName>Beat</AssemblyName>
+    <RootNamespace>Beat</RootNamespace>
+    <PackageId>Beat</PackageId>
+    <Version>0.1.0</Version>
+    <Description>Zero-dependency C#/.NET client for the Beat protocol: pooling, pipelining, mTLS, reconnect with backoff.</Description>
+    <!-- Zero package dependencies: BCL only (TcpClient/Socket + SslStream). -->
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="src/**/*.cs" />
+  </ItemGroup>
+</Project>
