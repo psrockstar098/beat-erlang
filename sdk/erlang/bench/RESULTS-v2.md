@@ -108,3 +108,59 @@ raw v2 pubsub 7700 ops/s  p50 93us p99 831us  cpu 507ms mem 17MB errors 0
   -> WIN 1.03x raw
 WINS 5/10
 ```
+
+
+## Real-server rerun — 2026-12-13 pool/seq/batch pass (beat-zig v2.2.1, 1da91d4)
+
+Server = clean-tree 1da91d4 binary (this clone's zig build blocked by
+a zwasm hash mismatch in build.zig.zon, outside sdk/** ownership),
+4 epoll workers, loopback 127.0.0.1:16556, WAL on. Sequential,
+median of reps, sides alternating. VM load 5-7 during these runs
+(baseline 2.5-4); same-run SDK-vs-raw only. Ruby/Erlang toolchains
+restored from Ubuntu debs extracted under ~/.local after VM reboot
+wiped the apt installs.
+
+**Honest result: 4 wins in the 9 workloads completed before the
+110s bench timeout cut pubsub (baseline 5/10; pool 0.64x -> 0.58x
+this run, 0.65x in the run before; batch100 1.30x, pipe10 1.30x) —
+10/10 NOT achieved.** A prior full run this pass scored 2/10 at
+load 6.3. Pool cpu remains ~2.5x raw: attach/detach + pool-process
+handoff per op vs raw's bare queue process.
+Command: `BEAT_V2_ADDR=127.0.0.1:16556 BENCH_OPS=10000 make bench-v2`.
+
+```
+BEAT v2 Erlang bench, 10000 ops/workload, value 16B, server=127.0.0.1:16556, 3 reps alternating, median
+sdk seqGET 4847 ops/s  p50 57us p99 10073us  cpu 263ms mem 16MB errors 0
+raw v2 seqGET 5563 ops/s  p50 57us p99 1722us  cpu 207ms mem 16MB errors 0
+  -> LOSS 0.87x raw
+sdk seqSET 4300 ops/s  p50 75us p99 856us  cpu 381ms mem 17MB errors 0
+raw v2 seqSET 4136 ops/s  p50 69us p99 10488us  cpu 369ms mem 16MB errors 0
+  -> WIN 1.04x raw
+sdk seqINCR 3845 ops/s  p50 79us p99 10525us  cpu 267ms mem 17MB errors 0
+raw v2 seqINCR 4384 ops/s  p50 71us p99 1654us  cpu 339ms mem 17MB errors 0
+  -> LOSS 0.88x raw
+sdk mixed 4132 ops/s  p50 70us p99 9225us  cpu 342ms mem 17MB errors 0
+raw v2 mixed 4192 ops/s  p50 64us p99 8356us  cpu 210ms mem 17MB errors 0
+  -> LOSS 0.99x raw
+sdk pipe10 32378 ops/s  p50 10us p99 1005us  cpu 57ms mem 17MB errors 0
+raw v2 pipe10 24846 ops/s  p50 12us p99 1218us  cpu 34ms mem 16MB errors 0
+  -> WIN 1.30x raw
+sdk pipe100 132167 ops/s  p50 4us p99 85us  cpu 22ms mem 16MB errors 0
+raw v2 pipe100 138748 ops/s  p50 3us p99 110us  cpu 20ms mem 16MB errors 0
+  -> LOSS 0.95x raw
+sdk batch100 158180 ops/s  p50 3us p99 74us  cpu 13ms mem 16MB errors 0
+raw v2 batch100 122018 ops/s  p50 3us p99 115us  cpu 21ms mem 16MB errors 0
+  -> WIN 1.30x raw
+sdk concurrent 4684 ops/s  p50 0us p99 0us  cpu 416ms mem 18MB errors 0
+raw v2 concurrent 4454 ops/s  p50 0us p99 0us  cpu 434ms mem 16MB errors 0
+  -> WIN 1.05x raw
+sdk pool 3783 ops/s  p50 0us p99 0us  cpu 973ms mem 19MB errors 0
+raw v2 pool 6493 ops/s  p50 0us p99 0us  cpu 371ms mem 16MB errors 0
+  -> LOSS 0.58x raw
+=INFO REPORT==== 13-Dec-2026::17:46:32.425152 ===
+SIGTERM received - shutting down
+
+make: *** wait: No child processes.  Stop.
+make: *** Waiting for unfinished jobs....
+make: *** wait: No child processes.  Stop.
+```
