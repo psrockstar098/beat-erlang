@@ -439,31 +439,83 @@ module Beat
     # [9A]. Results align with non-quiet sub-ops; per-op errors are
     # returned in place as ServerError values, never hidden.
     class Batch
-      attr_reader :ops
+      # Sub-op frames append straight into one wire buffer (no
+      # per-op tuple array, no map/join at send time). Per-op
+      # [quiet, cursor] meta is only materialized once an op needs
+      # it; the common all-plain batch tracks just two counters.
+      attr_reader :wire, :count, :expected_count
 
       def initialize(client)
         @client = client
-        @ops = [] # [name, wire_bytes, quiet, cursor]
+        @wire = +"".b
+        @count = 0
+        @expected_count = 0 # non-quiet sub-ops
+        @meta = nil # [[quiet, cursor], ...] once needed
       end
+
+      def empty? = @count.zero?
+
+      # nil when every sub-op is plain (non-quiet, no cursor reply).
+      def meta = @meta
 
       def add(name, *args, **opts)
         if opts.empty? && %i[get del incr].include?(name)
-          @ops << [name, @client.send(:hot_frame, name, args[0].to_s.b), false, false]
+          append(@client.send(:hot_frame, name, args[0].to_s.b), false, false)
         elsif opts.empty? && name == :set
-          key = args[0].to_s.b
-          val = args[1].to_s.b
-          @ops << [name, @client.send(:hot_set_frame, key, val), false, false]
+          append(@client.send(:hot_set_frame, args[0].to_s.b, args[1].to_s.b),
+                 false, false)
         else
           wire, cursor = @client.send(:build_op, name, args, opts, in_batch: true)
-          @ops << [name, wire, !!opts[:quiet], cursor]
+          append(wire, !!opts[:quiet], cursor)
         end
         self
       end
 
-      %i[ping get set del incr incrby decrby setctr addset delset hasset card
+      # Explicit hot verbs: no define_method splat layer on the
+      # plain path; opts (quiet/id/...) route through add().
+      def get(key, **opts)
+        return add(:get, key, **opts) unless opts.empty?
+
+        append(@client.send(:hot_frame, :get, key.to_s.b), false, false)
+      end
+
+      def del(key, **opts)
+        return add(:del, key, **opts) unless opts.empty?
+
+        append(@client.send(:hot_frame, :del, key.to_s.b), false, false)
+      end
+
+      def incr(key, **opts)
+        return add(:incr, key, **opts) unless opts.empty?
+
+        append(@client.send(:hot_frame, :incr, key.to_s.b), false, false)
+      end
+
+      def set(key, value, **opts)
+        return add(:set, key, value, **opts) unless opts.empty?
+
+        append(@client.send(:hot_set_frame, key.to_s.b, value.to_s.b), false, false)
+      end
+
+      %i[ping incrby decrby setctr addset delset hasset card
          members expire ttl setex addsetex publish channels stats hset hget
          hdel hgetall hlen hincrby scan mget mset].each do |m|
         define_method(m) { |*a, **o| add(m, *a, **o) }
+      end
+
+      private
+
+      def append(frame, quiet, cursor)
+        @wire << frame
+        if quiet || cursor
+          @meta ||= Array.new(@count) { [false, false] }
+          @meta << [quiet, cursor]
+        elsif @meta
+          @meta << [false, false]
+        end
+        @count += 1
+        @expected_count += 1 unless quiet
+        self
       end
 
       # Connection-state ops are illegal inside BATCH [9A].
@@ -669,19 +721,20 @@ module Beat
 
         b = Batch.new(self)
         yield b
-        return [] if b.ops.empty?
-        if @hello && b.ops.size > @hello.max_batch_ops
-          raise InvalidError, "batch #{b.ops.size} > max_batch_ops #{@hello.max_batch_ops}"
+        return [] if b.empty?
+        if @hello && b.count > @hello.max_batch_ops
+          raise InvalidError, "batch #{b.count} > max_batch_ops #{@hello.max_batch_ops}"
         end
 
         ext = Codec.ext_block(durability: durability, deadline_ms: deadline_ms)
-        wire = Codec.frame(OP[:batch], "".b, b.ops.map { |o| o[1] }.join, ext: ext)
+        wire = Codec.frame(OP[:batch], "".b, b.wire, ext: ext)
         write_all(wire, mutation: true)
-        expected = b.ops.reject { |o| o[2] }
-        if expected.none? { |o| o[3] }
-          results = read_batch_fast(expected.size)
+        meta = b.meta
+        if meta.nil? || meta.none? { |quiet, cursor| !quiet && cursor }
+          results = read_batch_fast(b.expected_count)
           return results if results
         end
+        expected = meta.reject { |quiet, _cursor| quiet }
         slots = []
         loop do
           fr = read_frame(monotonic + @timeout, flushed: true)
@@ -699,7 +752,7 @@ module Beat
         end
 
         slots.each_with_index.map do |fr, i|
-          Codec.decode_reply(fr, cursor: expected[i][3], raise_error: false)
+          Codec.decode_reply(fr, cursor: expected[i][1], raise_error: false)
         end
       end
 
@@ -1361,6 +1414,7 @@ module Beat
         @created = 0
         @mutex = Mutex.new
         @cond = ConditionVariable.new
+        @waiters = 0
         @closed = false
       end
 
@@ -1373,8 +1427,36 @@ module Beat
         end
       end
 
+      # Direct ops: checkout + op + checkin, no block layer.
+      def get(key, **opts)
+        c = checkout
+        begin
+          c.get(key, **opts)
+        ensure
+          c.closed? ? discard(c) : checkin(c)
+        end
+      end
+
+      def set(key, value, **opts)
+        c = checkout
+        begin
+          c.set(key, value, **opts)
+        ensure
+          c.closed? ? discard(c) : checkin(c)
+        end
+      end
+
+      def incr(key, **opts)
+        c = checkout
+        begin
+          c.incr(key, **opts)
+        ensure
+          c.closed? ? discard(c) : checkin(c)
+        end
+      end
+
       def checkout
-        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + @acquire_timeout
+        deadline = nil # only computed once we actually have to wait
         @mutex.synchronize do
           loop do
             raise ClosedError, "pool closed" if @closed
@@ -1383,16 +1465,26 @@ module Beat
               @created += 1
               break
             end
+            deadline ||= Process.clock_gettime(Process::CLOCK_MONOTONIC) +
+                         @acquire_timeout
             remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
             raise TimeoutError, "pool acquire timeout" if remaining <= 0
 
-            @cond.wait(@mutex, remaining)
+            @waiters += 1
+            begin
+              @cond.wait(@mutex, remaining)
+            ensure
+              @waiters -= 1
+            end
           end
         end
         begin
           Client.connect(**@opts)
         rescue StandardError
-          @mutex.synchronize { @created -= 1; @cond.signal }
+          @mutex.synchronize do
+            @created -= 1
+            @cond.signal if @waiters.positive?
+          end
           raise
         end
       end
@@ -1405,7 +1497,7 @@ module Beat
           else
             @idle << c
           end
-          @cond.signal
+          @cond.signal if @waiters.positive?
         end
       end
 
@@ -1423,7 +1515,10 @@ module Beat
 
       def discard(c)
         c.close
-        @mutex.synchronize { @created -= 1; @cond.signal }
+        @mutex.synchronize do
+          @created -= 1
+          @cond.signal if @waiters.positive?
+        end
       end
     end
   end

@@ -421,7 +421,7 @@ wins += pair("pool", OPS,
                threads = 32.times.map do
                  Thread.new do
                    per.times do |i|
-                     pool.with { |c| i.even? ? c.get("bench:k") : c.set("bench:k", VAL) }
+                     i.even? ? pool.get("bench:k") : pool.set("bench:k", VAL)
                    end
                  end
                end
