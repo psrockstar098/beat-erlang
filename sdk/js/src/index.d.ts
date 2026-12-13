@@ -5,7 +5,8 @@ export type ErrorKind =
   | "protocol" | "pool_exhausted" | "tls" | "canceled" | "unknown";
 
 export class BeatError extends Error {
-  kind: Exclude<ErrorKind, "ok" | "unknown">;
+  readonly name: "BeatError" | "ServerError";
+  readonly kind: Exclude<ErrorKind, "ok" | "unknown">;
   cause?: unknown;
   constructor(kind: BeatError["kind"], message: string, cause?: unknown);
 }
@@ -15,7 +16,7 @@ export class ServerError extends BeatError {
 }
 export function kind(e: unknown): ErrorKind;
 export function dialRetryable(e: unknown): boolean;
-export function validToken(t: string | number): boolean;
+export function validToken(t: string | number, max?: number): boolean;
 
 export interface ConnectOptions {
   addr?: string; // "host:port"
@@ -24,6 +25,7 @@ export interface ConnectOptions {
   timeoutMs?: number; // connect + per-op deadline; 0 = none (default)
   tls?: TLSSocketOptions | null; // mTLS: {ca, cert, key, servername, rejectUnauthorized}
   signal?: AbortSignal | null;
+  localAddress?: string; // source IP to bind (ephemeral-port spread at many conns)
 }
 export interface OpOptions { signal?: AbortSignal; timeoutMs?: number }
 export interface Backoff {
@@ -37,7 +39,7 @@ export interface Cmd { name: string; args: string[] }
 export function cmd(name: string, ...args: Array<string | number>): Cmd;
 export function pingCmd(): Cmd;
 export function getCmd(key: string): Cmd;
-export function setCmd(key: string, value: string): Cmd;
+export function setCmd(key: string, value: string | number): Cmd;
 export function delCmd(key: string): Cmd;
 export function incrCmd(key: string): Cmd;
 export function addSetCmd(key: string, member: string): Cmd;
@@ -57,9 +59,10 @@ export type PipelineResult =
 
 export class Batch {
   cmds: Cmd[];
+  readonly version: number; // bumps on add/reset; pipelineBatch cache key
   readonly length: number;
   add(c: Cmd): this;
-  ping(): this; get(key: string): this; set(key: string, value: string): this;
+  ping(): this; get(key: string): this; set(key: string, value: string | number): this;
   del(key: string): this; incr(key: string): this;
   addSet(key: string, member: string): this; hasSet(key: string, member: string): this;
   delSet(key: string, member: string): this; expire(key: string, seconds: number): this;
@@ -71,6 +74,7 @@ export class Batch {
 }
 
 export class Client {
+  private constructor();
   readonly closed: boolean;
   readonly addr: string;
   static connect(opts?: ConnectOptions | string): Promise<Client>;
@@ -82,7 +86,7 @@ export class Client {
   pipelineBatch(batch: Batch, opts?: OpOptions): Promise<PipelineResult[]>;
   ping(opts?: OpOptions): Promise<void>;
   get(key: string, opts?: OpOptions): Promise<string | null>;
-  set(key: string, value: string, opts?: OpOptions): Promise<void>;
+  set(key: string, value: string | number, opts?: OpOptions): Promise<void>;
   del(key: string, opts?: OpOptions): Promise<boolean>;
   incr(key: string, opts?: OpOptions): Promise<number>;
   addSet(key: string, member: string, opts?: OpOptions): Promise<void>;
@@ -115,7 +119,8 @@ export class Pool {
   close(): Promise<void>;
 }
 
-export interface Subscription extends AsyncIterable<{ channel: string; message: string }> {
+export interface PubSubMessage { channel: string; message: string }
+export interface Subscription extends AsyncIterable<PubSubMessage> {
   readonly closed: boolean;
   close(): Promise<void>;
 }

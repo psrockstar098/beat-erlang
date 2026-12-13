@@ -6,7 +6,7 @@
 // SDK shapes use its public API only. Same op counts both sides,
 // interleaved rounds, median reported. Correctness checked in-loop.
 import net from "node:net";
-import { connect, Pool, setCmd, getCmd, incrCmd } from "../src/index.js";
+import { connect, Pool, Batch, setCmd, getCmd, incrCmd } from "../src/index.js";
 import { startMock } from "../test/mock-server.mjs";
 
 const useMock = process.argv.includes("--mock") || !process.env.BEAT_ADDR;
@@ -55,11 +55,16 @@ class Raw {
 const now = () => performance.now();
 async function timed(label, ops, fn) {
   const m0 = process.memoryUsage();
+  const cpu0 = process.cpuUsage();
   const t0 = now();
-  await fn();
+  let errors = 0;
+  try { await fn(); } catch (e) { errors++; throw e; }
   const ms = now() - t0;
+  const cpu = process.cpuUsage(cpu0);
   const m1 = process.memoryUsage();
-  return { label, ops, ms, opsPerSec: Math.round(ops / (ms / 1000)),
+  return { label, ops, ms, errors, opsPerSec: Math.round(ops / (ms / 1000)),
+           cpuMs: +((cpu.user + cpu.system) / 1000).toFixed(1),
+           cpuPctOfWall: +(((cpu.user + cpu.system) / 1000 / ms) * 100).toFixed(1),
            rssDeltaMB: +((m1.rss - m0.rss) / 1048576).toFixed(2),
            heapDeltaMB: +((m1.heapUsed - m0.heapUsed) / 1048576).toFixed(2) };
 }
@@ -78,8 +83,10 @@ async function rounds(label, ops, sdkFn, rawFn, n = 3) {
   const ratio = (s.opsPerSec / w.opsPerSec).toFixed(2);
   console.log(
     `${label.padEnd(38)} SDK ${String(s.opsPerSec).padStart(9)} ops/s | raw ${String(w.opsPerSec).padStart(9)} ops/s | SDK/raw ${ratio}x` +
-    ` | rssDelta SDK ${s.rssDeltaMB}MB raw ${w.rssDeltaMB}MB (median round, GC-noisy)`);
+    ` | cpu%wall SDK ${s.cpuPctOfWall} raw ${w.cpuPctOfWall} | rssDelta SDK ${s.rssDeltaMB}MB raw ${w.rssDeltaMB}MB | errors SDK ${s.errors} raw ${w.errors} (median round, GC-noisy)`);
   return { label, sdk: s.opsPerSec, raw: w.opsPerSec, ratio: Number(ratio),
+           sdkCpuPctOfWall: s.cpuPctOfWall, rawCpuPctOfWall: w.cpuPctOfWall,
+           sdkErrors: s.errors, rawErrors: w.errors,
            sdkRssDeltaMB: s.rssDeltaMB, rawRssDeltaMB: w.rssDeltaMB,
            sdkHeapDeltaMB: s.heapDeltaMB, rawHeapDeltaMB: w.heapDeltaMB };
 }
@@ -139,6 +146,15 @@ for (const depth of [10, 100]) {
   const r = await Raw.open();
   results.push(await rounds(`pipeline ${depth} mixed`, OPS,
     async () => { for (let i = 0; i < BATCHES; i++) await c.pipeline(cmds); },
+    async () => { for (let i = 0; i < BATCHES; i++) await r.pipeline(payload, depth); }));
+  const batch = new Batch();
+  for (let i = 0; i < depth; i++) {
+    if (i % 3 === 0) batch.set(K, "value123");
+    else if (i % 3 === 1) batch.get(K);
+    else batch.incr(N);
+  }
+  results.push(await rounds(`pipelineBatch ${depth} mixed`, OPS,
+    async () => { for (let i = 0; i < BATCHES; i++) await c.pipelineBatch(batch); },
     async () => { for (let i = 0; i < BATCHES; i++) await r.pipeline(payload, depth); }));
   await c.close(); r.close();
 }

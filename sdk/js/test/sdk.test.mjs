@@ -263,3 +263,63 @@ test("mTLS options reach tls.connect (bad CA fails as tls/io, never hangs)", asy
       (e) => ["tls", "io", "timeout"].includes(kind(e)));
   } else t.skip("set BEAT_TLS_ADDR/CA/CERT/KEY for mTLS test");
 });
+
+test("fast paths: bulk pipeline arrays/errors, ordering vs queued ops, batch version", async () => {
+  const c = await connect(opts);
+  const s = uniq("bs"), k = uniq("bk"), n = uniq("bn");
+  await c.addSet(s, "a"); await c.addSet(s, "b");
+  // Bulk pipeline (idle conn): array reply, server error, int, value.
+  const r = await c.pipeline([
+    { name: "MEMBERS", args: [s] },
+    cmd("NOSUCHCMD"),
+    incrCmd(n),
+    setCmd(k, "v1"),
+    getCmd(k),
+  ]);
+  assert.deepEqual([...r[0].value].sort(), ["a", "b"]);
+  assert.equal(r[1].ok, false);
+  assert.equal(kind(r[1].error), "server");
+  assert.equal(r[2].value, 1);
+  assert.equal(r[4].value, "v1");
+  await c.ping(); // still in sync after bulk + -ERR
+  // Same Batch object reused across mutations (version cache).
+  const b = new Batch().set(k, "v2").get(k);
+  assert.equal((await c.pipelineBatch(b))[1].value, "v2");
+  assert.equal((await c.pipelineBatch(b))[1].value, "v2"); // cache hit
+  b.add(getCmd(k));
+  const r3 = await c.pipelineBatch(b);
+  assert.equal(r3.length, 3);
+  assert.equal(r3[2].value, "v2");
+  b.reset().set(k, "v3").get(k);
+  assert.equal((await c.pipelineBatch(b))[1].value, "v3");
+  // Ordering: single op, then pipeline, then queued op — FIFO replies.
+  const p1 = c.incr(n); // single fast path (n=1 -> 2)
+  const p2 = c.pipeline([incrCmd(n), incrCmd(n)]); // queued behind single
+  const p3 = c.incr(n); // queued behind pipeline
+  assert.equal(await p1, 2);
+  assert.deepEqual((await p2).map((x) => x.value), [3, 4]);
+  assert.equal(await p3, 5);
+  // Concurrent burst still coalesces and stays ordered.
+  const totals = await Promise.all(Array.from({ length: 100 }, () => c.incr(n)));
+  assert.deepEqual([...totals].sort((a, b2) => a - b2), Array.from({ length: 100 }, (_, i) => i + 6));
+  await c.close();
+});
+
+test("fast paths: single + bulk deadline timeouts kill connection (mock only)", async (t) => {
+  if (REAL) return t.skip("mock-only");
+  const slow = await startMock({ delayMs: 300 });
+  const c1 = await connect({ host: "127.0.0.1", port: slow.port, timeoutMs: 50 });
+  await assert.rejects(c1.get("k"), (e) => kind(e) === "timeout"); // single path
+  assert.equal(c1.closed, true);
+  await c1.close();
+  const c2 = await connect({ host: "127.0.0.1", port: slow.port, timeoutMs: 50 });
+  await assert.rejects(c2.pipeline([getCmd("k"), getCmd("k")]), (e) => kind(e) === "timeout"); // bulk path
+  assert.equal(c2.closed, true);
+  await c2.close(); await slow.close();
+});
+
+test("localAddress source bind connects", async () => {
+  const c = await connect({ ...opts, localAddress: "127.0.0.1" });
+  await c.ping();
+  await c.close();
+});

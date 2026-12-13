@@ -1,1 +1,25 @@
-{"description":"BEAT client SDK for Node and Bun: pooling, pipelining, reconnect, mTLS, pub/sub. Zero dependencies.","engines":{"node":">=18"},"exports":{".":{"default":"./src/index.js","types":"./src/index.d.ts"}},"license":"MIT","main":"./src/index.js","name":"beat-js","scripts":{"bench":"node bench/bench.mjs","example":"node example/example.mjs","test":"node --test test/sdk.test.mjs"},"type":"module","types":"./src/index.d.ts","version":"0.1.0"}
+{
+  "description": "BEAT client SDK for Node and Bun: pooling, pipelining, reconnect, mTLS, pub/sub. Zero dependencies.",
+  "engines": {
+    "node": ">=18"
+  },
+  "exports": {
+    ".": {
+      "default": "./src/index.js",
+      "types": "./src/index.d.ts"
+    }
+  },
+  "license": "MIT",
+  "main": "./src/index.js",
+  "name": "beat-js",
+  "scripts": {
+    "bench": "node bench/bench.mjs",
+    "example": "node example/example.mjs",
+    "test": "node --test test/sdk.test.mjs",
+    "ramp": "node bench/ramp.mjs",
+    "typecheck": "tsc --noEmit --strict --target es2022 --module nodenext --moduleResolution nodenext test/types.ts"
+  },
+  "type": "module",
+  "types": "./src/index.d.ts",
+  "version": "0.1.0"
+}

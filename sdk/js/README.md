@@ -29,7 +29,7 @@ await pool.close();
 
 | Pattern | JS |
 |---|---|
-| Connect | `connect({addr \| host, port, timeoutMs, tls, signal})` |
+| Connect | `connect({addr \| host, port, timeoutMs, tls, signal, localAddress})` |
 | Ops | `ping/get/set/del/incr/addSet/hasSet` (Promise; `get` → `string\|null`) |
 | Pool | `Pool.create({size, prewarm, pingOnAcquire})`, `pool.do(fn)`, `acquire/release`, `tryAcquire` → `pool_exhausted` |
 | Reconnect | `connectWithBackoff(opts, defaultBackoff())`, `client.reconnect(backoff)` — dial-only, never replays writes |
@@ -68,11 +68,32 @@ await sub.close();
 ## Performance shape
 
 Prepared-line cache (repeated commands skip validation/building),
-write coalescing for concurrent calls, single-scan reply parser,
-`setNoDelay`. Benchmark vs a competent hand-written raw `net` client
-(prebuilt lines, FIFO queue): `node bench/bench.mjs` with
-`BEAT_ADDR` set for a real server, or `--mock` for client-overhead
-numbers against the test mock (not a server ceiling).
+write coalescing for concurrent calls, in-place reply parser (no
+line slice, manual integer parse), `setNoDelay`. Two fast paths on
+an idle connection: a sequential op is one entry + one write (no
+queue/outbox machinery), and a pipeline is one bulk collector that
+parses replies straight into the results array (no per-command
+entry/closure/promise). A reused `Batch` skips even the payload
+compare (`batch.version` bumps on `add`/`reset`; mutating
+`batch.cmds` directly bypasses it — don't). Ops queued behind an
+in-flight single/pipeline, and ops with an abort `signal`, take the
+general FIFO path with identical semantics.
+
+Benchmark vs a competent hand-written raw `net` client (prebuilt
+lines, FIFO queue) — ops/s, CPU, memory, errors per shape:
+`node bench/bench.mjs` with `BEAT_ADDR` set for a real server, or
+`--mock` for client-overhead numbers against the test mock (not a
+server ceiling). Results: `bench/RESULTS-real.md`.
+
+Connection ramp (10k/20k/30k/50k, SDK vs raw, ops/CPU/memory/errors
+per level): `BEAT_ADDR=127.0.0.1:5555 node bench/ramp.mjs`.
+Connections shard across worker processes (≤2500 each, under a 4096
+fd limit) with source addresses rotating over `127.0.0.1..8`. The
+server needs matching headroom — a raised `ulimit -n`, or several
+instances on loopback aliases passed as
+`BEAT_ADDRS=127.0.0.1:5555,127.0.0.2:5555,...`. A level counts as
+held only with every connection up and zero errors; otherwise the
+ramp reports the cap and the errors that stopped it.
 
 ## Test
 
@@ -82,6 +103,8 @@ BEAT_ADDR=127.0.0.1:5555 node --test test/sdk.test.mjs   # real server
 BEAT_TLS_ADDR=... BEAT_TLS_CA=... BEAT_TLS_CERT=... BEAT_TLS_KEY=... \
   node --test test/sdk.test.mjs                     # + mTLS
 bun test test/sdk.test.mjs                          # Bun
+npx -p typescript tsc --noEmit --strict --target es2022 \
+  --module nodenext --moduleResolution nodenext test/types.ts  # TS types
 ```
 
 New-command and pub/sub tests skip themselves against a real server
