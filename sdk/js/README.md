@@ -67,8 +67,11 @@ await sub.close();
 
 ## Performance shape
 
-Prepared-line cache (repeated commands skip validation/building),
-write coalescing for concurrent calls, replies parsed in place by
+Prepared-line cache (repeated commands skip validation/building;
+hot GET/SET/INCR lines are shared across clients, so
+many-connection clients repeating one op retain one line string),
+write coalescing for concurrent calls, circular-FIFO pending
+queue, replies parsed in place by
 range (no line slice, manual integer parse, interned `+OK`/`+PONG`),
 hoisted reply mappers, `setNoDelay`. Two fast paths on an idle
 connection: a sequential op is one write with no queue/outbox/entry
@@ -200,12 +203,28 @@ an envelope with one WAL barrier, **not** a transaction. AUTH is refused
 over plaintext unless `allowInsecureAuth` (loopback dev); mTLS via
 `tls: {ca, cert, key, servername}`.
 
-Performance: hot ops reuse prepared frames; pipeline/batch results are
-lazy — `{ok, value}` entries materialize on first access from borrowed
-reply bytes, so completing a pipeline allocates no per-op objects and
-decodes nothing until read (entries cache; assigning `results[i]`
-replaces an entry). Writes coalesce per tick only under real
-concurrency (peak ≥16 in-flight); pool hot ops round-robin.
+Performance — the multiplier is auto-batching, not per-op shaving.
+A sequential awaited op is one RTT and no client can beat a
+competent raw client there by more than noise (prepared frames +
+eager write on an idle connection keep it at parity). The wins are
+where the SDK changes the wire work: concurrent calls on one
+client coalesce per microtask tick, and a burst of ≥16 eligible
+ops (plain get/set/del/incr/publish and other descriptor ops with
+no per-op timer/meta/id/quiet/signal) is sent as ONE BATCH
+envelope with one combined write; `PoolV2` hot ops collect the
+same way and dispatch a same-tick burst as one collector on one
+(sticky-while-idle) connection instead of spreading per-op writes
+over the pool. Per-op promises, ordering, and per-op errors are
+preserved; a lone pool op dispatches alone. Opt out with
+`autoBatch: false` on the client or pool. Hot ops reuse prepared
+frames (shared across clients, gated on negotiated limits);
+pending replies ride a circular FIFO; word reads are
+runtime-adaptive (manual bytes on Node, native `readUInt32LE` on
+Bun — each measured faster on its runtime). Pipeline/batch
+results are a plain array of plain `{ok, value}` entries converted
+as replies arrive. A handler-only subscription does not queue
+messages; an async iterator receives messages from its creation
+onward (create it before publishing if you need every message).
 
 Tests: `npm run test:v2` (golden vectors + mock). Real server:
 `BEAT_ADDR=127.0.0.1:5555 node test/real-v2.mjs`. Bench vs raw:

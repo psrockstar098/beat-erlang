@@ -83,6 +83,48 @@ const TO_MEMBERS = (v) => {
 function makeEntry(resolve, reject, map, line) {
   return { resolve, reject, map, line, written: false, arrayLeft: 0, arrayItems: null, cleanup: null, deadline: 0, onAbort: null, pipe: null };
 }
+const EMPTY_BUF = Buffer.alloc(0);
+// Circular FIFO for pending entries (measured ~2.4x head-index
+// array + slice compaction under concurrent drain/refill; drops
+// settled references immediately). Lazily allocated per client.
+class Ring {
+  constructor() { this.buf = new Array(16); this.mask = 15; this.head = 0; this.tail = 0; this.count = 0; }
+  push(x) {
+    if (this.count === this.buf.length) {
+      const old = this.buf, buf = new Array(old.length * 2);
+      for (let i = 0; i < this.count; i++) buf[i] = old[(this.head + i) & this.mask];
+      this.buf = buf; this.mask = buf.length - 1; this.head = 0; this.tail = this.count;
+    }
+    this.buf[this.tail] = x;
+    this.tail = (this.tail + 1) & this.mask;
+    this.count++;
+  }
+  peek() { return this.count ? this.buf[this.head] : undefined; }
+  pop() {
+    const x = this.buf[this.head];
+    this.buf[this.head] = undefined;
+    this.head = (this.head + 1) & this.mask;
+    this.count--;
+    return x;
+  }
+  at(i) { return this.buf[(this.head + i) & this.mask]; }
+  indexOf(x) { for (let i = 0; i < this.count; i++) if (this.at(i) === x) return i; return -1; }
+  removeAt(i) {
+    const x = this.at(i);
+    for (let j = i; j < this.count - 1; j++)
+      this.buf[(this.head + j) & this.mask] = this.buf[(this.head + j + 1) & this.mask];
+    this.tail = (this.tail - 1) & this.mask;
+    this.buf[this.tail] = undefined;
+    this.count--;
+    return x;
+  }
+  clear() { this.buf.fill(undefined); this.head = this.tail = this.count = 0; }
+}
+// Shared prepared lines across clients: many-connection clients
+// repeating one op share one immutable line string instead of
+// allocating (and retaining) one per connection.
+const sharedLine = { getKey: null, getLine: null, setKey: null, setVal: null,
+  setLine: null, incrKey: null, incrLine: null };
 
 // ------------------------------------------------------- command objects
 // Extensible: cmd("ANYNAME", ...args) works for any current/future
@@ -266,9 +308,8 @@ export class Client {
   #sock = null;
   #buf = ""; // leftover partial line (replies are ASCII, <= 8192+)
   #v2 = false; // HELLO 2 negotiated (opts.protocol === 2)
-  #frameBuf = Buffer.alloc(0); // leftover partial frame bytes
-  #pending = null; // FIFO of makeEntry() objects (general path, lazy)
-  #head = 0;
+  #frameBuf = EMPTY_BUF; // leftover partial frame bytes
+  #pending = null; // Ring of makeEntry() objects (general path, lazy)
   // Sole in-flight op on an idle connection (seq fast path): fields,
   // not an entry object — no per-op allocation beyond the promise.
   #single = false;
@@ -291,7 +332,7 @@ export class Client {
   #timeoutMs;
 
   constructor(opts) { this.#opts = opts; this.#timeoutMs = opts.timeoutMs; }
-  get #idle() { return !this.#single && !this.#bulk && (!this.#pending || this.#head === this.#pending.length); }
+  get #idle() { return !this.#single && !this.#bulk && !this.#pending?.count; }
   get closed() { return this.#closed || this.#closing; }
   get addr() { return `${this.#opts.host}:${this.#opts.port}`; }
 
@@ -339,7 +380,7 @@ export class Client {
         this.#closed = false;
         this.#buf = "";
         this.#v2 = false;
-        this.#frameBuf = Buffer.alloc(0);
+        this.#frameBuf = EMPTY_BUF;
         sock.on("data", (d) => this.#onData(d));
         sock.on("error", (e) => this.#failAll(err("io", `beat: io error: ${e.message}`, e)));
         sock.on("close", () => {
@@ -411,9 +452,11 @@ export class Client {
     this.#single = false; this.#singleResolve = null; this.#singleReject = null;
     this.#singleMap = null; this.#singleDeadline = 0; this.#bulk = null;
     if (this.#timer) { clearTimeout(this.#timer); this.#timer = null; this.#timerAt = 0; }
-    const pending = this.#pending ? this.#pending.slice(this.#head) : [];
-    if (this.#pending) this.#pending.length = 0;
-    this.#head = 0;
+    const pending = [];
+    if (this.#pending) {
+      for (let i = 0; i < this.#pending.count; i++) pending.push(this.#pending.at(i));
+      this.#pending.clear();
+    }
     if (singleReject) singleReject(e);
     if (bulk) bulk.reject(e);
     for (const p of pending) { if (p.cleanup) p.cleanup(); p.reject(e); }
@@ -458,8 +501,8 @@ export class Client {
         (this.#bulk && scan(this.#bulk.deadline)))
       return this.#failAll(err("timeout", "beat: operation timeout"));
     if (this.#pending)
-      for (let i = this.#head; i < this.#pending.length; i++)
-        if (scan(this.#pending[i].deadline))
+      for (let i = 0; i < this.#pending.count; i++)
+        if (scan(this.#pending.at(i).deadline))
           return this.#failAll(err("timeout", "beat: operation timeout"));
     if (next !== Infinity) this.#armTimer(next);
   }
@@ -512,13 +555,13 @@ export class Client {
       const payload = buf.subarray(4, 4 + payloadLen);
       buf = buf.subarray(4 + payloadLen);
       this.#onFrame(payload);
-      if (this.#closed) { this.#frameBuf = Buffer.alloc(0); return; }
+      if (this.#closed) { this.#frameBuf = EMPTY_BUF; return; }
     }
     this.#frameBuf = buf;
   }
 
   #onFrame(payload) {
-    const p = this.#pending?.[this.#head];
+    const p = this.#pending?.peek();
     if (!p) { this.#failAll(err("protocol", "beat: unsolicited reply frame")); return; }
     if (p.pipe) return this.#onPipeFrame(p, payload);
     try {
@@ -609,7 +652,7 @@ export class Client {
 
   #onLine(s, start, end) {
     if (this.#single) return this.#singleLine(s, start, end);
-    const p = this.#pending?.[this.#head];
+    const p = this.#pending?.peek();
     if (!p) { this.#failAll(err("protocol", `beat: unsolicited reply ${JSON.stringify(s.slice(start, end))}`)); return; }
     if (p.pipe) return this.#onPipeLine(p, s, start, end);
     try {
@@ -761,9 +804,8 @@ export class Client {
   }
 
   #settle(p, e, value) {
-    this.#head++;
-    if (this.#head === this.#pending.length) { this.#pending.length = 0; this.#head = 0; }
-    else if (this.#head > 1024) { this.#pending = this.#pending.slice(this.#head); this.#head = 0; }
+    if (this.#pending?.peek() === p) this.#pending.pop();
+    else if (this.#pending) { const i = this.#pending.indexOf(p); if (i >= 0) this.#pending.removeAt(i); }
     if (p.cleanup) p.cleanup();
     if (e) p.reject(e);
     else if (p.map) {
@@ -813,8 +855,8 @@ export class Client {
       p.onAbort = () => {
         if (!p.written) {
           // Still in outbox: remove, connection stays usable.
-          const i = this.#pending.indexOf(p);
-          if (i >= this.#head) this.#pending.splice(i, 1);
+          const i = this.#pending?.indexOf(p) ?? -1;
+          if (i >= 0) this.#pending.removeAt(i);
           const j = this.#outbox ? this.#outbox.indexOf(p) : -1;
           if (j >= 0) this.#outbox.splice(j, 1);
           if (p.cleanup) p.cleanup();
@@ -827,10 +869,10 @@ export class Client {
     }
     if (signal) // deadline alone needs no cleanup: the shared timer rescans
       p.cleanup = () => { if (p.onAbort) signal.removeEventListener("abort", p.onAbort); };
-    (this.#pending ??= []).push(p);
+    (this.#pending ??= new Ring()).push(p);
     if (skipOutbox) return;
     (this.#outbox ??= []).push(p);
-    if (!this.#single && !this.#bulk && this.#pending.length - this.#head === 1) {
+    if (!this.#single && !this.#bulk && this.#pending.count === 1) {
       this.#flush(); // idle connection: write now, no tick delay
     } else if (!this.#flushScheduled) {
       this.#flushScheduled = true;
@@ -1018,8 +1060,12 @@ export class Client {
     if (!this.#v2 && !opts && !this.#closed && !this.#closing && this.#idle) {
       let line = this.#hotGetLine;
       if (key !== this.#hotGetKey) {
-        if (!validToken(key)) return Promise.reject(invalidToken());
-        line = `GET ${key}\n`;
+        if (sharedLine.getKey === key) line = sharedLine.getLine;
+        else {
+          if (!validToken(key)) return Promise.reject(invalidToken());
+          line = `GET ${key}\n`;
+          sharedLine.getKey = key; sharedLine.getLine = line;
+        }
         this.#hotGetKey = key; this.#hotGetLine = line;
       }
       return this.#singleOp(line, undefined, null);
@@ -1031,9 +1077,13 @@ export class Client {
     if (!opts && !this.#closed && !this.#closing && this.#idle) {
       let line = this.#hotSetLine;
       if (key !== this.#hotSetKey || value !== this.#hotSetVal) {
-        const v = String(value);
-        if (!validToken(key) || !validToken(v, 4096)) return Promise.reject(invalidToken());
-        line = `SET ${key} ${v}\n`;
+        if (sharedLine.setKey === key && sharedLine.setVal === value) line = sharedLine.setLine;
+        else {
+          const v = String(value);
+          if (!validToken(key) || !validToken(v, 4096)) return Promise.reject(invalidToken());
+          line = `SET ${key} ${v}\n`;
+          sharedLine.setKey = key; sharedLine.setVal = value; sharedLine.setLine = line;
+        }
         this.#hotSetKey = key; this.#hotSetVal = value; this.#hotSetLine = line;
       }
       return this.#singleOp(line, undefined, TO_VOID);
@@ -1047,8 +1097,12 @@ export class Client {
     if (!this.#v2 && !opts && !this.#closed && !this.#closing && this.#idle) {
       let line = this.#hotIncrLine;
       if (key !== this.#hotIncrKey) {
-        if (!validToken(key)) return Promise.reject(invalidToken());
-        line = `INCR ${key}\n`;
+        if (sharedLine.incrKey === key) line = sharedLine.incrLine;
+        else {
+          if (!validToken(key)) return Promise.reject(invalidToken());
+          line = `INCR ${key}\n`;
+          sharedLine.incrKey = key; sharedLine.incrLine = line;
+        }
         this.#hotIncrKey = key; this.#hotIncrLine = line;
       }
       return this.#singleOp(line, undefined, null);
