@@ -161,11 +161,13 @@ type Client struct {
 	batch221Frame []byte
 	// Borrowed-result arena + reply scratch (reused, never retained
 	// by owned results).
-	arena    []byte
 	pending  []pendingVal
 	nonQuiet []int
-	addr     string  // for Reconnect
-	opts     Options // for Reconnect
+	// noCompact: borrowed results alias inBuf; readMoreV2 must
+	// rotate to a fresh buffer instead of compacting over them.
+	noCompact bool
+	addr      string  // for Reconnect
+	opts      Options // for Reconnect
 
 	// Prepared-line cache: last command built per kind, reused when
 	// the same kind+key+value repeats (already validated).

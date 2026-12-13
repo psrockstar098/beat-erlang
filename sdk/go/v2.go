@@ -873,18 +873,33 @@ func (c *Client) probeTimeout() time.Duration {
 
 // readMoreV2 pulls one chunk into the v2 input buffer.
 func (c *Client) readMoreV2() error {
-	if c.inLo > 0 {
-		c.inHi = copy(c.inBuf, c.inBuf[c.inLo:c.inHi])
-		c.inLo = 0
-	}
-	if c.inHi == len(c.inBuf) {
-		grow := len(c.inBuf) * 2
-		if grow < 8192 {
-			grow = 8192
+	if c.noCompact {
+		// Borrowed results alias inBuf: never overwrite consumed
+		// bytes. Rotate to a fresh buffer when full, carrying
+		// only the unconsumed tail; aliases keep the old buffer.
+		if c.inHi == len(c.inBuf) {
+			grow := len(c.inBuf) * 2
+			if grow < 8192 {
+				grow = 8192
+			}
+			nb := make([]byte, grow)
+			n := copy(nb, c.inBuf[c.inLo:c.inHi])
+			c.inBuf, c.inLo, c.inHi = nb, 0, n
 		}
-		nb := make([]byte, grow)
-		copy(nb, c.inBuf[:c.inHi])
-		c.inBuf = nb
+	} else {
+		if c.inLo > 0 {
+			c.inHi = copy(c.inBuf, c.inBuf[c.inLo:c.inHi])
+			c.inLo = 0
+		}
+		if c.inHi == len(c.inBuf) {
+			grow := len(c.inBuf) * 2
+			if grow < 8192 {
+				grow = 8192
+			}
+			nb := make([]byte, grow)
+			copy(nb, c.inBuf[:c.inHi])
+			c.inBuf = nb
+		}
 	}
 	n, err := c.read(c.inBuf[c.inHi:])
 	if err != nil {
@@ -1793,7 +1808,11 @@ func (c *Client) execEncodedV2(cmds []Cmd, buf []byte, envelope bool, results []
 	var arena valArena
 	arena.pending = c.pending[:0]
 	if borrowed {
-		arena.buf = c.arena[:0]
+		// Values alias the read buffer in place (no copy);
+		// noCompact keeps later reads from overwriting them
+		// during this execution.
+		c.noCompact = true
+		defer func() { c.noCompact = false }()
 	} else if len(cmds) > 1 {
 		// One arena allocation for all pipeline values instead of
 		// one copy allocation per result.
@@ -1801,12 +1820,9 @@ func (c *Client) execEncodedV2(cmds []Cmd, buf []byte, envelope bool, results []
 	}
 	defer func() {
 		c.pending = arena.pending
-		if borrowed {
-			c.arena = arena.buf
-		}
 	}()
 	if envelope {
-		return c.readBatchReply(cmds, results, &arena)
+		return c.readBatchReply(cmds, results, &arena, borrowed)
 	}
 	for i, cmd := range cmds {
 		if cmd.opts.Quiet {
@@ -1847,7 +1863,13 @@ func (c *Client) execEncodedV2(cmds []Cmd, buf []byte, envelope bool, results []
 					case replyOK:
 						r.Found = true
 					case replyValue:
-						if len(cmds) > 1 || borrowed {
+						if borrowed {
+							r.Found = true
+							r.Bytes = body
+							if len(body) > 0 {
+								r.Value = unsafe.String(&body[0], len(body))
+							}
+						} else if len(cmds) > 1 {
 							r.Found = true
 							arena.add(i, body)
 						} else {
@@ -1890,7 +1912,14 @@ func (c *Client) execEncodedV2(cmds []Cmd, buf []byte, envelope bool, results []
 			if f.extRaw != nil {
 				f.scanReplyExt(&results[i])
 			}
-			arena.add(i, f.body)
+			if borrowed {
+				results[i].Bytes = f.body
+				if len(f.body) > 0 {
+					results[i].Value = unsafe.String(&f.body[0], len(f.body))
+				}
+			} else {
+				arena.add(i, f.body)
+			}
 			continue
 		}
 		resultFromFrame(cmd, f, &results[i])
@@ -1905,7 +1934,7 @@ func (c *Client) execEncodedV2(cmds []Cmd, buf []byte, envelope bool, results []
 }
 
 // readBatchReply reassembles BATCH_REPLY slots across MORE frames.
-func (c *Client) readBatchReply(cmds []Cmd, results []Result, arena *valArena) ([]Result, error) {
+func (c *Client) readBatchReply(cmds []Cmd, results []Result, arena *valArena, borrowed bool) ([]Result, error) {
 	nonQuiet := c.nonQuiet[:0]
 	for i, cmd := range cmds {
 		results[i] = Result{DurabilityAchieved: -1}
@@ -1937,12 +1966,73 @@ func (c *Client) readBatchReply(cmds []Cmd, results []Result, arena *valArena) (
 		envDur := -1
 		if v, ok := f.extVal(0x41); ok && len(v) == 1 {
 			envDur = int(v[0])
-			for i := range results {
-				results[i].DurabilityAchieved = envDur
-			}
 		}
 		body := f.body
 		for len(body) > 0 {
+			// Fast slot scan: simple slot types inline; anything
+			// else falls through to full validation below.
+			if len(body) >= 8 && slot < len(nonQuiet) {
+				typ, flags := body[0], body[1]
+				bodyLen := int(binary.LittleEndian.Uint32(body[4:8]))
+				if flags&0xEB == 0 && typ <= replyNull &&
+					uint32(bodyLen) <= c.hello.MaxFrameBody && 8+bodyLen <= len(body) {
+					sb := body[8 : 8+bodyLen]
+					i := nonQuiet[slot]
+					r := &results[i]
+					*r = Result{DurabilityAchieved: envDur}
+					ok := true
+					if flags&flagHasExt != 0 {
+						if len(sb) < 2 {
+							ok = false
+						} else if extLen := int(binary.LittleEndian.Uint16(sb)); extLen < 2 || extLen > len(sb) {
+							ok = false
+						} else {
+							fr := frame{extRaw: sb[:extLen]}
+							fr.scanReplyExt(r)
+							if r.DurabilityAchieved < 0 {
+								r.DurabilityAchieved = envDur
+							}
+							sb = sb[extLen:]
+						}
+					}
+					if ok {
+						switch typ {
+						case replyOK:
+							r.Found = true
+						case replyValue:
+							r.Found = true
+							if borrowed {
+								r.Bytes = sb
+								if len(sb) > 0 {
+									r.Value = unsafe.String(&sb[0], len(sb))
+								}
+							} else {
+								arena.add(i, sb)
+							}
+						case replyInt:
+							if len(sb) != 8 {
+								ok = false
+							} else {
+								r.Total = int64(binary.LittleEndian.Uint64(sb))
+								r.Found = r.Total != 0
+							}
+						case replyBool:
+							if len(sb) != 1 || sb[0] > 1 {
+								ok = false
+							} else {
+								r.Bool = sb[0] == 1
+								r.Found = r.Bool
+							}
+						case replyNull:
+						}
+					}
+					if ok {
+						body = body[8+bodyLen:]
+						slot++
+						continue
+					}
+				}
+			}
 			total, err := parseFrameHeader(body, c.hello.MaxFrameBody)
 			if err != nil || total == 0 || total > len(body) {
 				c.closed = true
@@ -1971,7 +2061,14 @@ func (c *Client) readBatchReply(cmds []Cmd, results []Result, arena *valArena) (
 						results[i].DurabilityAchieved = envDur
 					}
 				}
-				arena.add(i, sf.body)
+				if borrowed {
+					results[i].Bytes = sf.body
+					if len(sf.body) > 0 {
+						results[i].Value = unsafe.String(&sf.body[0], len(sf.body))
+					}
+				} else {
+					arena.add(i, sf.body)
+				}
 				continue
 			}
 			resultFromFrame(cmds[i], sf, &results[i])

@@ -23,8 +23,12 @@ import (
 // are discarded on Release and replaced lazily on the next Acquire;
 // the pool never retries an operation for you.
 type Pool struct {
+	// idle holds free clients; a nil entry is a wake-up sentinel
+	// left when a client was discarded, so a blocked acquirer
+	// retries and dials the replacement. One channel op per
+	// acquire/release on the hot path.
 	idle   chan *Client
-	slots  chan struct{} // token per free checkout slot
+	total  atomic.Int64 // live clients (idle + checked out + dialing)
 	size   int
 	shut   atomic.Bool
 	dial   func(ctx context.Context) (*Client, error)
@@ -77,14 +81,10 @@ func NewPool(opts PoolOptions) (*Pool, error) {
 	}
 	p := &Pool{
 		idle:   make(chan *Client, size),
-		slots:  make(chan struct{}, size),
 		size:   size,
 		closed: make(chan struct{}),
 		dial:   dial,
 		ping:   opts.PingOnAcquire,
-	}
-	for i := 0; i < size; i++ {
-		p.slots <- struct{}{}
 	}
 	if opts.Prewarm {
 		for i := 0; i < size; i++ {
@@ -93,6 +93,7 @@ func NewPool(opts PoolOptions) (*Pool, error) {
 				p.Close()
 				return nil, err
 			}
+			p.total.Add(1)
 			p.idle <- c
 		}
 	}
@@ -108,68 +109,95 @@ func (p *Pool) Acquire(ctx context.Context) (*Client, error) {
 
 // TryAcquire is Acquire without blocking: ErrPoolExhausted when all
 // Size clients are checked out. Dialing a fresh client (when the
-// pool has a free slot but no idle client) still blocks on connect.
+// pool is below its bound but has no idle client) still blocks on
+// connect.
 func (p *Pool) TryAcquire(ctx context.Context) (*Client, error) {
 	return p.acquire(ctx, false)
 }
 
 func (p *Pool) acquire(ctx context.Context, block bool) (*Client, error) {
-	if p.shut.Load() {
-		return nil, ErrClosed
+	pinged := false
+	// take validates an idle client; ok=false means retry.
+	take := func(c *Client) (*Client, bool) {
+		if c == nil {
+			return nil, false // discard sentinel
+		}
+		if c.IsClosed() {
+			_ = c.Close()
+			p.total.Add(-1)
+			return nil, false
+		}
+		if p.ping && !pinged {
+			pinged = true
+			if err := c.PingContext(ctx); err != nil {
+				_ = c.Close()
+				p.total.Add(-1)
+				return nil, false
+			}
+		}
+		return c, true
 	}
-	if block {
+	for {
+		if p.shut.Load() {
+			return nil, ErrClosed
+		}
+		// Fast path: idle client, or dial while below bound.
+		select {
+		case c := <-p.idle:
+			if c2, ok := take(c); ok {
+				return c2, nil
+			}
+			continue
+		default:
+		}
+		if t := p.total.Load(); t < int64(p.size) && p.total.CompareAndSwap(t, t+1) {
+			c, err := p.dial(ctx)
+			if err != nil {
+				p.total.Add(-1)
+				p.wake()
+				return nil, err
+			}
+			if p.shut.Load() {
+				_ = c.Close()
+				p.total.Add(-1)
+				return nil, ErrClosed
+			}
+			return c, nil
+		}
+		if !block {
+			return nil, ErrPoolExhausted
+		}
+		// Block until a release (client or sentinel), ctx, Close.
 		if ctx.Done() == nil {
 			select {
-			case <-p.slots:
+			case c := <-p.idle:
+				if c2, ok := take(c); ok {
+					return c2, nil
+				}
 			case <-p.closed:
 				return nil, ErrClosed
 			}
 		} else {
 			select {
-			case <-p.slots:
+			case c := <-p.idle:
+				if c2, ok := take(c); ok {
+					return c2, nil
+				}
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			case <-p.closed:
 				return nil, ErrClosed
 			}
 		}
-	} else {
-		select {
-		case <-p.slots:
-		default:
-			return nil, ErrPoolExhausted
-		}
 	}
-	// Slot token held: reuse idle or dial. Bound holds because
-	// dialing only happens with a token and no idle client.
-	if p.shut.Load() {
-		p.slots <- struct{}{}
-		return nil, ErrClosed
-	}
-	pinged := false
-	for {
-		select {
-		case c := <-p.idle:
-			if c.IsClosed() {
-				_ = c.Close()
-				continue
-			}
-			if p.ping && !pinged {
-				pinged = true
-				if err := c.PingContext(ctx); err != nil {
-					_ = c.Close()
-					continue
-				}
-			}
-			return c, nil
-		default:
-		}
-		c, err := p.dial(ctx)
-		if err != nil {
-			p.slots <- struct{}{}
-			return nil, err
-		}
-		return c, nil
+}
+
+// wake leaves a sentinel so one blocked acquirer retries (used
+// after a discard/dial failure frees bound headroom).
+func (p *Pool) wake() {
+	select {
+	case p.idle <- nil:
+	default:
 	}
 }
 
@@ -182,7 +210,10 @@ func (p *Pool) Release(c *Client) {
 	}
 	if p.shut.Load() || c.IsClosed() {
 		_ = c.Close()
-		p.slots <- struct{}{}
+		p.total.Add(-1)
+		if !p.shut.Load() {
+			p.wake()
+		}
 		return
 	}
 	p.idle <- c
@@ -191,11 +222,13 @@ func (p *Pool) Release(c *Client) {
 		// reclaim and close one idle client so none leaks.
 		select {
 		case c2 := <-p.idle:
-			_ = c2.Close()
+			if c2 != nil {
+				_ = c2.Close()
+				p.total.Add(-1)
+			}
 		default:
 		}
 	}
-	p.slots <- struct{}{}
 }
 
 // Do acquires a client, runs fn with it, and releases it. The
@@ -263,7 +296,9 @@ func (p *Pool) Close() {
 		for {
 			select {
 			case c := <-p.idle:
-				_ = c.Close()
+				if c != nil {
+					_ = c.Close()
+				}
 			default:
 				return
 			}
