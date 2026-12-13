@@ -1878,7 +1878,8 @@ for _m in ("ping", "get", "get_string", "set", "delete", "incr", "incrby",
 # ------------------------------------------------------------ async client
 class _Entry:
     __slots__ = ("frame", "fut", "expect", "mutation", "quiet", "lazy",
-                 "slots", "next", "batch", "meta", "timer", "written")
+                 "slots", "next", "batch", "meta", "timer", "written",
+                 "deadline")
 
     def __init__(self, frame, fut, expect, mutation, quiet=False, lazy=None,
                  slots=None, batch=False, meta=False):
@@ -1887,6 +1888,7 @@ class _Entry:
         self.lazy, self.slots, self.next = lazy, slots, 0
         self.batch, self.meta = batch, meta
         self.timer, self.written = None, False
+        self.deadline = None
 
 
 async def _await_then(fut, value):
@@ -1910,6 +1912,7 @@ class AsyncClientV2(_Base):
         self._read_task = None
         self._buf = b""
         self._peak = 0
+        self._watchdog = None  # one timer for the FIFO head deadline
 
     @property
     def closed(self):
@@ -2017,6 +2020,9 @@ class AsyncClientV2(_Base):
         if self._closed and not self._pending:
             return
         self._closed = True
+        if self._watchdog is not None:
+            self._watchdog.cancel()
+            self._watchdog = None
         for en in self._pending[self._head:]:
             self._fail(en, err)
         for en in self._outbox:
@@ -2196,6 +2202,10 @@ class AsyncClientV2(_Base):
         if self._head > 1024 and self._head * 2 >= len(self._pending):
             self._pending = self._pending[self._head:]
             self._head = 0
+        if self._watchdog is not None and \
+                self._head >= len(self._pending) and not self._outbox:
+            self._watchdog.cancel()
+            self._watchdog = None
 
     def _push_out(self, en):
         if self._closed:
@@ -2245,11 +2255,17 @@ class AsyncClientV2(_Base):
         raise BeatV2Error("closed", "beat v2: client is closed")
 
     def _enqueue_fast(self, frame, expect_code, mutation):
-        fut = asyncio.get_running_loop().create_future()
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
         en = _Entry(frame, fut, expect_code, mutation)
         if self.timeout:
-            en.timer = asyncio.get_running_loop().call_later(
-                self.timeout, self._on_timeout, en, self.timeout)
+            # One watchdog for the FIFO head instead of a call_later
+            # per op: replies are in order and fast ops share the
+            # client timeout, so the head deadline is the earliest.
+            en.deadline = loop.time() + self.timeout
+            if self._watchdog is None:
+                self._watchdog = loop.call_later(self.timeout,
+                                                 self._watchdog_fire)
         if not self._outbox and self._peak < 16 and not self._closed:
             en.written = True
             self._pending.append(en)
@@ -2282,6 +2298,19 @@ class AsyncClientV2(_Base):
         e = BeatV2Error("timeout", f"beat v2: operation timed out after {t}s")
         self._fail(en, e)
         self._teardown(e)
+
+    def _watchdog_fire(self):
+        self._watchdog = None
+        if self._closed or self._head >= len(self._pending):
+            return
+        en = self._pending[self._head]
+        loop = asyncio.get_running_loop()
+        if en.deadline is not None and en.deadline > loop.time():
+            # Head moved on; rearm for the new head's deadline.
+            self._watchdog = loop.call_later(en.deadline - loop.time(),
+                                             self._watchdog_fire)
+            return
+        self._on_timeout(en, self.timeout)
 
     async def _op(self, d):
         if self._closed:
