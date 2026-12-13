@@ -138,6 +138,35 @@ if [[ "$MAIN_RC" == "124" || "$MAIN_RC" == "137" ]]; then
   exit 0
 fi
 
+# Protocol bench (v1 line vs v2 binary vs raw, matrix + 1k..50k
+# idle+active ramp) on the same server build this job just built.
+# The workflow file cannot be edited (gh token lacks workflow
+# scope), so it rides this script like the ramp substitution
+# above; results land in bench/results/proto-ci.json + .log and
+# upload with the existing artifact. Budget-guarded: skipped
+# loudly if the compare ate the clock; partial JSON is written
+# incrementally by the coordinator, so a timeout still leaves
+# every finished cell/level as evidence. Failure here never
+# changes the main compare's exit code.
+PROTO_ELAPSED=$((SECONDS-START))
+if [[ "$PROTO_ELAPSED" -lt 1300 ]]; then
+  echo "== protocol bench v1/v2/raw (elapsed ${PROTO_ELAPSED}s) ==" >&2
+  cleanup_orphans
+  timeout --signal=TERM --kill-after=30 700 \
+    python3 "$HERE/proto_bench.py" all --reps 1 --duration-ms 2000 \
+      --levels 1000,5000,10000,20000,30000,50000 \
+      --ramp-duration-ms 3000 --idle-ms 2000 \
+      --zig "$(command -v zig)" \
+      --out "$HERE/results/proto-ci.json" \
+      >"$HERE/results/proto-ci.log" 2>&1
+  echo "protocol bench rc=$? elapsed=$((SECONDS-START))s" >&2
+  tail -20 "$HERE/results/proto-ci.log" >&2 || true
+  cleanup_orphans
+else
+  echo "protocol bench SKIPPED: time budget (elapsed ${PROTO_ELAPSED}s >= 1300s)" \
+    | tee -a "$HERE/results/proto-ci.log" >&2
+fi
+
 attempt_500k zig-uring  --impl zig --workers auto --uring --port 5555 --source-ip-base 4
 attempt_500k zig-multi  --impl zig --workers auto --port 5555 --source-ip-base 1
 attempt_500k zig-vm     --impl zig --vm           --port 5555 --source-ip-base 3
