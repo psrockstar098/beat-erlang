@@ -70,6 +70,7 @@ const std = @import("std");
 const posix = std.posix;
 const sys = @import("sys.zig");
 const kv_mod = @import("kv.zig");
+const pubsub_mod = @import("pubsub.zig");
 const simd_mod = @import("simd.zig");
 
 const Store = kv_mod.Store;
@@ -121,6 +122,11 @@ const max_pooled_bytes = 512 * 1024;
 const chunk_slots = 4096;
 const no_buf: u32 = std.math.maxInt(u32);
 const listen_ref: u64 = std.math.maxInt(u64);
+const wake_ref: u64 = std.math.maxInt(u64) - 1;
+/// Per-subscription queued-delivery cap: a slow subscriber
+/// drops further messages instead of pinning unbounded memory
+/// (PUBLISH counts only subscribers actually queued to).
+const max_sub_queued_bytes: usize = 64 * 1024;
 const Flags = packed struct(u7) {
     close_after_send: bool = false,
     read_paused: bool = false,
@@ -210,6 +216,69 @@ pub const LineExecutor = struct {
     }
 };
 
+/// One connection's subscription to one channel. Refcounted:
+/// the reactor's registry owns one reference, the broker one,
+/// each in-flight publish snapshot and queued inbox message
+/// one each — so disconnect (unsubscribe + registry release)
+/// can never free the context under a publisher on another
+/// reactor. Freed by the last release.
+const SubCtx = struct {
+    server: *EpollServer,
+    ref: u64,
+    channel: []u8,
+    refs: std.atomic.Value(u32) = .init(1),
+    queued_bytes: std.atomic.Value(usize) = .init(0),
+
+    fn retain(ctx: *anyopaque) void {
+        const self: *SubCtx = @ptrCast(@alignCast(ctx));
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+    fn release(ctx: *anyopaque) void {
+        const self: *SubCtx = @ptrCast(@alignCast(ctx));
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            const allocator = self.server.allocator;
+            allocator.free(self.channel);
+            allocator.destroy(self);
+        }
+    }
+    fn deliver(ctx: *anyopaque, channel: []const u8, msg: []const u8) bool {
+        const self: *SubCtx = @ptrCast(@alignCast(ctx));
+        const server = self.server;
+        const line_len = 2 + channel.len + 1 + msg.len + 1;
+        if (self.queued_bytes.load(.monotonic) + line_len > max_sub_queued_bytes)
+            return false;
+        const line = server.allocator.alloc(u8, line_len) catch return false;
+        // "! <channel> <msg>\n" (spec delivery format).
+        line[0] = '!';
+        line[1] = ' ';
+        @memcpy(line[2..][0..channel.len], channel);
+        line[2 + channel.len] = ' ';
+        @memcpy(line[3 + channel.len ..][0..msg.len], msg);
+        line[line_len - 1] = '\n';
+        _ = self.queued_bytes.fetchAdd(line_len, .monotonic);
+        retain(self);
+        server.enqueueInbox(.{ .ref = self.ref, .bytes = line, .sub = self });
+        return true;
+    }
+    fn subscriber(self: *SubCtx) pubsub_mod.Subscriber {
+        return .{
+            .ctx = self,
+            .deliver_fn = deliver,
+            .retain_fn = retain,
+            .release_fn = release,
+        };
+    }
+};
+
+/// A pub/sub delivery queued for this reactor by a publisher
+/// on any thread. `bytes` and one SubCtx reference are owned
+/// by the message until drainInbox releases both.
+const InboxMsg = struct {
+    ref: u64,
+    bytes: []u8,
+    sub: *SubCtx,
+};
+
 pub const EpollServer = struct {
     allocator: std.mem.Allocator,
     store: *Store,
@@ -292,6 +361,21 @@ pub const EpollServer = struct {
     /// cannot starve acceptReady for hundreds of milliseconds.
     /// Generic on purpose: the loop never imports executor code,
     /// and no caller wiring is needed beyond serveWithExecutor.
+    /// Cross-reactor pub/sub delivery inbox + wake eventfd.
+    /// Publishers (any reactor, VM host import, threaded path)
+    /// append formatted "! channel msg" lines here under
+    /// inbox_mutex and signal wake_fd on the empty->non-empty
+    /// transition; this reactor drains into connection out
+    /// buffers in its own loop, so delivery never writes a
+    /// socket or touches slot state off-reactor. Idle cost:
+    /// one fd per reactor, no polling.
+    wake_fd: sys.fd_t = -1,
+    inbox_mutex: sys.Mutex = .{},
+    inbox: std.ArrayList(InboxMsg) = .empty,
+    /// This reactor's subscriptions (reactor-thread only;
+    /// publishers never touch the registry, only SubCtx
+    /// atomics + the inbox). Scanned on SUBSCRIBE/disconnect.
+    subs: std.ArrayList(*SubCtx) = .empty,
     round_visit_budget: usize = max_conn_visits_per_round,
     round_command_budget: usize = max_commands_per_round,
     /// Wall-clock round cap in ms; 0 disables (raw path).
@@ -303,6 +387,21 @@ pub const EpollServer = struct {
         multi_reactor: bool = false,
         worker_id: u16 = 0,
         executor: ?LineExecutor = null,
+        /// Cross-reactor pub/sub delivery inbox + wake eventfd.
+        /// Publishers (any reactor, VM host import, threaded path)
+        /// append formatted "! channel msg" lines here under
+        /// inbox_mutex and signal wake_fd on the empty->non-empty
+        /// transition; this reactor drains into connection out
+        /// buffers in its own loop, so delivery never writes a
+        /// socket or touches slot state off-reactor. Idle cost:
+        /// one fd per reactor, no polling.
+        wake_fd: sys.fd_t = -1,
+        inbox_mutex: sys.Mutex = .{},
+        inbox: std.ArrayList(InboxMsg) = .empty,
+        /// This reactor's subscriptions (reactor-thread only;
+        /// publishers never touch the registry, only SubCtx
+        /// atomics + the inbox). Scanned on SUBSCRIBE/disconnect.
+        subs: std.ArrayList(*SubCtx) = .empty,
         round_visit_budget: usize = max_conn_visits_per_round,
         round_command_budget: usize = max_commands_per_round,
         round_time_budget_ms: i64 = 0,
@@ -366,6 +465,13 @@ pub const EpollServer = struct {
 
         const epoll_fd = try sys.epollCreate();
         errdefer sys.close(epoll_fd);
+        const wake_fd = try sys.eventfd();
+        errdefer sys.close(wake_fd);
+        var wake_event = sys.EpollEvent{
+            .events = sys.EPOLL.IN,
+            .data = .{ .ptr = wake_ref },
+        };
+        try sys.epollCtl(epoll_fd, sys.EPOLL.CTL_ADD, wake_fd, &wake_event);
         const events = try allocator.alloc(sys.EpollEvent, max_events);
         errdefer allocator.free(events);
         const scratch_in = try allocator.alloc(u8, scratch_len);
@@ -392,6 +498,7 @@ pub const EpollServer = struct {
             .accept_budget = @max(1, opts.accept_budget),
             .allocator = allocator,
             .store = store,
+            .wake_fd = wake_fd,
             .epoll_fd = epoll_fd,
             .listen_fd = listen_fd,
             .ready = ready,
@@ -404,6 +511,21 @@ pub const EpollServer = struct {
     }
 
     pub fn deinit(self: *EpollServer) void {
+        // Unsubscribe everything this reactor registered, then
+        // drop queued deliveries. Publishers racing deinit are
+        // out of contract (servers stop before store teardown),
+        // but refcounts keep even that from freeing early.
+        for (self.subs.items) |sub| {
+            _ = self.store.unsubscribe(sub.channel, sub.subscriber());
+            SubCtx.release(sub);
+        }
+        self.subs.deinit(self.allocator);
+        for (self.inbox.items) |msg| {
+            self.allocator.free(msg.bytes);
+            SubCtx.release(msg.sub);
+        }
+        self.inbox.deinit(self.allocator);
+        if (self.wake_fd >= 0) sys.close(self.wake_fd);
         for (self.chunks.items) |chunk| {
             for (chunk) |*slot| {
                 if (slot.fd >= 0) sys.close(slot.fd);
@@ -638,9 +760,116 @@ pub const EpollServer = struct {
         return id;
     }
 
+    /// Queue a pub/sub delivery for this reactor (any thread).
+    /// Signals the wake eventfd only on empty->non-empty, so
+    /// a fan-out burst costs one write syscall per reactor.
+    fn enqueueInbox(self: *EpollServer, msg: InboxMsg) void {
+        self.inbox_mutex.lock();
+        const was_empty = self.inbox.items.len == 0;
+        self.inbox.append(self.allocator, msg) catch {
+            self.inbox_mutex.unlock();
+            self.allocator.free(msg.bytes);
+            _ = msg.sub.queued_bytes.fetchSub(msg.bytes.len, .monotonic);
+            SubCtx.release(msg.sub);
+            return;
+        };
+        self.inbox_mutex.unlock();
+        if (was_empty and self.wake_fd >= 0) sys.eventfdSignal(self.wake_fd);
+    }
+
+    /// Move queued deliveries into connection out buffers
+    /// (reactor thread only). Stale refs (disconnected since
+    /// publish) are dropped. Deliveries append after any
+    /// replies already queued this round; spec allows
+    /// interleaving between replies on a subscribed conn.
+    fn drainInbox(self: *EpollServer) void {
+        var msgs: std.ArrayList(InboxMsg) = .empty;
+        {
+            self.inbox_mutex.lock();
+            defer self.inbox_mutex.unlock();
+            if (self.inbox.items.len == 0) return;
+            std.mem.swap(std.ArrayList(InboxMsg), &msgs, &self.inbox);
+        }
+        defer msgs.deinit(self.allocator);
+        for (msgs.items) |msg| {
+            if (self.validRef(msg.ref)) |id| {
+                if (self.appendReplyBytes(id, msg.bytes))
+                    self.markDirtyAssumePending(id);
+            }
+            _ = msg.sub.queued_bytes.fetchSub(msg.bytes.len, .monotonic);
+            self.allocator.free(msg.bytes);
+            SubCtx.release(msg.sub);
+        }
+    }
+
+    /// SUBSCRIBE for connection `id`: idempotent per channel,
+    /// reply `+OK <n>` with this connection's subscription
+    /// count after subscribing (spec). Reactor thread only.
+    fn subscribeConn(self: *EpollServer, id: u32, channel: []const u8) void {
+        const slot = self.slotPtr(id);
+        const ref = makeRef(id, slot.gen);
+        var count: usize = 0;
+        for (self.subs.items) |sub| {
+            if (sub.ref != ref) continue;
+            count += 1;
+            if (std.mem.eql(u8, sub.channel, channel)) {
+                self.replyOkCount(id, count);
+                return;
+            }
+        }
+        const sub = self.allocator.create(SubCtx) catch {
+            self.markDead(id);
+            return;
+        };
+        const owned_channel = self.allocator.dupe(u8, channel) catch {
+            self.allocator.destroy(sub);
+            self.markDead(id);
+            return;
+        };
+        sub.* = .{ .server = self, .ref = ref, .channel = owned_channel };
+        _ = self.store.subscribe(channel, sub.subscriber()) catch {
+            SubCtx.release(sub);
+            self.markDead(id);
+            return;
+        };
+        self.subs.append(self.allocator, sub) catch {
+            _ = self.store.unsubscribe(channel, sub.subscriber());
+            SubCtx.release(sub);
+            self.markDead(id);
+            return;
+        };
+        self.replyOkCount(id, count + 1);
+    }
+
+    fn replyOkCount(self: *EpollServer, id: u32, count: usize) void {
+        var buf: [32]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "+OK {d}\n", .{count}) catch unreachable;
+        if (self.appendReplyBytes(id, text)) self.markDirtyAssumePending(id);
+    }
+
+    /// Drop every subscription held by connection `id`
+    /// (disconnect). Broker unsubscribe first (no new publish
+    /// snapshots), then release the registry reference;
+    /// in-flight deliveries hold their own references.
+    fn unsubscribeConn(self: *EpollServer, id: u32, gen: u32) void {
+        const ref = makeRef(id, gen);
+        var i: usize = 0;
+        while (i < self.subs.items.len) {
+            const sub = self.subs.items[i];
+            if (sub.ref != ref) {
+                i += 1;
+                continue;
+            }
+            _ = self.subs.swapRemove(i);
+            _ = self.store.unsubscribe(sub.channel, sub.subscriber());
+            SubCtx.release(sub);
+        }
+    }
+
     fn markDead(self: *EpollServer, id: u32) void {
         const slot = self.slotPtr(id);
         if (slot.fd < 0) return;
+        self.unsubscribeConn(id, slot.gen);
         // Zero-interest connections are already CTL_DELeted (see
         // updateInterest); only registered fds need the syscall.
         if (slot.flags.interest_read or slot.flags.interest_write) {
@@ -859,6 +1088,36 @@ pub const EpollServer = struct {
     /// points into scratch or the in buffer).
     fn execLine(self: *EpollServer, id: u32, line: []const u8) ExecOutcome {
         const slot = self.slotPtr(id);
+        // SUBSCRIBE is connection state owned by this reactor
+        // (delivery queues, disconnect cleanup), so it is
+        // intercepted here for BOTH raw and VM execution —
+        // the guest never sees it. Cheap gate first: only a
+        // line whose first token could be SUBSCRIBE pays the
+        // full parse.
+        {
+            var start: usize = 0;
+            while (start < line.len and line[start] == ' ') : (start += 1) {}
+            if (start < line.len and line[start] == 'S' and
+                std.mem.startsWith(u8, line[start..], "SUBSCRIBE") and
+                (start + 9 == line.len or line[start + 9] == ' ' or
+                    (start + 10 == line.len and line[start + 9] == '\r')))
+            {
+                const parsed = Store.parseCommand(line);
+                if (!parsed.args_valid) {
+                    if (self.appendReplyBytes(id, "-ERR wrong number of arguments for SUBSCRIBE\n"))
+                        self.markDirtyAssumePending(id);
+                    return .ok;
+                }
+                const channel = parsed.tokens[1];
+                if (!Store.validToken(channel)) {
+                    if (self.appendReplyBytes(id, "-ERR key must be printable ASCII, 1-256 bytes\n"))
+                        self.markDirtyAssumePending(id);
+                    return .ok;
+                }
+                self.subscribeConn(id, channel);
+                return if (slot.fd < 0) .dead else .ok;
+            }
+        }
         if (self.executor) |executor| {
             // External executor (VM Zig): same durability
             // contract as raw — replies are held until the WAL
@@ -905,7 +1164,7 @@ pub const EpollServer = struct {
         else
             null;
         if (parsed.args_valid) switch (parsed.kind) {
-            .set, .del, .incr, .addset => self.wrote_wal = true,
+            .set, .del, .incr, .incrby, .decr, .addset, .delset, .expire => self.wrote_wal = true,
             else => {},
         };
         // Pass 5: every command executes directly on this reactor
@@ -1375,6 +1634,10 @@ pub const EpollServer = struct {
                     self.listen_pending = true; // accepted below
                     continue;
                 }
+                if (event.data.ptr == wake_ref) {
+                    sys.eventfdDrain(self.wake_fd);
+                    continue; // inbox drained below
+                }
                 const id = self.validRef(event.data.ptr) orelse continue;
                 // ERR first: masking it behind IN|RDHUP left a
                 // reset connection spinning the loop forever when
@@ -1416,7 +1679,11 @@ pub const EpollServer = struct {
             if (!self.accepts_paused and self.listen_pending) self.acceptReady();
 
             _ = try self.processReady();
+            self.drainInbox();
             self.sendDirty();
+            // Reclaim expired keys nobody touches again; one
+            // atomic load when no TTLs exist.
+            self.store.maybeSweepExpired();
         }
     }
 };

@@ -349,6 +349,15 @@ fn smokeMain() void {
     expectCmd(&c, "ADDSET s m1", "+OK", "ADDSET s m1 -> +OK");
     expectCmd(&c, "HASSET s m1", ":1", "HASSET s m1 -> :1");
     expectCmd(&c, "HASSET s m2", ":0", "HASSET s m2 -> :0");
+    expectCmd(&c, "CARD s", ":1", "CARD s -> :1");
+    expectCmd(&c, "DELSET s m1", ":1", "DELSET s m1 -> :1");
+    expectCmd(&c, "DELSET s m1", ":0", "DELSET s m1 again -> :0");
+    expectCmd(&c, "CARD s", ":0", "CARD s after DELSET -> :0");
+    expectCmd(&c, "INCRBY ctr 10", ":12", "INCRBY ctr 10 -> :12");
+    expectCmd(&c, "DECR ctr 2", ":10", "DECR ctr 2 -> :10");
+    expectCmd(&c, "TTL ctr", ":-1", "TTL ctr -> :-1");
+    expectCmd(&c, "EXPIRE ctr 100", ":1", "EXPIRE ctr 100 -> :1");
+    expectCmd(&c, "PUBLISH news hello", ":0", "PUBLISH no subscribers -> :0");
     expectCmd(&c, "DEL k1", ":1", "DEL k1 -> :1");
     expectCmd(&c, "GET k1", "$-1", "GET k1 after DEL -> $-1");
     expectCmdPrefix(&c, "BOGUS x", "-ERR", "BOGUS x -> -ERR");
@@ -456,7 +465,7 @@ fn smokeMain() void {
         .extra = &.{ "--tls-cert", certs ++ "/srv.crt", "--tls-key", certs ++ "/srv.key", "--tls-ca", certs ++ "/ca.crt" },
     });
     // openssl s_client stays open until the server closes, so send
-    // QUIT after PING; the server replies +PONG then +BYE and closes.
+    // QUIT after PING; the server replies +PONG then closes silently.
     // (startServer's plaintext readiness probe gets EOF from the
     // TLS listener, same as before.)
     const with_cert = runCapture(&.{
@@ -562,11 +571,13 @@ fn multiMain() void {
             lines.append(gpa, std.fmt.allocPrint(gpa, "SET q{d} x", .{i}) catch fail("OOM")) catch fail("OOM");
             expected.append(gpa, "+OK") catch fail("OOM");
         }
-        lines.append(gpa, "QUIT") catch fail("OOM");
-        expected.append(gpa, "+BYE") catch fail("OOM");
-        expectReplies(c2.pipeline(lines.items), expected.items, "QUIT behind 100 pipelined SETs -> +BYE last");
-        const rest = c2.readLine() catch fail("read after +BYE");
-        check(rest.len == 0, "connection closed after +BYE");
+        // QUIT has no reply (spec): pipeline() reads one reply
+        // per line sent, so send QUIT after reading the 100
+        // +OK replies, then prove the close is silent.
+        expectReplies(c2.pipeline(lines.items), expected.items, "100 pipelined SETs before QUIT -> +OK each");
+        c2.sendAll("QUIT\n") catch fail("send QUIT");
+        const rest = c2.readLine() catch fail("read after QUIT");
+        check(rest.len == 0, "connection closed after QUIT");
         c2.close();
     }
 
@@ -576,6 +587,33 @@ fn multiMain() void {
         for (&threads) |*t| t.* = std.Thread.spawn(.{}, incrWorker, .{@as(u16, 5561)}) catch fail("thread spawn");
         for (threads) |t| t.join();
         expectCmd(&c, "GET shared-ctr", "$16000", "8 conns x 2000 INCR same key -> exact 16000");
+    }
+
+    // --- Pub/sub: subscribe, publish from another conn, delivery ---
+    {
+        var sub = Client.connect(5561, 15) catch fail("connect sub");
+        var publisher = Client.connect(5561, 15) catch fail("connect pub");
+        expectCmd(&sub, "SUBSCRIBE news", "+OK 1", "SUBSCRIBE news -> +OK 1");
+        expectCmd(&sub, "SUBSCRIBE news", "+OK 1", "SUBSCRIBE news again idempotent -> +OK 1");
+        expectCmd(&sub, "SUBSCRIBE sports", "+OK 2", "SUBSCRIBE sports -> +OK 2");
+        expectCmd(&publisher, "PUBLISH news hello", ":1", "PUBLISH news -> :1 queued");
+        const delivery = sub.readLine() catch fail("read delivery");
+        check(std.mem.eql(u8, delivery, "! news hello"), "delivery -> ! news hello");
+        expectCmd(&publisher, "PUBLISH other x", ":0", "PUBLISH no subscribers -> :0");
+        // MEMBERS multi-line over the wire.
+        expectCmd(&publisher, "ADDSET ms b", "+OK", "ADDSET ms b");
+        expectCmd(&publisher, "ADDSET ms a", "+OK", "ADDSET ms a");
+        publisher.sendAll("MEMBERS ms\n") catch fail("send MEMBERS");
+        const hdr = publisher.readLine() catch fail("MEMBERS header");
+        check(std.mem.eql(u8, hdr, "*2"), "MEMBERS header -> *2");
+        const m1 = publisher.readLine() catch fail("MEMBERS m1");
+        check(std.mem.eql(u8, m1, "$a"), "MEMBERS first -> $a");
+        const m2 = publisher.readLine() catch fail("MEMBERS m2");
+        check(std.mem.eql(u8, m2, "$b"), "MEMBERS second -> $b");
+        sub.close();
+        sleepMs(200);
+        expectCmd(&publisher, "PUBLISH news again", ":0", "PUBLISH after subscriber disconnect -> :0");
+        publisher.close();
     }
 
     // --- CRASH with cross-core work in flight ---
@@ -760,23 +798,23 @@ fn vmMain() void {
     vmCmd(&c, "HASSET hit", "HASSET s m1", ":1");
     vmCmd(&c, "HASSET miss", "HASSET s m2", ":0");
     vmCmd(&c, "VERSION v1", "VERSION", "+VM1");
-    vmCmd(&c, "unknown", "BOGUS x", "-ERR unknown command 'BOGUS'");
+    vmCmd(&c, "unknown", "BOGUS x", "-ERR unknown command");
     // H-prefixed non-HOTSWAP lines still reach the guest.
-    vmCmd(&c, "HOTSWAPX unknown", "HOTSWAPX", "-ERR unknown command 'HOTSWAPX'");
+    vmCmd(&c, "HOTSWAPX unknown", "HOTSWAPX", "-ERR unknown command");
     // Token validation edges (guest SWAR validToken).
     vmCmd(&c, "SET boundary token", "SET !~!~!~!~ v", "+OK");
     vmCmd(&c, "GET boundary token", "GET !~!~!~!~", "$v");
     vmCmd(&c, "SET 9-char token", "SET 123456789 abcdefghi", "+OK");
     vmCmd(&c, "GET 9-char token", "GET 123456789", "$abcdefghi");
-    vmCmd(&c, "SET DEL byte in key", "SET bad\x7fkey v", "-ERR key/value must be printable ASCII, max 256 bytes, no spaces");
-    vmCmd(&c, "SET ctrl byte in value", "SET k bad\x01value", "-ERR key/value must be printable ASCII, max 256 bytes, no spaces");
+    vmCmd(&c, "SET DEL byte in key", "SET bad\x7fkey v", "-ERR key must be printable ASCII, 1-256 bytes");
+    vmCmd(&c, "SET ctrl byte in value", "SET k bad\x01value", "-ERR value must be printable ASCII, 1-4096 bytes");
     {
         const long_key = gpa.alloc(u8, 257) catch fail("OOM");
         @memset(long_key, 'a');
         const line = std.fmt.allocPrint(gpa, "SET {s} v", .{long_key}) catch fail("OOM");
-        vmCmd(&c, "SET 257-char key", line, "-ERR key/value must be printable ASCII, max 256 bytes, no spaces");
+        vmCmd(&c, "SET 257-char key", line, "-ERR key must be printable ASCII, 1-256 bytes");
     }
-    vmCmd(&c, "GET bad key", "GET bad\x7fkey", "-ERR bad key");
+    vmCmd(&c, "GET bad key", "GET bad\x7fkey", "-ERR key must be printable ASCII, 1-256 bytes");
 
     // Spawn + send between actors.
     vmCmd(&c, "SPAWN returns new actor id", "SPAWN", ":8");
@@ -806,7 +844,9 @@ fn vmMain() void {
         vm_failures.append(gpa, "CRASH closes connection") catch {};
     }
     vmCmd(&other, "other conn after CRASH", "PING", "+PONG");
-    vmCmd(&other, "QUIT", "QUIT", "+BYE");
+    other.sendAll("QUIT\n") catch {};
+    const quit_rest = other.readLine() catch fail("read after vm QUIT");
+    checkVm("QUIT silent close", quit_rest, "");
     other.close();
     c.close();
 

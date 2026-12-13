@@ -57,7 +57,7 @@ fn connIdle(actor: *Actor) anyerror!void {
             const reply = "-ERR line too long\n";
             ctx.writer.interface.writeAll(reply) catch return error.ConnectionClosed;
             ctx.writer.interface.flush() catch return error.ConnectionClosed;
-            return;
+            return error.ConnectionClosed;
         },
         else => return error.ConnectionClosed,
     };
@@ -71,10 +71,12 @@ fn connIdle(actor: *Actor) anyerror!void {
         return;
     };
     defer ctx.allocator.free(reply);
+    // QUIT: no reply (spec), just close. execute() returns an
+    // empty reply for it; every other reply is one line.
+    if (reply.len == 0) return error.ConnectionClosed;
     ctx.writer.interface.writeAll(reply) catch return error.ConnectionClosed;
     ctx.writer.interface.writeAll("\n") catch return error.ConnectionClosed;
     ctx.writer.interface.flush() catch return error.ConnectionClosed;
-    if (std.mem.eql(u8, reply, "+BYE")) return error.ConnectionClosed;
 }
 
 fn connCleanup(actor: *Actor) void {

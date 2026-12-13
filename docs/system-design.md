@@ -9,7 +9,7 @@ achieved: [concurrency.md](concurrency.md). VM detail:
 ## Spec
 
 TCP, line-delimited, one-line replies. Default port 5555 (Zig) /
-5556 (Erlang in examples). Tokens are space-free, max 256 bytes.
+5556 (Erlang in examples). Keys/members/channels space-free printable, 1-256 bytes; values/messages 1-4096 bytes. Exact spec: [protocol.md](protocol.md).
 
 | Command | Reply | Meaning |
 |---|---|---|
@@ -17,11 +17,15 @@ TCP, line-delimited, one-line replies. Default port 5555 (Zig) /
 | `SET <key> <value>` | `+OK` | write plain value |
 | `GET <key>` | `$<value>` or `$-1` | read (counters read as decimal) |
 | `DEL <key>` | `:1` / `:0` | delete value/counter/set |
-| `INCR <key>` | `:<total>` | G-Counter increment |
+| `INCR` / `INCRBY` / `DECR` | `:<total>` | PN-Counter |
 | `ADDSET <key> <member>` | `+OK` | OR-Set add |
 | `HASSET <key> <member>` | `:1` / `:0` | OR-Set membership |
+| `DELSET <key> <member>` | `:1` / `:0` | OR-Set remove |
+| `CARD` / `MEMBERS` | `:<n>` / `*<n>` + lines | set size / sorted members |
+| `EXPIRE` / `TTL` | `:1`/`:0` / `:<secs>` | per-key deadline |
+| `PUBLISH` / `SUBSCRIBE` | `:<queued>` / `+OK <n>` | node-local pub/sub, `!` deliveries |
 | `CRASH` | — (connection dies) | kill only this connection/actor |
-| `QUIT` | `+OK`, then close | clean close |
+| `QUIT` | — (silent close) | clean close |
 
 VM guest adds actor commands (`SPAWN`, `SEND`, `SPIN`, `HOTSWAP`)
 through the same line protocol; see `zig/src/vm_guest.zig`.
@@ -50,7 +54,7 @@ flowchart LR
 |---|---|---|
 | Connection layer | epoll reactors, 32 B slots (`event_loop.zig`) | process per conn, 64 acceptors (`beat_conn`, `beat_acceptor`) |
 | Store | sharded hash maps, 16 B small values (`kv.zig`) | ETS + 32 writer shards (`beat_kv`, `beat_kv_shard`) |
-| CRDTs | G-Counter, OR-Set (`crdt.zig`) | same (`beat_crdt`) |
+| CRDTs | PN-Counter, OR-Set (`crdt.zig`) | same (`beat_crdt`) |
 | WAL | one file, group commit (`wal.zig`) | per-shard files, group commit |
 | Snapshots | line format + SHA-256 (`snapshot.zig`) | term dump, pause/rotate/resume |
 | Gossip | SWIM-lite UDP + TCP fallback (`gossip.zig`) | gossip + anti-entropy (`beat_gossip`) |
@@ -92,7 +96,7 @@ short TCP connection fallback with identical bytes where UDP is
 blocked. Incoming ops apply through the same shard-mutex + WAL path
 as local writes, so replicated state is durable here too.
 
-**CRDT merge:** G-Counter merges by per-node max (INCR records carry
+**CRDT merge:** PN-Counter halves merge by per-node max (INCR/NEGCR records carry
 absolute per-node values, so duplicate delivery never double-counts).
 OR-Set merges by union of add/remove tags; a remove only removes
 tags the remover observed — concurrent add wins.

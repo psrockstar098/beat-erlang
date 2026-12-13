@@ -253,6 +253,17 @@ pub fn milliNow() i64 {
     return ts.sec * 1000 + @divTrunc(ts.nsec, 1_000_000);
 }
 
+/// Wall-clock milliseconds since the epoch (CLOCK_REALTIME).
+/// Expiry deadlines are wall-clock instants: they persist in
+/// the WAL/snapshot and replicate to peers, so they must mean
+/// the same thing after a restart and on another node
+/// (modulo clock skew) — monotonic time means neither.
+pub fn wallMilliNow() i64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(linux.CLOCK.REALTIME, &ts);
+    return ts.sec * 1000 + @divTrunc(ts.nsec, 1_000_000);
+}
+
 /// Sleep for `ns` nanoseconds (raw nanosleep syscall). Zig 0.17 removed
 /// `std.Thread.sleep`; the std replacement needs an Io instance, which
 /// plain worker threads do not have.

@@ -217,6 +217,12 @@ pub const UringServer = struct {
         var commands: usize = 0;
         while (commands < 32) {
             const nl = simd_mod.indexOfNewline(conn.line_buf.items) orelse break;
+            if (nl > 8192) {
+                conn.out_buf.appendSlice(self.allocator, "-ERR line too long\n") catch return false;
+                conn.line_buf.clearRetainingCapacity();
+                conn.close_after_send = true;
+                break;
+            }
             const line = conn.line_buf.items[0..nl];
             const result = blk: {
                 break :blk self.store.executeInto(line, &conn.out_buf) catch |err| {

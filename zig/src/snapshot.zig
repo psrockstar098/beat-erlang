@@ -3,10 +3,16 @@
 //! Format (all tokens are single, space-free, so the format is line based):
 //!   SNAP1
 //!   SHA256 <hex of the body that follows>
-//!   K <key> <value>            plain KV pair
-//!   C <key> <node:count,...>   G-Counter state
+//!   K <key> <value>            plain KV pair (value <=4096)
+//!   C <key> <pos>;<neg>        PN-Counter state (each half
+//!                              node:count,...; pre-PN snapshots
+//!                              have no ';' and load pos-only)
 //!   S <key> <member> <tag>     one OR-Set add tag
 //!   R <key> <member> <tag>     one OR-Set remove tombstone
+//!   E <key> <deadline_ms>      wall-clock expiry deadline
+//! Expired keys are skipped on save (deadline in the past):
+//! recovery must not resurrect them. WAL replay after load
+//! still applies the EXPIREAT record either way.
 //!
 //! Written to `<path>.tmp` then atomically renamed over `<path>`, so a
 //! crash mid-snapshot never leaves a half-written snapshot behind. The
@@ -38,12 +44,21 @@ const Store = kv_mod.Store;
 pub const max_snapshot_bytes: usize = 1024 * 1024 * 1024;
 
 fn saveShard(shard: *Store.Shard, allocator: std.mem.Allocator, w: *std.Io.Writer) !void {
+    const now = sys.wallMilliNow();
+    const expired = struct {
+        fn call(sh: *Store.Shard, key: []const u8, now_ms: i64) bool {
+            const deadline = Store.shardDeadline(sh, key) orelse return false;
+            return deadline <= now_ms;
+        }
+    }.call;
     var vit = shard.values.iterator();
     while (vit.next()) |e| {
+        if (expired(shard, e.key_ptr.slice(), now)) continue;
         try w.print("K {s} {s}\n", .{ e.key_ptr.slice(), e.value_ptr.slice() });
     }
     var cit = shard.counters.iterator();
     while (cit.next()) |e| {
+        if (expired(shard, e.key_ptr.slice(), now)) continue;
         const text = try e.value_ptr.serialize(allocator);
         defer allocator.free(text);
         try w.print("C {s} {s}\n", .{ e.key_ptr.slice(), text });
@@ -51,12 +66,20 @@ fn saveShard(shard: *Store.Shard, allocator: std.mem.Allocator, w: *std.Io.Write
     var sit = shard.sets.iterator();
     while (sit.next()) |e| {
         const key = e.key_ptr.slice();
+        if (expired(shard, key, now)) continue;
         for (e.value_ptr.adds.items) |*pair| {
             try w.print("S {s} {s} {s}\n", .{ key, pair.member.slice(), pair.tag.slice() });
         }
         for (e.value_ptr.removesItems()) |*pair| {
             try w.print("R {s} {s} {s}\n", .{ key, pair.member.slice(), pair.tag.slice() });
         }
+    }
+    var eit = shard.expiry.iterator();
+    while (eit.next()) |e| {
+        if (e.value_ptr.* <= now) continue;
+        // Orphan deadline (no namespace): nothing to expire.
+        if (!Store.shardKeyExists(shard, e.key_ptr.slice())) continue;
+        try w.print("E {s} {d}\n", .{ e.key_ptr.slice(), e.value_ptr.* });
     }
 }
 
@@ -179,7 +202,7 @@ fn loadWithCap(store: *Store, path: []const u8, cap: usize) !usize {
             applied += 1;
         } else if (std.mem.eql(u8, kind, "C")) {
             const text = it.next() orelse continue;
-            var counter_src = try @import("crdt.zig").GCounter.deserialize(allocator, text);
+            var counter_src = try @import("crdt.zig").PNCounter.deserialize(allocator, text);
             defer counter_src.deinit(allocator);
             try store.mergeCounter(key, &counter_src);
             applied += 1;
@@ -194,6 +217,11 @@ fn loadWithCap(store: *Store, path: []const u8, cap: usize) !usize {
             } else {
                 try store.addSetDirect(key, member, tag);
             }
+            applied += 1;
+        } else if (std.mem.eql(u8, kind, "E")) {
+            const text = it.next() orelse continue;
+            const deadline = std.fmt.parseInt(i64, text, 10) catch continue;
+            try store.setExpiryDirect(key, deadline);
             applied += 1;
         }
     }

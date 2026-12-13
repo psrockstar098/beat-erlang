@@ -65,16 +65,20 @@ TCP, line-delimited commands ending `\n`, one-line replies:
 | `SET <key> <value>` | `+OK` |
 | `GET <key>` | `$<value>` or `$-1` |
 | `DEL <key>` | `:1` if deleted, `:0` if absent |
-| `INCR <key>` | `:<new integer>` (counter, starts at 0; CRDT-backed) |
+| `INCR <key>` / `INCRBY <key> <delta>` / `DECR <key> [delta]` | `:<total>` (PN-Counter CRDT) |
 | `ADDSET <key> <member>` | `+OK` (OR-Set add) |
 | `HASSET <key> <member>` | `:1` / `:0` |
+| `DELSET <key> <member>` | `:1` / `:0` (OR-Set remove) |
+| `CARD <key>` / `MEMBERS <key>` | `:<n>` / `*<n>` + `$<member>` lines, sorted |
+| `EXPIRE <key> <secs>` / `TTL <key>` | `:1` / `:0` / `:<secs>` / `:-1` / `:-2` |
+| `PUBLISH <chan> <msg>` / `SUBSCRIBE <chan>` | `:<queued>` / `+OK <n>`, then `! <chan> <msg>` deliveries |
 | `CRASH` | crashes only this connection's actor, then closes the connection; the server keeps running |
 | `QUIT` | closes the connection |
 | unknown / malformed | `-ERR <message>` |
 
-Keys/values are single tokens, no spaces, printable ASCII, max 256 bytes each.
+Keys/members/channels are single tokens, no spaces, printable ASCII, 1-256 bytes; values/messages 1-4096 bytes. Full spec: `docs/protocol.md`; Zig-lane notes: `docs/protocol-extensions.md`.
 
-Persistence: `SET`/`DEL`/`INCR`/`ADDSET` are WAL-logged (fsync per record)
+Persistence: mutations are WAL-logged (group-commit fsync before replies)
 and survive a `SIGKILL` restart. Replication: with `--peers`, mutations
 replicate to peers eventually (within ~5 s).
 
@@ -96,7 +100,7 @@ or **planned** (interface + design doc only, no implementation).
 | Snapshots (digest-verified, atomic rename) | `snapshot.zig` | hand-built | Done, tested |
 | KV store + wire protocol | `kv.zig` | hand-built | Done, tested live |
 | LSM-tree storage | `lsm.zig` | **C-library-backed: RocksDB 8.9.1 via its C API** | Done, tested — `lsm backend: rocksdb (available=true)`; KV writes through to RocksDB; falls back to WAL+memory if open fails |
-| G-Counter + OR-Set CRDTs | `crdt.zig` | hand-built | Done, tested (merge, add-wins) |
+| PN-Counter + OR-Set CRDTs | `crdt.zig` | hand-built | Done, tested (merge, add-wins) |
 | Gossip (SWIM-lite + anti-entropy replication) | `gossip.zig` | hand-built | Done, tested live — UDP SWIM-lite **plus a TCP fallback**, which is what actually replicates here (UDP `sendto` returns EPERM even to loopback on this VM) |
 | Vectorized hashing / key comparison | `simd.zig` | hand-built @Vector **+ C/asm-library-backed: OpenSSL EVP SHA-256** | Done, tested — @Vector 4-lane FNV-1a (used by the WAL checksum hot path, proven equal to scalar); SHA-256 is OpenSSL EVP. @Vector is labelled hand-built SIMD, not an "asm library" |
 | NUMA-aware allocation (`mbind`) | `numa.zig` | hand-built | Done, tested — parses `/sys/devices/system/node/online`; 1 node on this VM, reported honestly |

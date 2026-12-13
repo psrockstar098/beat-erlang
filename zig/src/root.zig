@@ -12,6 +12,7 @@ pub const event_loop = @import("event_loop.zig");
 pub const wal = @import("wal.zig");
 pub const snapshot = @import("snapshot.zig");
 pub const kv = @import("kv.zig");
+pub const pubsub = @import("pubsub.zig");
 pub const lsm = @import("lsm.zig");
 pub const crdt = @import("crdt.zig");
 pub const gossip = @import("gossip.zig");
@@ -36,6 +37,8 @@ test {
     _ = wal;
     _ = snapshot;
     _ = kv;
+    _ = pubsub;
+    _ = event_loop;
     _ = lsm;
     _ = crdt;
     _ = gossip;

@@ -34,7 +34,7 @@ including where Zig loses:
 - [x] **Actors + supervision** — self-healing restarts; VM variant adds WASM isolation, fuel budgets, hot-swap. [docs/vm.md](docs/vm.md)
 - [x] **500k connections** — SO_REUSEPORT reactors, key-sharded store, work-stealing. [docs/concurrency.md](docs/concurrency.md)
 - [x] **Durable state** — WAL group commit + snapshots + RocksDB LSM; SIGKILL-safe, ~2 ms power-loss window. [docs/system-design.md](docs/system-design.md)
-- [x] **Distributed** — SWIM-lite gossip replication, CRDTs (G-Counter, OR-Set).
+- [x] **Distributed** — SWIM-lite gossip replication, CRDTs (PN-Counter, OR-Set).
 - [x] **mTLS** — OpenSSL 3.0, tested live; C and Go SDKs with pooling, reconnect, batching. [docs/sdk.md](docs/sdk.md)
 - [x] **SIMD + lock-free** — `@Vector` hash, OpenSSL SHA-256 (asm), hand-built MPMC/SPSC queues.
 - [x] **io_uring** — multi-reactor opt-in `--uring` (one ring/worker, SO_REUSEPORT, batched WAL barrier + one submit per CQE batch); CI-benched 2026-12-12 (below); epoll multi stays default: same speed, ~11× less memory.
@@ -141,7 +141,7 @@ registered buffers, not more rings.
 | Actors + supervision | Hand-built; VM variant = WASM actors | Built-in OTP |
 | Multi-core | SO_REUSEPORT reactors, key-sharded store, work-stealing | Built-in schedulers |
 | Storage | WAL (group commit) + snapshots + RocksDB LSM | per-shard WAL files (group commit) + snapshots + ETS |
-| Replication | Gossip (SWIM-lite), CRDTs (G-Counter, OR-Set) | Gossip, CRDTs |
+| Replication | Gossip (SWIM-lite), CRDTs (PN-Counter, OR-Set) | Gossip, CRDTs |
 | mTLS | OpenSSL 3.0, tested live | OTP `ssl`, tested live |
 | SIMD | `@Vector` hash, OpenSSL SHA-256 (asm) | — |
 | Lock-free queues | Hand-built MPMC + SPSC | Built-in |

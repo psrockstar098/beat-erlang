@@ -5,7 +5,7 @@
 //!   `ACK <from> <seq> <gossip_port>` — liveness probes.
 //!   No ACK within 3s -> suspect; within 8s -> dead.
 //! * `OP <from> <gossip_port> <wal-payload>` — a replicated mutation
-//!   (SET/DEL/INCR/ADDSET). Applied through
+//!   (SET/DEL/INCR/NEGCR/ADDSET/REMSET/EXPIREAT). Applied through
 //!   `Store.applyReplicated`, so it is WAL-logged here.
 //! * `SYNC_REQ <from> <gossip_port>` — anti-entropy: the peer
 //!   answers with its full state as a burst of `OP` messages (plain
@@ -358,12 +358,18 @@ pub const Gossip = struct {
     /// time. Any batch failure falls back to the sequential
     /// UDP-then-TCP path, so replication semantics do not change.
     pub fn replicate(self: *Gossip, op_payload: []const u8) void {
+        // Stack fast path; a SET with a 4096-byte value takes
+        // the heap path. Legitimate payloads are bounded by
+        // Store.validateReplicatedPayload's cap.
         var buf: [2048]u8 = undefined;
-        const msg = std.fmt.bufPrint(&buf, "OP {s} {d} {s}", .{ self.node_id, self.gossip_port, op_payload }) catch {
-            // Legitimate payloads are <= ~800B (256B tokens), so
-            // this means a producer bug; never drop silently.
-            std.debug.print("gossip: replicate payload of {d}B exceeds {d}B buffer; op not replicated\n", .{ op_payload.len, buf.len });
-            return;
+        var heap_msg: ?[]u8 = null;
+        defer if (heap_msg) |m| self.allocator.free(m);
+        const msg = std.fmt.bufPrint(&buf, "OP {s} {d} {s}", .{ self.node_id, self.gossip_port, op_payload }) catch blk: {
+            heap_msg = std.fmt.allocPrint(self.allocator, "OP {s} {d} {s}", .{ self.node_id, self.gossip_port, op_payload }) catch {
+                std.debug.print("gossip: replicate payload of {d}B dropped (OOM)\n", .{op_payload.len});
+                return;
+            };
+            break :blk heap_msg.?;
         };
         // Snapshot the (live) peer addresses under the lock, then send
         // outside it: the TCP fallback does a blocking connect, and a
@@ -515,7 +521,7 @@ pub const Gossip = struct {
             sys.close(fd);
             _ = self.tcp_conns.fetchSub(1, .release);
         }
-        var buf: [4096]u8 = undefined;
+        var buf: [16384]u8 = undefined;
         var len: usize = 0;
         while (self.running.load(.acquire)) {
             const n = sys.recv(fd, buf[len..], 0) catch break;
@@ -548,7 +554,11 @@ pub const Gossip = struct {
         return std.mem.eql(u8, token, "SET") or
             std.mem.eql(u8, token, "DEL") or
             std.mem.eql(u8, token, "INCR") or
-            std.mem.eql(u8, token, "ADDSET");
+            std.mem.eql(u8, token, "NEGCR") or
+            std.mem.eql(u8, token, "ADDSET") or
+            std.mem.eql(u8, token, "REMSET") or
+            std.mem.eql(u8, token, "EXPIREAT") or
+            std.mem.eql(u8, token, "PERSIST");
     }
 
     /// `tcp` means the source port is ephemeral, so the sender is
@@ -692,8 +702,9 @@ pub const Gossip = struct {
     /// overlong line would kill the batched TCP connection).
     fn sendFullState(self: *Gossip, to: *const sys.SockaddrIn) void {
         const store = self.store;
-        // Longest payload the peer will accept (see above).
-        const max_payload = 1024;
+        // Longest payload the peer will accept (SET with a
+        // 4096-byte value; see validateReplicatedPayload).
+        const max_payload = 8192;
         var skipped_oversize: usize = 0;
         var tcp_fd: ?sys.fd_t = null;
         defer if (tcp_fd) |fd| {
@@ -718,11 +729,18 @@ pub const Gossip = struct {
             {
                 shard.mutex.lock();
                 defer shard.mutex.unlock();
+                const now_ms = sys.wallMilliNow();
+                const expired = struct {
+                    fn call(sh: *kv_mod.Store.Shard, key: []const u8, now: i64) bool {
+                        const deadline = kv_mod.Store.shardDeadline(sh, key) orelse return false;
+                        return deadline <= now;
+                    }
+                }.call;
                 var vit = shard.values.iterator();
                 while (vit.next()) |e| {
-                    // A values entry shadowed by a counter (pre-mirror-removal
-                    // state) is skipped: counters are sent as INCR below.
-                    if (shard.counters.contains(e.key_ptr.*)) continue;
+                    // Namespaces are independent: a value and a
+                    // counter on one key both sync.
+                    if (expired(shard, e.key_ptr.slice(), now_ms)) continue;
                     const payload_len = "SET ".len + e.key_ptr.slice().len + 1 + e.value_ptr.slice().len;
                     if (payload_len > max_payload) {
                         skipped_oversize += 1;
@@ -733,20 +751,30 @@ pub const Gossip = struct {
                 }
                 var cit = shard.counters.iterator();
                 while (cit.next()) |e| {
-                    var entry_index: usize = 0;
-                    while (e.value_ptr.entryAt(entry_index)) |entry| : (entry_index += 1) {
-                        // 20 = max digits of an i64 value.
-                        const payload_len = "INCR ".len + e.key_ptr.slice().len + 1 + entry.node.len + 1 + 20;
-                        if (payload_len > max_payload) {
-                            skipped_oversize += 1;
-                            continue;
+                    if (expired(shard, e.key_ptr.slice(), now_ms)) continue;
+                    // Both PN halves: pos as INCR, neg as NEGCR,
+                    // absolute per-node values (max-merge).
+                    const halves = [_]struct { verb: []const u8, half: ?*const @import("crdt.zig").GCounter }{
+                        .{ .verb = "INCR", .half = &e.value_ptr.pos },
+                        .{ .verb = "NEGCR", .half = if (e.value_ptr.neg) |neg| neg else null },
+                    };
+                    for (halves) |h| {
+                        const half = h.half orelse continue;
+                        var entry_index: usize = 0;
+                        while (half.entryAt(entry_index)) |entry| : (entry_index += 1) {
+                            const payload_len = h.verb.len + 1 + e.key_ptr.slice().len + 1 + entry.node.len + 1 + 20;
+                            if (payload_len > max_payload) {
+                                skipped_oversize += 1;
+                                continue;
+                            }
+                            const msg = std.fmt.allocPrint(self.allocator, "OP {s} {d} {s} {s} {s} {d}", .{ self.node_id, self.gossip_port, h.verb, e.key_ptr.slice(), entry.node, entry.value }) catch continue;
+                            msgs.append(self.allocator, msg) catch self.allocator.free(msg);
                         }
-                        const msg = std.fmt.allocPrint(self.allocator, "OP {s} {d} INCR {s} {s} {d}", .{ self.node_id, self.gossip_port, e.key_ptr.slice(), entry.node, entry.value }) catch continue;
-                        msgs.append(self.allocator, msg) catch self.allocator.free(msg);
                     }
                 }
                 var sit = shard.sets.iterator();
                 while (sit.next()) |e| {
+                    if (expired(shard, e.key_ptr.slice(), now_ms)) continue;
                     for (e.value_ptr.adds.items) |*pair| {
                         const payload_len = "ADDSET ".len + e.key_ptr.slice().len + 1 + pair.member.slice().len + 1 + pair.tag.slice().len;
                         if (payload_len > max_payload) {
@@ -756,6 +784,30 @@ pub const Gossip = struct {
                         const msg = std.fmt.allocPrint(self.allocator, "OP {s} {d} ADDSET {s} {s} {s}", .{ self.node_id, self.gossip_port, e.key_ptr.slice(), pair.member.slice(), pair.tag.slice() }) catch continue;
                         msgs.append(self.allocator, msg) catch self.allocator.free(msg);
                     }
+                    // Tombstones sync too: omitting them (the old
+                    // behavior) resurrected DELSET-removed
+                    // members on every anti-entropy round.
+                    for (e.value_ptr.removesItems()) |*pair| {
+                        const payload_len = "REMSET ".len + e.key_ptr.slice().len + 1 + pair.member.slice().len + 1 + pair.tag.slice().len;
+                        if (payload_len > max_payload) {
+                            skipped_oversize += 1;
+                            continue;
+                        }
+                        const msg = std.fmt.allocPrint(self.allocator, "OP {s} {d} REMSET {s} {s} {s}", .{ self.node_id, self.gossip_port, e.key_ptr.slice(), pair.member.slice(), pair.tag.slice() }) catch continue;
+                        msgs.append(self.allocator, msg) catch self.allocator.free(msg);
+                    }
+                }
+                // Deadlines last per shard, after the state they
+                // expire: a peer applying in order never sees
+                // EXPIREAT for a key it has not received yet
+                // (and storing an orphan deadline would be
+                // harmless anyway).
+                var eit = shard.expiry.iterator();
+                while (eit.next()) |e| {
+                    if (e.value_ptr.* <= now_ms) continue;
+                    if (!kv_mod.Store.shardKeyExists(shard, e.key_ptr.slice())) continue;
+                    const msg = std.fmt.allocPrint(self.allocator, "OP {s} {d} EXPIREAT {s} {d}", .{ self.node_id, self.gossip_port, e.key_ptr.slice(), e.value_ptr.* }) catch continue;
+                    msgs.append(self.allocator, msg) catch self.allocator.free(msg);
                 }
             }
             // UDP broke mid-sync (first sendToAddr fell back and
@@ -786,7 +838,7 @@ pub const Gossip = struct {
 
     fn logSkippedOversize(count: usize) void {
         std.debug.print(
-            "gossip: full-state sync skipped {d} oversize entr{s} (payload > 1024B; peer would reject)\n",
+            "gossip: full-state sync skipped {d} oversize entr{s} (payload > 8192B; peer would reject)\n",
             .{ count, if (count == 1) "y" else "ies" },
         );
     }
@@ -1139,7 +1191,7 @@ test "gossip: full-state sync batches one TCP connection, skips oversize" {
     // Regression: sendFullState silently dropped entries whose
     // formatted message exceeded 2048B and, on UDP-blocked hosts,
     // opened one TCP connection per key. Now the whole sync is
-    // one connection and oversize entries (payload > 1024B, which
+    // one connection and oversize entries (payload > 8192B, which
     // the peer's validator rejects) are skipped + logged.
     const alloc = std.testing.allocator;
     var store = kv_mod.Store.init(alloc, "node-a", null, null);
@@ -1149,8 +1201,9 @@ test "gossip: full-state sync batches one TCP connection, skips oversize" {
     _ = try store.incr("sync-ctr");
     const tag = try store.addSet("sync-set", "m1");
     alloc.free(tag);
-    // Oversize value, only reachable via an unvalidated load path.
-    const big: [2000]u8 = @splat('v');
+    // Oversize value (>4096), only reachable via an unvalidated
+    // load path; its sync payload exceeds the 8192 cap.
+    const big: [9000]u8 = @splat('v');
     try store.putValueDirect("sync-big", &big);
 
     var gossip = Gossip{

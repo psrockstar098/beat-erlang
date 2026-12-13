@@ -212,10 +212,10 @@ pub const TlsServer = struct {
                 };
                 self.allocator.free(owned);
                 defer self.allocator.free(reply);
-                const quit = std.mem.eql(u8, reply, "+BYE");
+                // QUIT: empty reply, close without writing.
+                if (reply.len == 0) return;
                 _ = c.SSL_write(ssl, reply.ptr, @intCast(reply.len));
                 _ = c.SSL_write(ssl, "\n", 1);
-                if (quit) return;
             }
         }
     }

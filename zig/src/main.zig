@@ -3,20 +3,23 @@
 //!
 //! Wire protocol (TCP, line-delimited, one-line replies; default port 5555):
 //!   PING                 -> +PONG
-//!   SET <key> <value>    -> +OK
+//!   SET <key> <value>    -> +OK   (value 1-4096 bytes)
 //!   GET <key>            -> $<value> | $-1
 //!   DEL <key>            -> :1 | :0
-//!   INCR <key>           -> :<new integer>  (G-Counter CRDT)
-//!   ADDSET <key> <member>-> +OK             (OR-Set CRDT)
-//!   HASSET <key> <member>-> :1 | :0
+//!   INCR/INCRBY/DECR     -> :<total>  (PN-Counter CRDT)
+//!   ADDSET/HASSET/DELSET -> +OK / :1|:0 / :1|:0  (OR-Set CRDT)
+//!   CARD/MEMBERS         -> :<n> / *<n> + $<member> lines
+//!   EXPIRE/TTL           -> :1|:0 / :<seconds>|-1|-2
+//!   PUBLISH/SUBSCRIBE    -> :<queued> / +OK <n>, then ! deliveries
 //!   CRASH                -> kills only this connection's actor
-//!   QUIT                 -> close connection
+//!   QUIT                 -> close connection (no reply)
 //!   anything else        -> -ERR <message>
+//! Exact wire spec: docs/protocol.md (repo root docs/).
 //!
 //! CLI:
 //!   beat-zig --port <n> --data-dir <path> [--peers host:port,...]
 //!            [--node <name>] [--tls-cert <f> --tls-key <f> --tls-ca <f>]
-//!            [--quic] [--uring] [--no-uring] [--epoll] [--threaded] [--snapshot-secs <n>]
+//!            [--quic] [--uring] [--no-uring] [--epoll] [--threaded] [--snapshot-secs <n>] [--lsm] [--no-wal]
 //!            [--workers <n|auto>] [--vm [--vm-admin]]
 //!
 //! Workers: --workers 1 is the single-core epoll path (the
@@ -105,6 +108,15 @@ const Config = struct {
     vm_actors: usize = vm_mod.default_actors,
     vm_fuel: u64 = vm_mod.default_fuel,
     vm_module: ?[]const u8 = null,
+    /// LSM (RocksDB) mirror is opt-in: opening it by default
+    /// cost RSS on every node for a mirror the WAL already
+    /// makes redundant. --lsm enables it when available.
+    lsm: bool = false,
+    /// Ephemeral mode: no WAL, no snapshot load/save, no
+    /// data-dir writes. State dies with the process; for
+    /// presence/counter sidecars that prefer RSS/latency
+    /// over durability. Gossip replication still works.
+    no_wal: bool = false,
 };
 
 pub const max_workers = 16;
@@ -113,9 +125,10 @@ fn usage() void {
     std.debug.print(
         \\usage: beat-zig [--port <n>] [--data-dir <path>] [--peers host:port,...]
         \\               [--node <name>] [--tls-cert <f> --tls-key <f> --tls-ca <f>]
-        \\               [--quic] [--uring] [--no-uring] [--epoll] [--threaded] [--snapshot-secs <n>]
+        \\               [--quic] [--uring] [--no-uring] [--epoll] [--threaded] [--snapshot-secs <n>] [--lsm] [--no-wal]
         \\               [--workers <n|auto>]  (1 = single-core, 0/auto = CPU count)
         \\               [--vm [--vm-admin] [--vm-actors <n>] [--vm-fuel <n>] [--vm-module <file.wasm>]]
+        \\               [--lsm] [--no-wal]  (LSM mirror opt-in; --no-wal = ephemeral, no durability)
         \\
     , .{});
 }
@@ -163,6 +176,10 @@ fn parseArgs(allocator: std.mem.Allocator, args: *std.process.Args.Iterator) !Co
                     return error.BadWorkers;
                 if (cfg.workers > max_workers) return error.BadWorkers;
             }
+        } else if (std.mem.eql(u8, arg, "--lsm")) {
+            cfg.lsm = true;
+        } else if (std.mem.eql(u8, arg, "--no-wal")) {
+            cfg.no_wal = true;
         } else if (std.mem.eql(u8, arg, "--vm")) {
             cfg.vm = true;
         } else if (std.mem.eql(u8, arg, "--vm-admin")) {
@@ -244,10 +261,12 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     };
 
-    // Node id goes into fixed tag/WAL buffers; reject absurd lengths
-    // up front instead of panicking on the first ADDSET.
-    if (cfg.node.len == 0 or cfg.node.len > 64) {
-        std.debug.print("beat-zig: --node must be 1..64 bytes\n", .{});
+    // Node id rides inside WAL/gossip payloads, OR-Set tags
+    // and snapshot counter text: an unvalidated id with a
+    // space/newline injects payload fields, and ':' ',' ';'
+    // make tags/counter text ambiguous. Reject up front.
+    if (!Store.validNodeId(cfg.node)) {
+        std.debug.print("beat-zig: --node must be 1..64 printable bytes without ':', ',' or ';'\n", .{});
         std.process.exit(2);
     }
 
@@ -261,7 +280,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("{s}\n", .{ebpf_mod.status()});
     std.debug.print("{s}\n", .{gpu_mod.status()});
 
-    try sys_mod.makePath(allocator, cfg.data_dir);
+    if (!cfg.no_wal or cfg.lsm) try sys_mod.makePath(allocator, cfg.data_dir);
     const wal_path = try std.fmt.allocPrint(allocator, "{s}/wal.log", .{cfg.data_dir});
     defer allocator.free(wal_path);
     const snap_path = try std.fmt.allocPrint(allocator, "{s}/snapshot.txt", .{cfg.data_dir});
@@ -269,21 +288,28 @@ pub fn main(init: std.process.Init) !void {
     const lsm_path = try std.fmt.allocPrint(allocator, "{s}/lsm", .{cfg.data_dir});
     defer allocator.free(lsm_path);
 
-    var wal = wal_mod.Wal.open(allocator, wal_path) catch |err| {
-        std.debug.print("beat-zig: cannot open WAL {s}: {}\n", .{ wal_path, err });
-        return err;
-    };
-    defer wal.close();
+    var wal: ?wal_mod.Wal = null;
+    if (cfg.no_wal) {
+        std.debug.print("beat-zig: --no-wal ephemeral mode: no WAL, no snapshots, state dies with the process\n", .{});
+    } else {
+        wal = wal_mod.Wal.open(allocator, wal_path) catch |err| {
+            std.debug.print("beat-zig: cannot open WAL {s}: {}\n", .{ wal_path, err });
+            return err;
+        };
+    }
+    defer if (wal) |*w| w.close();
 
     var lsm: ?lsm_mod.Lsm = null;
     var lsm_opened: ?*lsm_mod.Lsm = null;
-    if (lsm_mod.available) {
+    if (cfg.lsm and lsm_mod.available) {
         if (lsm_mod.Lsm.open(allocator, lsm_path)) |opened| {
             lsm = opened;
         } else |err| {
             std.debug.print("beat-zig: LSM backend unavailable ({}) — continuing on WAL + memory\n", .{err});
         }
         if (lsm != null) lsm_opened = &lsm.?;
+    } else if (cfg.lsm) {
+        std.debug.print("beat-zig: --lsm requested but no LSM backend available — continuing on WAL + memory\n", .{});
     }
     defer if (lsm_opened) |l| l.close();
 
@@ -309,12 +335,14 @@ pub fn main(init: std.process.Init) !void {
         shard_count,
     });
 
-    var store = try Store.initShards(allocator, cfg.node, &wal, lsm_opened, shard_count);
+    var store = try Store.initShards(allocator, cfg.node, if (wal) |*w| w else null, lsm_opened, shard_count);
     defer store.deinit();
 
     // Recovery order: snapshot, then LSM warm-up, then WAL replay
     // (WAL is newest, so it wins on conflicts).
-    if (tls_mod.available) {
+    if (cfg.no_wal) {
+        // Ephemeral: no recovery at all.
+    } else if (tls_mod.available) {
         const snap_n = snapshot_mod.load(&store, snap_path) catch |err| blk: {
             std.debug.print("beat-zig: snapshot load: {} — continuing with WAL replay\n", .{err});
             break :blk 0;
@@ -345,7 +373,7 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("beat-zig: LSM warm-up failed: {}\n", .{err});
         };
     }
-    {
+    if (!cfg.no_wal) {
         const Ctx = struct {
             store: *Store,
             fn apply(ctx: *anyopaque, payload: []const u8) !void {
@@ -370,7 +398,7 @@ pub fn main(init: std.process.Init) !void {
         // (acknowledged writes silently lost). Fail closed if
         // the repair fails rather than serve on an unreplayable
         // WAL.
-        wal.repair(&res) catch |err| {
+        wal.?.repair(&res) catch |err| {
             std.debug.print("beat-zig: WAL torn-tail repair failed: {}\n", .{err});
             return err;
         };
@@ -407,7 +435,7 @@ pub fn main(init: std.process.Init) !void {
     // SHA-256 digest is unavailable (no OpenSSL: every save would
     // fail after serializing the whole store, matching the load
     // skip above). WAL replay covers recovery either way.
-    const snapshots_enabled = cfg.snapshot_secs > 0 and tls_mod.available;
+    const snapshots_enabled = !cfg.no_wal and cfg.snapshot_secs > 0 and tls_mod.available;
     if (cfg.snapshot_secs == 0) {
         std.debug.print("beat-zig: periodic snapshots disabled (--snapshot-secs 0)\n", .{});
     } else if (!tls_mod.available) {

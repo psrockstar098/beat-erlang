@@ -5,13 +5,19 @@
 //!   SmallValue: values up to 15 bytes live inline in the map entry
 //!   (no allocation, no extra cache miss on GET/SET), longer values
 //!   heap-allocate exactly once.
-//! * `counters` — G-Counter CRDTs (INCR). GET falls back to the
-//!   counters map on a values miss and formats the total; the old
-//!   decimal mirror entry in `values` cost a second map entry, key
-//!   allocation and probe per counter (200k counters at bench
-//!   scale) for no semantic gain. SET still wins over a counter
-//!   (it removes the counter), DEL removes both.
-//! * `sets` — OR-Set CRDTs (ADDSET/HASSET).
+//! * `counters` — PN-Counter CRDTs (INCR/INCRBY/DECR). GET falls
+//!   back to the counters map on a values miss and formats the
+//!   total; the old decimal mirror entry in `values` cost a
+//!   second map entry, key allocation and probe per counter
+//!   (200k counters at bench scale) for no semantic gain.
+//! * `sets` — OR-Set CRDTs (ADDSET/HASSET/DELSET/CARD/MEMBERS).
+//! * `expiry` — optional wall-clock deadline per key (EXPIRE/
+//!   TTL), in its own map so keys without a TTL pay nothing.
+//!
+//! Namespaces are independent (docs/protocol.md): one key can
+//! hold a value, a counter and a set at once; SET clears only
+//! the expiry, DEL/EXPIRE act on the whole key. Pub/sub
+//! (PUBLISH/SUBSCRIBE) is node-local via pubsub.zig's broker.
 //!
 //! Mutations are WAL-logged before they are visible, replicated to
 //! peers through the `replicate` callback, and written through to the
@@ -57,8 +63,13 @@ const sys = @import("sys.zig");
 const crdt = @import("crdt.zig");
 const wal_mod = @import("wal.zig");
 const lsm_mod = @import("lsm.zig");
+const pubsub_mod = @import("pubsub.zig");
 
 pub const max_token_len = 256;
+/// Values and PUBLISH messages: printable ASCII, no spaces,
+/// 1..4096 bytes (docs/protocol.md). Keys/channels/members
+/// stay at max_token_len. The 8192-byte line cap bounds both.
+pub const max_value_len = 4096;
 
 pub const ReplicateFn = *const fn (ctx: *anyopaque, op_payload: []const u8) void;
 
@@ -316,8 +327,12 @@ pub const Store = struct {
         // pad: alignment already provides it.
         mutex: sys.Mutex align(64) = .{},
         values: KeyMap(SmallValue),
-        counters: KeyMap(crdt.GCounter),
+        counters: KeyMap(crdt.PNCounter),
         sets: KeyMap(crdt.OrSet),
+        /// Wall-clock expiry deadline (ms) per key. Separate
+        /// map: only keys with a TTL allocate an entry, and
+        /// the hot path pays one empty-map count check.
+        expiry: KeyMap(i64),
         /// OR-Set tag sequence for keys owned by this shard. Tags
         /// only need uniqueness within one set, and a set lives
         /// entirely on its key's shard, so a per-shard plain
@@ -328,8 +343,9 @@ pub const Store = struct {
         fn init(allocator: std.mem.Allocator) Shard {
             return .{
                 .values = KeyMap(SmallValue).init(allocator),
-                .counters = KeyMap(crdt.GCounter).init(allocator),
+                .counters = KeyMap(crdt.PNCounter).init(allocator),
                 .sets = KeyMap(crdt.OrSet).init(allocator),
+                .expiry = KeyMap(i64).init(allocator),
             };
         }
 
@@ -352,6 +368,9 @@ pub const Store = struct {
                 e.value_ptr.deinit(allocator);
             }
             self.sets.deinit();
+            var eit = self.expiry.iterator();
+            while (eit.next()) |e| e.key_ptr.deinit(allocator);
+            self.expiry.deinit();
         }
     };
 
@@ -374,6 +393,18 @@ pub const Store = struct {
     /// since the loop last flushed, it flushes. Gossip-rate
     /// only; local mutations never touch it.
     external_wal_seq: std.atomic.Value(u64) = .init(0),
+    /// Node-local pub/sub broker (PUBLISH/SUBSCRIBE). Empty
+    /// until the first subscription; see pubsub.zig.
+    broker: pubsub_mod.Broker,
+    /// Earliest known expiry deadline (wall ms), or maxInt
+    /// when no key has a TTL. Lets serving loops decide with
+    /// one atomic load whether a sweep is due; may be stale
+    /// low (a deadline removed/purged), never stale high for
+    /// a deadline set through expireShard/setExpiryDirect.
+    next_expiry_ms: std.atomic.Value(i64) = .init(std.math.maxInt(i64)),
+    /// Last sweep start (monotonic ms), CAS-claimed so one
+    /// reactor sweeps while others skip.
+    last_sweep_ms: std.atomic.Value(i64) = .init(0),
 
     /// Minimum shard count, independent of worker/reactor count.
     /// 256 shards x 128 B = 32 KiB of headers; empty shard maps
@@ -404,7 +435,7 @@ pub const Store = struct {
     ) !Store {
         // Node id goes into fixed tag/WAL buffers; main validates
         // --node length, this assert catches library misuse.
-        std.debug.assert(node_id.len >= 1 and node_id.len <= 64);
+        std.debug.assert(validNodeId(node_id));
         std.debug.assert(shard_count >= 1);
         // `shard_count` is a floor, not an exact count: round up
         // to a power of two and never below the default, so a
@@ -418,6 +449,7 @@ pub const Store = struct {
         const shards = try allocator.alloc(Shard, count);
         for (shards) |*shard| shard.* = Shard.init(allocator);
         return .{
+            .broker = pubsub_mod.Broker.init(allocator),
             .allocator = allocator,
             .shards = shards,
             .shard_mask = @intCast(count - 1),
@@ -429,8 +461,24 @@ pub const Store = struct {
     }
 
     pub fn deinit(self: *Store) void {
+        self.broker.deinit(self.allocator);
         for (self.shards) |*shard| shard.deinit(self.allocator);
         self.allocator.free(self.shards);
+    }
+
+    /// Node ids ride inside WAL/gossip payloads (`INCR k
+    /// <node> <abs>`), OR-Set tags (`<node>:<seq>`) and
+    /// snapshot counter text (`<node>:<count>,...;<node>:...`).
+    /// A space/newline would inject extra payload fields; ':'
+    /// ',' ';' would make tags/counter text ambiguous. Hence:
+    /// printable token, 1..64 bytes, none of ":,;".
+    pub fn validNodeId(node_id: []const u8) bool {
+        if (node_id.len == 0 or node_id.len > 64) return false;
+        for (node_id) |ch| {
+            if (ch < 0x21 or ch > 0x7e or ch == ':' or ch == ',' or ch == ';')
+                return false;
+        }
+        return true;
     }
 
     pub fn shardCount(self: *const Store) usize {
@@ -461,6 +509,19 @@ pub const Store = struct {
         return self.ownerIndexHash(keyHash(key));
     }
 
+    /// Deadline for `key` on its shard, if any (snapshot /
+    /// gossip full-state scans). Caller holds shard.mutex.
+    pub fn shardDeadline(shard: *Shard, key: []const u8) ?i64 {
+        if (shard.expiry.count() == 0) return null;
+        return shard.expiry.getAdapted(key, PrehashedKey.of(key));
+    }
+
+    /// Any namespace present for `key` on its shard. Caller
+    /// holds shard.mutex.
+    pub fn shardKeyExists(shard: *Shard, key: []const u8) bool {
+        return keyExistsLocked(shard, key, keyHash(key));
+    }
+
     pub fn shardFor(self: *Store, key: []const u8) *Shard {
         return &self.shards[self.ownerIndex(key)];
     }
@@ -470,8 +531,17 @@ pub const Store = struct {
         get,
         del,
         incr,
+        incrby,
+        decr,
         addset,
         hasset,
+        delset,
+        card,
+        members,
+        expire,
+        ttl,
+        publish,
+        subscribe,
         ping,
         quit,
         crash,
@@ -481,8 +551,33 @@ pub const Store = struct {
 
         pub fn isKeyCommand(self: CommandKind) bool {
             return switch (self) {
-                .set, .get, .del, .incr, .addset, .hasset => true,
+                .set, .get, .del, .incr, .incrby, .decr, .addset, .hasset, .delset, .card, .members, .expire, .ttl => true,
                 else => false,
+            };
+        }
+
+        /// Canonical wire name, for the exact wrong-args error.
+        pub fn wireName(self: CommandKind) []const u8 {
+            return switch (self) {
+                .set => "SET",
+                .get => "GET",
+                .del => "DEL",
+                .incr => "INCR",
+                .incrby => "INCRBY",
+                .decr => "DECR",
+                .addset => "ADDSET",
+                .hasset => "HASSET",
+                .delset => "DELSET",
+                .card => "CARD",
+                .members => "MEMBERS",
+                .expire => "EXPIRE",
+                .ttl => "TTL",
+                .publish => "PUBLISH",
+                .subscribe => "SUBSCRIBE",
+                .ping => "PING",
+                .quit => "QUIT",
+                .crash => "CRASH",
+                .unknown, .empty, .too_many => "",
             };
         }
     };
@@ -506,55 +601,110 @@ pub const Store = struct {
         args_valid: bool = false,
     };
 
-    pub fn parseCommand(line: []const u8) Parsed {
+    pub fn parseCommand(line_in: []const u8) Parsed {
+        // Spec framing: a trailing \r before the \n is stripped;
+        // spaces are the only separator (tabs are token bytes,
+        // so a tab makes the command/token invalid, not split).
+        var line = line_in;
+        if (line.len > 0 and line[line.len - 1] == '\r')
+            line = line[0 .. line.len - 1];
         var parsed = Parsed{ .kind = .unknown };
-        parsed.count = tokenize(line, &parsed.tokens) orelse {
-            parsed.kind = .too_many;
-            return parsed;
-        };
+        parsed.count = tokenize(line, &parsed.tokens);
         if (parsed.count == 0) {
             parsed.kind = .empty;
             return parsed;
         }
         const cmd = parsed.tokens[0];
-        // First-byte dispatch + tail compares: one predictable
-        // switch instead of a chain of mem.eql calls per command.
+        // Length + first-byte dispatch with tail compares: one
+        // predictable switch instead of a chain of mem.eql calls.
         parsed.kind = switch (cmd.len) {
             3 => switch (cmd[0]) {
                 'S' => if (cmd[1] == 'E' and cmd[2] == 'T') .set else .unknown,
                 'G' => if (cmd[1] == 'E' and cmd[2] == 'T') .get else .unknown,
                 'D' => if (cmd[1] == 'E' and cmd[2] == 'L') .del else .unknown,
+                'T' => if (cmd[1] == 'T' and cmd[2] == 'L') .ttl else .unknown,
                 else => .unknown,
             },
             4 => switch (cmd[0]) {
                 'P' => if (std.mem.eql(u8, cmd[1..], "ING")) .ping else .unknown,
                 'Q' => if (std.mem.eql(u8, cmd[1..], "UIT")) .quit else .unknown,
                 'I' => if (std.mem.eql(u8, cmd[1..], "NCR")) .incr else .unknown,
+                'D' => if (std.mem.eql(u8, cmd[1..], "ECR")) .decr else .unknown,
+                'C' => if (std.mem.eql(u8, cmd[1..], "ARD")) .card else .unknown,
                 else => .unknown,
             },
             5 => if (std.mem.eql(u8, cmd, "CRASH")) .crash else .unknown,
             6 => switch (cmd[0]) {
                 'A' => if (std.mem.eql(u8, cmd[1..], "DDSET")) .addset else .unknown,
                 'H' => if (std.mem.eql(u8, cmd[1..], "ASSET")) .hasset else .unknown,
+                'D' => if (std.mem.eql(u8, cmd[1..], "ELSET")) .delset else .unknown,
+                'I' => if (std.mem.eql(u8, cmd[1..], "NCRBY")) .incrby else .unknown,
+                'E' => if (std.mem.eql(u8, cmd[1..], "XPIRE")) .expire else .unknown,
                 else => .unknown,
             },
+            7 => switch (cmd[0]) {
+                'M' => if (std.mem.eql(u8, cmd[1..], "EMBERS")) .members else .unknown,
+                'P' => if (std.mem.eql(u8, cmd[1..], "UBLISH")) .publish else .unknown,
+                else => .unknown,
+            },
+            9 => if (std.mem.eql(u8, cmd, "SUBSCRIBE")) .subscribe else .unknown,
             else => .unknown,
         };
+        if (parsed.count > parsed.tokens.len) {
+            // More tokens than any command takes: keep the kind
+            // (for the exact wrong-args error) but mark the
+            // count so executeParsed rejects before touching
+            // tokens beyond the filled prefix.
+            if (parsed.kind == .unknown) parsed.kind = .too_many;
+            return parsed;
+        }
         if (parsed.kind.isKeyCommand() and parsed.count >= 2) {
             parsed.key = parsed.tokens[1];
         }
         const argc = parsed.count - 1;
         parsed.args_valid = switch (parsed.kind) {
-            .set, .addset, .hasset => argc == 2,
-            .get, .del, .incr => argc == 1,
-            .ping => argc == 0,
-            .quit, .crash => true,
+            .set, .addset, .hasset, .delset, .incrby, .expire, .publish, .subscribe => argc == 2 or
+                (parsed.kind == .subscribe and argc == 1),
+            .get, .del, .incr, .card, .members, .ttl => argc == 1,
+            .decr => argc == 1 or argc == 2,
+            .ping, .quit, .crash => argc == 0,
             .unknown, .empty, .too_many => false,
         };
+        // SUBSCRIBE takes exactly one channel; the shared arm
+        // above must not let argc==2 through for it.
+        if (parsed.kind == .subscribe) parsed.args_valid = argc == 1;
         if (parsed.args_valid) {
             if (parsed.key) |key| parsed.key_hash = keyHash(key);
         }
         return parsed;
+    }
+
+    /// Strict wire integer (docs/protocol.md): decimal, optional
+    /// leading '-', digits only, no '+' sign, no leading zeros
+    /// ("007" is an error; "0" and "-0" are 0), i64 range.
+    pub fn parseStrictI64(text: []const u8) ?i64 {
+        if (text.len == 0) return null;
+        var i: usize = 0;
+        var neg = false;
+        if (text[0] == '-') {
+            neg = true;
+            i = 1;
+            if (text.len == 1) return null;
+        }
+        // No leading zeros: "0" itself is the only zero-prefixed
+        // form allowed.
+        if (text.len - i > 1 and text[i] == '0') return null;
+        var value: i128 = 0;
+        while (i < text.len) : (i += 1) {
+            const ch = text[i];
+            if (ch < '0' or ch > '9') return null;
+            value = value * 10 + (ch - '0');
+            if (value > @as(i128, std.math.maxInt(i64)) + 1) return null;
+        }
+        const signed = if (neg) -value else value;
+        if (signed > std.math.maxInt(i64) or signed < std.math.minInt(i64))
+            return null;
+        return @intCast(signed);
     }
 
     pub fn setReplicator(self: *Store, f: ?ReplicateFn, ctx: ?*anyopaque) void {
@@ -628,12 +778,23 @@ pub const Store = struct {
         slot: PreparedSlot(crdt.OrSet),
         new_set: crdt.OrSet,
         pair: ?crdt.OrSet.Pair,
+        /// Member was already present before this add (CARD
+        /// must not double-count a second tag).
+        was_present: bool = false,
+        /// This exact (member, tag) is already tombstoned
+        /// (REMSET arrived before its ADDSET): the pair lands
+        /// dead and must not count.
+        pair_dead: bool = false,
         committed: bool = false,
 
         fn commit(self: *@This()) void {
             self.committed = true;
             const set_ptr = self.slot.commit(self.new_set);
-            if (self.pair) |pair| set_ptr.adds.appendAssumeCapacity(pair);
+            if (self.pair) |pair| {
+                set_ptr.adds.appendAssumeCapacity(pair);
+                if (!self.was_present and !self.pair_dead)
+                    set_ptr.live_count += 1;
+            }
         }
 
         fn discard(self: *@This(), allocator: std.mem.Allocator, shard: *Shard) void {
@@ -659,10 +820,19 @@ pub const Store = struct {
         errdefer slot.discard(&shard.sets, self.allocator);
         var new_set = crdt.OrSet.init();
         errdefer new_set.deinit(self.allocator);
+        var was_present = false;
+        var pair_dead = false;
         if (slot.existing) |set_ptr| {
+            was_present = set_ptr.contains(member);
+            for (set_ptr.removesItems()) |*pair| {
+                if (pair.member.eql(member) and pair.tag.eql(tag)) {
+                    pair_dead = true;
+                    break;
+                }
+            }
             for (set_ptr.adds.items) |*pair| {
                 if (pair.tag.eql(tag) and pair.member.eql(member)) {
-                    return .{ .slot = slot, .new_set = new_set, .pair = null };
+                    return .{ .slot = slot, .new_set = new_set, .pair = null, .was_present = was_present };
                 }
             }
             try set_ptr.ensureOneMoreAdd(self.allocator);
@@ -675,7 +845,7 @@ pub const Store = struct {
         };
         errdefer pair.member.deinit(self.allocator);
         pair.tag = try crdt.InlineStr.init(self.allocator, tag);
-        return .{ .slot = slot, .new_set = new_set, .pair = pair };
+        return .{ .slot = slot, .new_set = new_set, .pair = pair, .was_present = was_present, .pair_dead = pair_dead };
     }
 
     fn removeValueLocked(self: *Store, shard: *Shard, key: []const u8, hash: u64) void {
@@ -707,6 +877,65 @@ pub const Store = struct {
             var s = kv.value;
             s.deinit(self.allocator);
         }
+    }
+
+    fn removeExpiryLocked(self: *Store, shard: *Shard, key: []const u8, hash: u64) void {
+        if (shard.expiry.count() == 0) return;
+        if (shard.expiry.fetchRemoveAdapted(key, PrehashedKey{ .hash_value = hash })) |kv| {
+            var owned_key = kv.key;
+            owned_key.deinit(self.allocator);
+        }
+    }
+
+    /// Remove every namespace + expiry for `key` (DEL, expiry
+    /// purge). Caller holds the shard mutex; no WAL here.
+    fn purgeKeyLocked(self: *Store, shard: *Shard, key: []const u8, hash: u64) void {
+        self.removeValueLocked(shard, key, hash);
+        self.removeCounterLocked(shard, key, hash);
+        self.removeSetLocked(shard, key, hash);
+        self.removeExpiryLocked(shard, key, hash);
+    }
+
+    fn keyExistsLocked(shard: *Shard, key: []const u8, hash: u64) bool {
+        const ctx = PrehashedKey{ .hash_value = hash };
+        if (shard.values.containsAdapted(key, ctx)) return true;
+        if (shard.counters.count() > 0 and shard.counters.containsAdapted(key, ctx)) return true;
+        if (shard.sets.count() > 0 and shard.sets.containsAdapted(key, ctx)) return true;
+        return false;
+    }
+
+    /// Lazy expiry: if `key` has a deadline in the past, purge
+    /// the whole key (expired counter/set state never
+    /// resurrects) and return true. No WAL record: the
+    /// EXPIREAT record that set the deadline replays to the
+    /// same purge after a restart. Hot-path cost when no TTLs
+    /// exist on the shard is one empty-map count load; the
+    /// wall clock is read only for keys that have a deadline.
+    fn expireIfDueLocked(self: *Store, shard: *Shard, key: []const u8, hash: u64) bool {
+        if (shard.expiry.count() == 0) return false;
+        const deadline = shard.expiry.getAdapted(key, PrehashedKey{ .hash_value = hash }) orelse return false;
+        if (deadline > sys.wallMilliNow()) return false;
+        self.purgeKeyLocked(shard, key, hash);
+        return true;
+    }
+
+    fn noteExpiry(self: *Store, deadline_ms: i64) void {
+        _ = self.next_expiry_ms.fetchMin(deadline_ms, .monotonic);
+    }
+
+    /// Restore the per-shard OR-Set tag sequence from a tag
+    /// this node issued before a restart (WAL replay, snapshot
+    /// load, gossip echo). Without this, tag_seq restarts at 0
+    /// and a re-ADDSET after DELSET reuses the tombstoned tag
+    /// `node:0` — the member stays dead despite +OK. Tags are
+    /// `<node>:<seq>`; node ids contain no ':' (validNodeId),
+    /// so the prefix split is exact.
+    fn noteTagLocked(self: *Store, shard: *Shard, tag: []const u8) void {
+        if (!std.mem.startsWith(u8, tag, self.node_id)) return;
+        const rest = tag[self.node_id.len..];
+        if (rest.len < 2 or rest[0] != ':') return;
+        const seq = std.fmt.parseInt(u64, rest[1..], 10) catch return;
+        if (seq >= shard.tag_seq) shard.tag_seq = seq + 1;
     }
 
     /// Write through to the LSM mirror. Failure is logged and
@@ -747,12 +976,19 @@ pub const Store = struct {
 
     /// set() against a known shard (reactor already hashed the key
     /// for routing; hashing again here would be pure waste).
+    /// Namespaces are independent: SET replaces the value and
+    /// clears any expiry, but leaves counter and set intact.
     pub fn setShard(self: *Store, shard: *Shard, key: []const u8, hash: u64, value: []const u8) !void {
-        var repl_buf: [max_token_len * 2 + 8]u8 = undefined;
+        // Sized for max key + max value (4096) + verb.
+        var repl_buf: [max_token_len + max_value_len + 8]u8 = undefined;
         var repl_len: usize = 0;
         {
             shard.mutex.lock();
             defer shard.mutex.unlock();
+            // An expired key is absent for every command: purge
+            // first so expired counter/set state cannot
+            // resurrect beside the new value.
+            _ = self.expireIfDueLocked(shard, key, hash);
             // Everything fallible (allocation, payload formatting)
             // happens before the WAL append; commit after it cannot
             // fail, so WAL and memory never diverge on OOM.
@@ -766,7 +1002,7 @@ pub const Store = struct {
             }
             if (self.wal) |w| try w.appendSetStripe(wal_mod.stripeForHash(hash), key, value);
             prepared.commit(self.allocator);
-            self.removeCounterLocked(shard, key, hash); // SET wins over a previous counter
+            self.removeExpiryLocked(shard, key, hash);
         }
         // LSM mirror outside the shard mutex: a RocksDB put can
         // stall on compaction and must not block the shard.
@@ -777,7 +1013,10 @@ pub const Store = struct {
         if (repl_len > 0) self.replicate(repl_buf[0..repl_len]);
     }
 
-    /// Returns true when a key was actually deleted.
+    /// Returns true when a key was actually deleted (any
+    /// namespace present). An orphan expiry entry alone is
+    /// purged and WAL-logged but reports false: the key did
+    /// not exist per spec.
     pub fn del(self: *Store, key: []const u8) !bool {
         return self.delShard(self.shardFor(key), key, keyHash(key));
     }
@@ -789,15 +1028,13 @@ pub const Store = struct {
         {
             shard.mutex.lock();
             defer shard.mutex.unlock();
-            // One entry lookup for values; counters/sets only consulted
-            // when non-empty. Removal is by pointer, no second hash.
-            const entry = shard.values.getEntryAdapted(key, PrehashedKey{ .hash_value = hash });
-            const in_counters = shard.counters.count() > 0 and shard.counters.containsAdapted(key, PrehashedKey{ .hash_value = hash });
-            const in_sets = shard.sets.count() > 0 and shard.sets.containsAdapted(key, PrehashedKey{ .hash_value = hash });
-            if (entry == null and !in_counters and !in_sets) return false;
-            // Removal below is infallible; format the replication
-            // payload before the WAL append so a formatting failure
-            // cannot leave WAL ahead of memory either.
+            _ = self.expireIfDueLocked(shard, key, hash);
+            const ctx = PrehashedKey{ .hash_value = hash };
+            const entry = shard.values.getEntryAdapted(key, ctx);
+            const in_counters = shard.counters.count() > 0 and shard.counters.containsAdapted(key, ctx);
+            const in_sets = shard.sets.count() > 0 and shard.sets.containsAdapted(key, ctx);
+            const in_expiry = shard.expiry.count() > 0 and shard.expiry.containsAdapted(key, ctx);
+            if (entry == null and !in_counters and !in_sets and !in_expiry) return false;
             if (self.replicate_fn != null) {
                 const payload = try std.fmt.bufPrint(&repl_buf, "DEL {s}", .{key});
                 repl_len = payload.len;
@@ -812,7 +1049,8 @@ pub const Store = struct {
             }
             if (in_counters) self.removeCounterLocked(shard, key, hash);
             if (in_sets) self.removeSetLocked(shard, key, hash);
-            deleted = true;
+            if (in_expiry) self.removeExpiryLocked(shard, key, hash);
+            deleted = entry != null or in_counters or in_sets;
         }
         self.lsmDelete(key); // outside shard mutex, see setShard
         if (repl_len > 0) self.replicate(repl_buf[0..repl_len]);
@@ -823,73 +1061,109 @@ pub const Store = struct {
         return self.incrBy(key, self.node_id, 1);
     }
 
-    /// CRDT increment: `node` is the replica that observed the increment,
-    /// `delta` is how much that replica's entry grows. Local calls use our
-    /// own node id and delta 1; replication calls carry the remote values.
+    /// PN-Counter movement: `node` is the replica that observed
+    /// it, `delta` may be negative (DECR) or zero (creates the
+    /// counter). Local calls use our own node id; replication
+    /// carries absolute per-node half values instead (applyPayload).
+    /// Overflow — total leaving i64 range, or this node's
+    /// cumulative same-direction movement exceeding maxInt(i64)
+    /// — is error.Overflow and changes nothing (spec).
     pub fn incrBy(self: *Store, key: []const u8, node: []const u8, delta: i64) !i64 {
         return self.incrShard(self.shardFor(key), key, keyHash(key), node, delta);
     }
 
     pub fn incrShard(self: *Store, shard: *Shard, key: []const u8, hash: u64, node: []const u8, delta: i64) !i64 {
-        // Sized for max key + max node id + i64 text; the old
-        // max_token_len + 64 overflowed on exactly that valid input.
         var repl_buf: [max_token_len + 128]u8 = undefined;
         var repl_len: usize = 0;
         var total: i64 = 0;
         {
             shard.mutex.lock();
             defer shard.mutex.unlock();
+            _ = self.expireIfDueLocked(shard, key, hash);
             const is_local = std.mem.eql(u8, node, self.node_id);
-            var slot = try prepareSlotHash(crdt.GCounter, &shard.counters, self.allocator, key, hash);
+            const negative = delta < 0;
+            const magnitude: i128 = if (negative) -@as(i128, delta) else delta;
+            // Overflow checks against current state BEFORE any
+            // mutation (including counter creation): a failed
+            // INCRBY changes nothing, not even existence.
+            const existing = if (shard.counters.count() > 0)
+                shard.counters.getPtrAdapted(key, PrehashedKey{ .hash_value = hash })
+            else
+                null;
+            const current_total: i128 = if (existing) |c| c.totalWide() else 0;
+            const new_total = current_total + delta;
+            if (new_total > std.math.maxInt(i64) or new_total < std.math.minInt(i64))
+                return error.Overflow;
+            const half_existing: ?*crdt.GCounter = if (existing) |c|
+                (if (negative) c.neg else &c.pos)
+            else
+                null;
+            const current_entry: i64 = if (half_existing) |h| h.getEntry(node) else 0;
+            const new_entry_wide = @as(i128, current_entry) + magnitude;
+            if (new_entry_wide > std.math.maxInt(i64)) return error.Overflow;
+            const node_value: i64 = @intCast(new_entry_wide);
+
+            var slot = try prepareSlotHash(crdt.PNCounter, &shard.counters, self.allocator, key, hash);
             const created_counter = slot.existing == null;
-            const counter = slot.commit(crdt.GCounter.init());
-            // Any failure before the WAL append must leave memory
-            // as it was: a counter this call created is removed
-            // again. (A zero-valued entry pre-created below inside
-            // a pre-existing counter is left behind on failure; it
-            // changes no total and max-merges as a no-op.)
+            const counter = slot.commit(crdt.PNCounter.init());
             errdefer if (created_counter) self.removeCounterLocked(shard, key, hash);
-            // Find the node's entry ONCE. The old path scanned for
-            // it four times (getEntry x2, setEntry's getOrCreate,
-            // increment's getOrCreate); the common case is the
-            // inline first entry. Reaching into GCounter's public
-            // fields, same as PreparedSetAdd does for OrSet: when
-            // the entry exists the post-WAL update is pure
-            // arithmetic on these fields, no allocation.
+            // Resolve the half, allocating the neg box before
+            // the WAL append so commit cannot fail after it.
+            const half: *crdt.GCounter = if (negative) blk: {
+                if (counter.neg == null) {
+                    const neg = try self.allocator.create(crdt.GCounter);
+                    neg.* = crdt.GCounter.init();
+                    counter.neg = neg;
+                }
+                break :blk counter.neg.?;
+            } else &counter.pos;
+            // Pre-create the node's entry at 0 so the post-WAL
+            // update is pure arithmetic. (A zero entry left
+            // behind by a later WAL failure changes no total
+            // and max-merges as a no-op.)
             var entry_ptr: ?*i64 = null;
-            if (counter.has_first and counter.first_node.eql(node)) {
-                entry_ptr = &counter.first_value;
+            if (half.has_first and half.first_node.eql(node)) {
+                entry_ptr = &half.first_value;
             } else {
-                for (counter.restItemsMut()) |*e| {
+                for (half.restItemsMut()) |*e| {
                     if (std.mem.eql(u8, e.node, node)) {
                         entry_ptr = &e.value;
                         break;
                     }
                 }
             }
-            const current_entry = if (entry_ptr) |p| p.* else 0;
-            const node_value = crdt.addClamped(current_entry, delta);
             if (entry_ptr == null) {
-                // Pre-create the node's entry at 0 so the increment
-                // after the WAL append allocates nothing.
-                try counter.setEntry(self.allocator, node, 0);
+                try half.setEntry(self.allocator, node, 0);
+                // Re-find: setEntry may have taken the inline
+                // slot or appended to rest.
+                if (half.has_first and half.first_node.eql(node)) {
+                    entry_ptr = &half.first_value;
+                } else {
+                    for (half.restItemsMut()) |*e| {
+                        if (std.mem.eql(u8, e.node, node)) {
+                            entry_ptr = &e.value;
+                            break;
+                        }
+                    }
+                }
             }
+            const verb: []const u8 = if (negative) "NEGCR" else "INCR";
             if (is_local and self.replicate_fn != null) {
-                const payload = try std.fmt.bufPrint(&repl_buf, "INCR {s} {s} {d}", .{ key, node, node_value });
+                const payload = try std.fmt.bufPrint(&repl_buf, "{s} {s} {s} {d}", .{ verb, key, node, node_value });
                 repl_len = payload.len;
             }
-            // WAL + replication carry the ABSOLUTE per-node value so a
-            // replayed or duplicated record merges idempotently (max).
+            // WAL + replication carry the ABSOLUTE per-node half
+            // value so replay/duplicate delivery max-merges
+            // idempotently and never double-counts.
             if (is_local) {
-                if (self.wal) |w| try w.appendIncrStripe(wal_mod.stripeForHash(hash), key, node, node_value);
+                if (self.wal) |w| {
+                    var num_buf: [24]u8 = undefined;
+                    const num = wal_mod.Wal.formatI64(&num_buf, node_value);
+                    try w.appendPartsStripe(wal_mod.stripeForHash(hash), &.{ verb, " ", key, " ", node, " ", num });
+                }
             }
-            // Entry exists: increment is now pure arithmetic.
-            if (entry_ptr) |p| {
-                p.* = node_value;
-            } else {
-                _ = counter.increment(self.allocator, node, delta) catch unreachable;
-            }
-            total = counter.total();
+            entry_ptr.?.* = node_value;
+            total = @intCast(new_total);
         }
         if (repl_len > 0) self.replicate(repl_buf[0..repl_len]);
         return total;
@@ -936,6 +1210,7 @@ pub const Store = struct {
         {
             shard.mutex.lock();
             defer shard.mutex.unlock();
+            _ = self.expireIfDueLocked(shard, key, hash);
             const seq = shard.tag_seq;
             shard.tag_seq += 1;
             @memcpy(tag_buf[0..self.node_id.len], self.node_id);
@@ -965,11 +1240,372 @@ pub const Store = struct {
     }
 
     pub fn hasSetShard(self: *Store, shard: *Shard, key: []const u8, hash: u64, member: []const u8) bool {
-        _ = self;
         shard.mutex.lock();
         defer shard.mutex.unlock();
+        _ = self.expireIfDueLocked(shard, key, hash);
         const s = shard.sets.getAdapted(key, PrehashedKey{ .hash_value = hash }) orelse return false;
         return s.contains(member);
+    }
+
+    /// DELSET: remove `member` as observed by this node
+    /// (tombstone every observed tag; a concurrent unobserved
+    /// ADDSET on another node wins). Returns true iff the
+    /// member was present. WAL/replication payloads are
+    /// `REMSET <key> <member> <tag1,tag2,...>` chunked to
+    /// <=900 bytes so gossip datagrams stay small; replaying
+    /// a chunk is idempotent (tombstone union).
+    pub fn delSet(self: *Store, key: []const u8, member: []const u8) !bool {
+        return self.delSetShard(self.shardFor(key), key, keyHash(key), member);
+    }
+
+    pub fn delSetShard(self: *Store, shard: *Shard, key: []const u8, hash: u64, member: []const u8) !bool {
+        const allocator = self.allocator;
+        // Replication payloads, allocated only when a peer is
+        // configured; freed after sending.
+        var repl_payloads: std.ArrayList([]u8) = .empty;
+        defer {
+            for (repl_payloads.items) |payload| allocator.free(payload);
+            repl_payloads.deinit(allocator);
+        }
+        {
+            shard.mutex.lock();
+            defer shard.mutex.unlock();
+            _ = self.expireIfDueLocked(shard, key, hash);
+            const set_ptr = shard.sets.getPtrAdapted(key, PrehashedKey{ .hash_value = hash }) orelse return false;
+            if (!set_ptr.contains(member)) return false;
+
+            // Prepare everything fallible before the WAL
+            // append: tombstone pairs (duped strings), removes
+            // capacity, and the chunked payload texts. Commit
+            // after the append is infallible appends/removals.
+            var tombstones: std.ArrayList(crdt.OrSet.Pair) = .empty;
+            defer {
+                for (tombstones.items) |*pair| {
+                    pair.member.deinit(allocator);
+                    pair.tag.deinit(allocator);
+                }
+                tombstones.deinit(allocator);
+            }
+            var payloads: std.ArrayList([]u8) = .empty;
+            defer {
+                for (payloads.items) |payload| allocator.free(payload);
+                payloads.deinit(allocator);
+            }
+            // Build REMSET chunks from the member's observed
+            // add tags. Chunk budget keeps each record well
+            // under the replicated-payload cap.
+            var chunk: std.ArrayList(u8) = .empty;
+            defer chunk.deinit(allocator);
+            try chunk.appendSlice(allocator, "REMSET ");
+            try chunk.appendSlice(allocator, key);
+            try chunk.append(allocator, ' ');
+            try chunk.appendSlice(allocator, member);
+            try chunk.append(allocator, ' ');
+            const chunk_prefix_len = chunk.items.len;
+            var chunk_tags: usize = 0;
+            for (set_ptr.adds.items) |*pair| {
+                if (!pair.member.eql(member)) continue;
+                const tag = pair.tag.slice();
+                // Tombstone pair, unless already tombstoned.
+                var already = false;
+                for (set_ptr.removesItems()) |*rem| {
+                    if (rem.member.eql(member) and rem.tag.eql(tag)) {
+                        already = true;
+                        break;
+                    }
+                }
+                if (!already) {
+                    var tomb = crdt.OrSet.Pair{
+                        .member = try crdt.InlineStr.init(allocator, member),
+                        .tag = undefined,
+                    };
+                    errdefer tomb.member.deinit(allocator);
+                    tomb.tag = try crdt.InlineStr.init(allocator, tag);
+                    try tombstones.append(allocator, tomb);
+                }
+                if (chunk_tags > 0 and chunk.items.len + 1 + tag.len > 900) {
+                    try payloads.append(allocator, try allocator.dupe(u8, chunk.items));
+                    chunk.shrinkRetainingCapacity(chunk_prefix_len);
+                    chunk_tags = 0;
+                }
+                if (chunk_tags > 0) try chunk.append(allocator, ',');
+                try chunk.appendSlice(allocator, tag);
+                chunk_tags += 1;
+            }
+            if (chunk_tags > 0)
+                try payloads.append(allocator, try allocator.dupe(u8, chunk.items));
+            // Reserve removes capacity for the commit.
+            if (tombstones.items.len > 0) {
+                if (set_ptr.removes == null) {
+                    const removes = try allocator.create(std.ArrayList(crdt.OrSet.Pair));
+                    removes.* = .empty;
+                    set_ptr.removes = removes;
+                }
+                try set_ptr.removes.?.ensureUnusedCapacity(allocator, tombstones.items.len);
+            }
+            if (self.replicate_fn != null) {
+                for (payloads.items) |payload|
+                    try repl_payloads.append(allocator, try allocator.dupe(u8, payload));
+            }
+            if (self.wal) |w| {
+                for (payloads.items) |payload|
+                    try w.appendStripe(wal_mod.stripeForHash(hash), payload);
+            }
+            // Commit: tombstones in, add pairs of the member
+            // out, live_count down by the one member removed.
+            if (set_ptr.removes) |removes| {
+                for (tombstones.items) |pair|
+                    removes.appendAssumeCapacity(pair);
+                // Ownership moved; the defer above must not
+                // free the pairs now owned by the set.
+                tombstones.clearRetainingCapacity();
+            }
+            var i: usize = 0;
+            while (i < set_ptr.adds.items.len) {
+                if (set_ptr.adds.items[i].member.eql(member)) {
+                    var doomed = set_ptr.adds.swapRemove(i);
+                    doomed.member.deinit(allocator);
+                    doomed.tag.deinit(allocator);
+                } else {
+                    i += 1;
+                }
+            }
+            set_ptr.live_count -= 1;
+        }
+        for (repl_payloads.items) |payload| self.replicate(payload);
+        return true;
+    }
+
+    /// CARD: present-member count, O(1) via OrSet.live_count.
+    pub fn card(self: *Store, key: []const u8) u32 {
+        return self.cardShard(self.shardFor(key), key, keyHash(key));
+    }
+
+    pub fn cardShard(self: *Store, shard: *Shard, key: []const u8, hash: u64) u32 {
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
+        _ = self.expireIfDueLocked(shard, key, hash);
+        const set_ptr = shard.sets.getPtrAdapted(key, PrehashedKey{ .hash_value = hash }) orelse return 0;
+        return set_ptr.card();
+    }
+
+    /// MEMBERS reply body: `*<n>\n` then n `$<member>\n`
+    /// lines, sorted bytewise ascending (spec). Distinct
+    /// live members only. Sorting a slice array is
+    /// O(n log n); the distinct filter rides the sort.
+    pub fn membersIntoShard(
+        self: *Store,
+        shard: *Shard,
+        key: []const u8,
+        hash: u64,
+        out: *std.ArrayList(u8),
+    ) !void {
+        const allocator = self.allocator;
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
+        _ = self.expireIfDueLocked(shard, key, hash);
+        const set_ptr = shard.sets.getPtrAdapted(key, PrehashedKey{ .hash_value = hash }) orelse {
+            try out.appendSlice(allocator, "*0\n");
+            return;
+        };
+        var members: std.ArrayList([]const u8) = .empty;
+        defer members.deinit(allocator);
+        try members.ensureTotalCapacity(allocator, set_ptr.adds.items.len);
+        for (set_ptr.adds.items) |*pair| {
+            members.appendAssumeCapacity(pair.member.slice());
+        }
+        std.mem.sort([]const u8, members.items, {}, struct {
+            fn lt(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lt);
+        // Count distinct live members first (header precedes
+        // the items): dedupe adjacent, presence via contains.
+        var live: usize = 0;
+        var prev: ?[]const u8 = null;
+        for (members.items) |member| {
+            if (prev != null and std.mem.eql(u8, prev.?, member)) continue;
+            prev = member;
+            if (set_ptr.contains(member)) live += 1;
+        }
+        var num_buf: [24]u8 = undefined;
+        num_buf[0] = '*';
+        const num = wal_mod.Wal.formatI64(num_buf[1..], @intCast(live));
+        try out.appendSlice(allocator, num_buf[0 .. 1 + num.len]);
+        try out.append(allocator, '\n');
+        prev = null;
+        for (members.items) |member| {
+            if (prev != null and std.mem.eql(u8, prev.?, member)) continue;
+            prev = member;
+            if (!set_ptr.contains(member)) continue;
+            try out.ensureUnusedCapacity(allocator, member.len + 2);
+            out.appendAssumeCapacity('$');
+            out.appendSliceAssumeCapacity(member);
+            out.appendAssumeCapacity('\n');
+        }
+    }
+
+    pub fn membersInto(self: *Store, key: []const u8, out: *std.ArrayList(u8)) !void {
+        return self.membersIntoShard(self.shardFor(key), key, keyHash(key), out);
+    }
+
+    /// EXPIRE: set/replace the whole-key deadline `seconds`
+    /// from now (0 deletes immediately). Returns true iff
+    /// the key exists. Caller validates seconds range.
+    /// WAL/replication carry the absolute deadline
+    /// (`EXPIREAT <key> <deadline_ms>`) so peers expire at
+    /// the same wall-clock instant modulo clock skew.
+    pub fn expire(self: *Store, key: []const u8, seconds: i64) !bool {
+        return self.expireShard(self.shardFor(key), key, keyHash(key), seconds);
+    }
+
+    pub fn expireShard(self: *Store, shard: *Shard, key: []const u8, hash: u64, seconds: i64) !bool {
+        var repl_buf: [max_token_len + 64]u8 = undefined;
+        var repl_len: usize = 0;
+        var deadline_ms: i64 = 0;
+        {
+            shard.mutex.lock();
+            defer shard.mutex.unlock();
+            _ = self.expireIfDueLocked(shard, key, hash);
+            if (!keyExistsLocked(shard, key, hash)) return false;
+            if (seconds == 0) {
+                // Immediate delete, exactly like DEL.
+                if (self.replicate_fn != null) {
+                    const payload = try std.fmt.bufPrint(&repl_buf, "DEL {s}", .{key});
+                    repl_len = payload.len;
+                }
+                if (self.wal) |w| try w.appendDelStripe(wal_mod.stripeForHash(hash), key);
+                self.purgeKeyLocked(shard, key, hash);
+            } else {
+                deadline_ms = sys.wallMilliNow() + seconds * 1000;
+                var slot = try prepareSlotHash(i64, &shard.expiry, self.allocator, key, hash);
+                errdefer slot.discard(&shard.expiry, self.allocator);
+                if (self.replicate_fn != null) {
+                    const payload = try std.fmt.bufPrint(&repl_buf, "EXPIREAT {s} {d}", .{ key, deadline_ms });
+                    repl_len = payload.len;
+                }
+                if (self.wal) |w| {
+                    var num_buf: [24]u8 = undefined;
+                    const num = wal_mod.Wal.formatI64(&num_buf, deadline_ms);
+                    try w.appendPartsStripe(wal_mod.stripeForHash(hash), &.{ "EXPIREAT ", key, " ", num });
+                }
+                const entry = slot.commit(deadline_ms);
+                entry.* = deadline_ms;
+            }
+        }
+        if (deadline_ms > 0) {
+            self.noteExpiry(deadline_ms);
+        } else {
+            self.lsmDelete(key); // EXPIRE 0 deleted the key
+        }
+        if (repl_len > 0) self.replicate(repl_buf[0..repl_len]);
+        return true;
+    }
+
+    /// TTL: -2 no such key, -1 no expiry, else seconds
+    /// remaining rounded up (a live key never reports 0).
+    pub fn ttl(self: *Store, key: []const u8) i64 {
+        return self.ttlShard(self.shardFor(key), key, keyHash(key));
+    }
+
+    pub fn ttlShard(self: *Store, shard: *Shard, key: []const u8, hash: u64) i64 {
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
+        _ = self.expireIfDueLocked(shard, key, hash);
+        if (!keyExistsLocked(shard, key, hash)) return -2;
+        if (shard.expiry.count() == 0) return -1;
+        const deadline = shard.expiry.getAdapted(key, PrehashedKey{ .hash_value = hash }) orelse return -1;
+        const remaining_ms = deadline - sys.wallMilliNow();
+        if (remaining_ms <= 0) return 1; // raced the deadline; still live at check
+        return @divTrunc(remaining_ms + 999, 1000);
+    }
+
+    /// PUBLISH: node-local fan-out, returns subscribers queued.
+    pub fn publish(self: *Store, channel: []const u8, msg: []const u8) usize {
+        return self.broker.publish(self.allocator, channel, msg);
+    }
+
+    pub fn subscribe(self: *Store, channel: []const u8, sub: pubsub_mod.Subscriber) !bool {
+        return self.broker.subscribe(self.allocator, channel, sub);
+    }
+
+    pub fn unsubscribe(self: *Store, channel: []const u8, sub: pubsub_mod.Subscriber) bool {
+        return self.broker.unsubscribe(self.allocator, channel, sub);
+    }
+
+    /// Purge every due key across all shards (bounded by
+    /// `limit` purges). Lazy expiry already makes removal
+    /// unobservable; the sweep only reclaims memory for keys
+    /// nobody touches again. No WAL/replication: the
+    /// EXPIREAT records already carry the deadlines.
+    pub fn sweepExpired(self: *Store, limit: usize) usize {
+        const now = sys.wallMilliNow();
+        var purged: usize = 0;
+        var next_deadline: i64 = std.math.maxInt(i64);
+        for (self.shards) |*shard| {
+            if (purged >= limit) break;
+            shard.mutex.lock();
+            if (shard.expiry.count() == 0) {
+                shard.mutex.unlock();
+                continue;
+            }
+            // Collect due keys first: purging mutates the map
+            // being iterated. Key slices are duped because
+            // purge frees the owned keys.
+            var due: std.ArrayList([]u8) = .empty;
+            defer {
+                for (due.items) |k| self.allocator.free(k);
+                due.deinit(self.allocator);
+            }
+            var it = shard.expiry.iterator();
+            while (it.next()) |e| {
+                if (e.value_ptr.* <= now) {
+                    if (purged + due.items.len < limit) {
+                        const owned = self.allocator.dupe(u8, e.key_ptr.slice()) catch continue;
+                        due.append(self.allocator, owned) catch {
+                            self.allocator.free(owned);
+                            continue;
+                        };
+                    } else if (e.value_ptr.* < next_deadline) {
+                        next_deadline = e.value_ptr.*;
+                    }
+                } else if (e.value_ptr.* < next_deadline) {
+                    next_deadline = e.value_ptr.*;
+                }
+            }
+            for (due.items) |key| {
+                self.purgeKeyLocked(shard, key, keyHash(key));
+                purged += 1;
+            }
+            shard.mutex.unlock();
+        }
+        // Publish the earliest remaining deadline only if no
+        // concurrent expireShard lowered next_expiry_ms below
+        // what this sweep observed (that deadline may not
+        // have been in a shard this sweep scanned in time).
+        var current = self.next_expiry_ms.load(.monotonic);
+        if (current >= next_deadline) {
+            while (self.next_expiry_ms.cmpxchgWeak(current, next_deadline, .monotonic, .monotonic)) |actual| {
+                current = actual;
+                if (current < next_deadline) break;
+            }
+        }
+        return purged;
+    }
+
+    /// Serving-loop hook: one atomic load when nothing is due;
+    /// when a deadline has passed, one reactor claims the
+    /// sweep (100 ms throttle) and purges due keys.
+    pub fn maybeSweepExpired(self: *Store) void {
+        const next = self.next_expiry_ms.load(.monotonic);
+        if (next == std.math.maxInt(i64)) return; // no TTLs: no clock read
+        if (sys.wallMilliNow() < next) return;
+        const now_ms = sys.milliNow();
+        const last = self.last_sweep_ms.load(.monotonic);
+        if (now_ms - last < 100) return;
+        if (self.last_sweep_ms.cmpxchgStrong(last, now_ms, .monotonic, .monotonic) != null)
+            return;
+        _ = self.sweepExpired(4096);
     }
 
     pub fn get(self: *Store, key: []const u8, allocator: std.mem.Allocator) !?[]u8 {
@@ -977,6 +1613,7 @@ pub const Store = struct {
         shard.mutex.lock();
         defer shard.mutex.unlock();
         const hash = keyHash(key);
+        _ = self.expireIfDueLocked(shard, key, hash);
         if (shard.values.getPtrAdapted(key, PrehashedKey{ .hash_value = hash })) |v| {
             return try allocator.dupe(u8, v.slice());
         }
@@ -1007,6 +1644,7 @@ pub const Store = struct {
     ) !void {
         shard.mutex.lock();
         defer shard.mutex.unlock();
+        _ = self.expireIfDueLocked(shard, key, hash);
         if (shard.values.getPtrAdapted(key, PrehashedKey{ .hash_value = hash })) |v| {
             const value = v.slice();
             // One capacity reservation for the whole reply, then
@@ -1041,6 +1679,7 @@ pub const Store = struct {
         shard.mutex.lock();
         defer shard.mutex.unlock();
         const hash = keyHash(key);
+        _ = self.expireIfDueLocked(shard, key, hash);
         if (shard.values.getPtrAdapted(key, PrehashedKey{ .hash_value = hash })) |v| {
             const value = v.slice();
             const n = @min(out.len, value.len);
@@ -1085,7 +1724,8 @@ pub const Store = struct {
         defer shard.mutex.unlock();
         const hash = keyHash(key);
         try self.putValueLocked(shard, key, hash, value);
-        self.removeCounterLocked(shard, key, hash);
+        // Namespaces independent: a loaded value does not
+        // clear a loaded counter (snapshot K + C lines).
     }
 
     /// Direct OR-Set add without WAL or replication (snapshot
@@ -1094,29 +1734,42 @@ pub const Store = struct {
         const shard = self.shardFor(key);
         shard.mutex.lock();
         defer shard.mutex.unlock();
+        self.noteTagLocked(shard, tag);
         var prepared = try self.prepareSetAddLocked(shard, key, keyHash(key), member, tag);
         prepared.commit();
     }
 
-    /// Merge a deserialized G-Counter into the owning shard
-    /// (snapshot load). Any values entry for the key is removed:
-    /// pre-mirror-removal snapshots carry the counter total as a
-    /// K line, and GET must not serve that stale copy.
-    pub fn mergeCounter(self: *Store, key: []const u8, src: *crdt.GCounter) !void {
+    /// Direct expiry apply without WAL/replication (snapshot
+    /// E line). The entry is stored even if the key has no
+    /// namespace yet: snapshot order is K/C/S then E, but a
+    /// deadline for an absent key is harmless (TTL/EXPIRE
+    /// report absence; SET clears it).
+    pub fn setExpiryDirect(self: *Store, key: []const u8, deadline_ms: i64) !void {
+        const shard = self.shardFor(key);
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
+        const entry = try getOrPutOwned(i64, &shard.expiry, self.allocator, key, deadline_ms);
+        entry.* = deadline_ms;
+        self.noteExpiry(deadline_ms);
+    }
+
+    /// Merge a deserialized PN-Counter into the owning shard
+    /// (snapshot load). Namespaces are independent: a values
+    /// entry for the key stays (GET prefers the value).
+    pub fn mergeCounter(self: *Store, key: []const u8, src: *crdt.PNCounter) !void {
         const shard = self.shardFor(key);
         shard.mutex.lock();
         defer shard.mutex.unlock();
         const hash = keyHash(key);
         const counter = try getOrPutOwnedHash(
-            crdt.GCounter,
+            crdt.PNCounter,
             &shard.counters,
             self.allocator,
             key,
             hash,
-            crdt.GCounter.init(),
+            crdt.PNCounter.init(),
         );
         try counter.merge(self.allocator, src);
-        self.removeValueLocked(shard, key, hash);
     }
 
     /// Remove a member's tags on the owning shard (snapshot
@@ -1139,6 +1792,7 @@ pub const Store = struct {
         const shard = self.shardFor(key);
         shard.mutex.lock();
         defer shard.mutex.unlock();
+        self.noteTagLocked(shard, tag);
         const set_ptr = try getOrPutOwned(
             crdt.OrSet,
             &shard.sets,
@@ -1171,6 +1825,14 @@ pub const Store = struct {
     }
 
     /// applyPayload with the owning shard's mutex already held.
+    /// Payload forms (WAL + gossip, identical bytes):
+    ///   SET k v | DEL k | INCR k node absPos | NEGCR k node absNeg
+    ///   ADDSET k member tag | REMSET k member tag1,tag2,...
+    ///   EXPIREAT k deadline_ms | PERSIST k
+    /// Every form is idempotent under replay/duplicate delivery:
+    /// SET/DEL/EXPIREAT are last-wins in per-key WAL order,
+    /// INCR/NEGCR max-merge absolute per-node halves, ADDSET is
+    /// by unique tag, REMSET is tombstone union.
     fn applyPayloadLocked(self: *Store, shard: *Shard, payload: []const u8) !void {
         var it = std.mem.splitScalar(u8, payload, ' ');
         const op = it.next() orelse return;
@@ -1179,36 +1841,48 @@ pub const Store = struct {
             const value = it.next() orelse return;
             const hash = keyHash(key);
             try self.putValueLocked(shard, key, hash, value);
-            self.removeCounterLocked(shard, key, hash);
+            // SET clears expiry, leaves counter/set (spec
+            // namespaces). A SET arriving after the EXPIREAT
+            // it preceded therefore clears the deadline here —
+            // the documented best-effort expiry edge.
+            self.removeExpiryLocked(shard, key, hash);
             self.lsmPut(key, value);
         } else if (std.mem.eql(u8, op, "DEL")) {
             const key = it.next() orelse return;
             const hash = keyHash(key);
-            self.removeValueLocked(shard, key, hash);
-            self.removeCounterLocked(shard, key, hash);
-            self.removeSetLocked(shard, key, hash);
+            self.purgeKeyLocked(shard, key, hash);
             self.lsmDelete(key);
-        } else if (std.mem.eql(u8, op, "INCR")) {
+        } else if (std.mem.eql(u8, op, "INCR") or std.mem.eql(u8, op, "NEGCR")) {
             const key = it.next() orelse return;
             const node = it.next() orelse return;
-            // Third field is the ABSOLUTE per-node value (max-merged, so
-            // replays and duplicate deliveries are idempotent).
+            // Third field is the ABSOLUTE per-node half value
+            // (max-merged, so replays and duplicate deliveries
+            // are idempotent).
             const value = std.fmt.parseInt(i64, it.next() orelse return, 10) catch return;
+            if (value < 0) return;
             const hash = keyHash(key);
             const counter = try getOrPutOwnedHash(
-                crdt.GCounter,
+                crdt.PNCounter,
                 &shard.counters,
                 self.allocator,
                 key,
                 hash,
-                crdt.GCounter.init(),
+                crdt.PNCounter.init(),
             );
+            const half: *crdt.GCounter = if (op[0] == 'N') blk: {
+                if (counter.neg == null) {
+                    const neg = try self.allocator.create(crdt.GCounter);
+                    neg.* = crdt.GCounter.init();
+                    counter.neg = neg;
+                }
+                break :blk counter.neg.?;
+            } else &counter.pos;
             // Find the node's entry once (see incrShard).
             var entry_ptr: ?*i64 = null;
-            if (counter.has_first and counter.first_node.eql(node)) {
-                entry_ptr = &counter.first_value;
+            if (half.has_first and half.first_node.eql(node)) {
+                entry_ptr = &half.first_value;
             } else {
-                for (counter.restItemsMut()) |*e| {
+                for (half.restItemsMut()) |*e| {
                     if (std.mem.eql(u8, e.node, node)) {
                         entry_ptr = &e.value;
                         break;
@@ -1218,51 +1892,99 @@ pub const Store = struct {
             if (entry_ptr) |ptr| {
                 if (value > ptr.*) ptr.* = value;
             } else {
-                try counter.setEntry(self.allocator, node, value);
+                try half.setEntry(self.allocator, node, value);
             }
         } else if (std.mem.eql(u8, op, "ADDSET")) {
             const key = it.next() orelse return;
             const member = it.next() orelse return;
             const tag = it.next() orelse return;
+            self.noteTagLocked(shard, tag);
             var prepared = try self.prepareSetAddLocked(shard, key, keyHash(key), member, tag);
             prepared.commit();
+        } else if (std.mem.eql(u8, op, "REMSET")) {
+            const key = it.next() orelse return;
+            const member = it.next() orelse return;
+            const tag_list = it.next() orelse return;
+            const set_ptr = try getOrPutOwned(
+                crdt.OrSet,
+                &shard.sets,
+                self.allocator,
+                key,
+                crdt.OrSet.init(),
+            );
+            var tags = std.mem.splitScalar(u8, tag_list, ',');
+            while (tags.next()) |tag| {
+                if (tag.len == 0) continue;
+                self.noteTagLocked(shard, tag);
+                try set_ptr.removeTag(self.allocator, member, tag);
+            }
+        } else if (std.mem.eql(u8, op, "EXPIREAT")) {
+            const key = it.next() orelse return;
+            const deadline = std.fmt.parseInt(i64, it.next() orelse return, 10) catch return;
+            const hash = keyHash(key);
+            const entry = try getOrPutOwnedHash(i64, &shard.expiry, self.allocator, key, hash, deadline);
+            entry.* = deadline;
+            self.noteExpiry(deadline);
+        } else if (std.mem.eql(u8, op, "PERSIST")) {
+            const key = it.next() orelse return;
+            self.removeExpiryLocked(shard, key, keyHash(key));
         }
     }
 
     /// Validate a replicated payload BEFORE it is WAL-logged or
-    /// applied. Exactly the four forms a peer can legitimately
-    /// send, single-space separated (as every producer formats
-    /// them), every token a validToken (printable ASCII, no
-    /// control/newline, <= 256 bytes), arity exact per verb:
-    ///   SET <key> <value>            DEL <key>
-    ///   INCR <key> <node> <absolute> ADDSET <key> <member> <tag>
-    /// INCR's node is a node id (<= 64 bytes, as --node enforces)
-    /// and its absolute value must be a non-negative i64.
-    /// Anything else is rejected and never reaches the WAL: the
-    /// old path logged malformed payloads verbatim, so one bad
-    /// datagram permanently poisoned replay and could smuggle
-    /// control bytes / oversized tokens into durable state.
+    /// applied. Exactly the forms a peer can legitimately send,
+    /// single-space separated (as every producer formats them),
+    /// arity exact per verb:
+    ///   SET <key> <value<=4096>     DEL <key>
+    ///   INCR <key> <node> <abs>     NEGCR <key> <node> <abs>
+    ///   ADDSET <key> <member> <tag> REMSET <key> <member> <tags>
+    ///   EXPIREAT <key> <deadline>   PERSIST <key>
+    /// Keys/members/tags are validTokens; node ids are
+    /// validNodeId; absolute half values and deadlines are
+    /// non-negative i64. Anything else is rejected and never
+    /// reaches the WAL: one bad datagram must not poison
+    /// replay or smuggle control bytes into durable state.
     pub fn validateReplicatedPayload(payload: []const u8) bool {
-        // Longest legitimate form is ADDSET with three max tokens.
-        if (payload.len == 0 or payload.len > 1024) return false;
+        // Longest legitimate form is SET with a 4096-byte value.
+        if (payload.len == 0 or payload.len > max_token_len + max_value_len + 64) return false;
         var tokens: [4][]const u8 = undefined;
         var count: usize = 0;
         var it = std.mem.splitScalar(u8, payload, ' ');
         while (it.next()) |tok| {
             // Empty token = leading/trailing/double space.
             if (tok.len == 0 or count == tokens.len) return false;
-            if (!validToken(tok)) return false;
             tokens[count] = tok;
             count += 1;
         }
         const verb = tokens[0];
-        if (std.mem.eql(u8, verb, "SET")) return count == 3;
-        if (std.mem.eql(u8, verb, "DEL")) return count == 2;
-        if (std.mem.eql(u8, verb, "ADDSET")) return count == 4;
-        if (std.mem.eql(u8, verb, "INCR")) {
-            if (count != 4 or tokens[2].len > 64) return false;
+        if (std.mem.eql(u8, verb, "SET"))
+            return count == 3 and validToken(tokens[1]) and validValueToken(tokens[2]);
+        if (std.mem.eql(u8, verb, "DEL") or std.mem.eql(u8, verb, "PERSIST"))
+            return count == 2 and validToken(tokens[1]);
+        if (std.mem.eql(u8, verb, "ADDSET"))
+            return count == 4 and validToken(tokens[1]) and
+                validToken(tokens[2]) and validToken(tokens[3]);
+        if (std.mem.eql(u8, verb, "REMSET")) {
+            if (count != 4 or !validToken(tokens[1]) or !validToken(tokens[2]))
+                return false;
+            var tags = std.mem.splitScalar(u8, tokens[3], ',');
+            var tag_count: usize = 0;
+            while (tags.next()) |tag| {
+                if (!validToken(tag)) return false;
+                tag_count += 1;
+            }
+            return tag_count > 0;
+        }
+        if (std.mem.eql(u8, verb, "INCR") or std.mem.eql(u8, verb, "NEGCR")) {
+            if (count != 4 or !validToken(tokens[1]) or !validNodeId(tokens[2]))
+                return false;
             const value = std.fmt.parseInt(i64, tokens[3], 10) catch return false;
             return value >= 0;
+        }
+        if (std.mem.eql(u8, verb, "EXPIREAT")) {
+            if (count != 3 or !validToken(tokens[1])) return false;
+            const deadline = std.fmt.parseInt(i64, tokens[2], 10) catch return false;
+            return deadline >= 0;
         }
         return false;
     }
@@ -1333,6 +2055,31 @@ pub const Store = struct {
         return true;
     }
 
+    /// Printable ASCII value/message, 1..4096 bytes, no
+    /// spaces/control. Same SWAR predicate as validToken,
+    /// wider cap.
+    pub fn validValueToken(tok: []const u8) bool {
+        if (tok.len == 0 or tok.len > max_value_len) return false;
+        var i: usize = 0;
+        while (i + 8 <= tok.len) : (i += 8) {
+            if (!swarPrintable(std.mem.readInt(u64, tok[i..][0..8], .little)))
+                return false;
+        }
+        if (i < tok.len) {
+            if (tok.len >= 8) {
+                return swarPrintable(std.mem.readInt(
+                    u64,
+                    tok[tok.len - 8 ..][0..8],
+                    .little,
+                ));
+            }
+            for (tok[i..]) |ch| {
+                if (ch < 0x21 or ch > 0x7e) return false;
+            }
+        }
+        return true;
+    }
+
     fn swarPrintable(w: u64) bool {
         // Per byte: < 0x21 borrows in (w - 0x21..) setting the
         // high bit where ~w also has it; > 0x7e means >= 0x7f,
@@ -1345,19 +2092,19 @@ pub const Store = struct {
 
     pub const ExecuteResult = enum { replied, quit };
 
-    /// Split a protocol line into at most 4 tokens on space/tab/CR,
-    /// single pass, no iterator state machine. Returns token count,
-    /// or null when there are more than 4 tokens.
-    fn tokenize(line: []const u8, tokens: *[4][]const u8) ?usize {
+    /// Split a protocol line into tokens on spaces (the only
+    /// separator; multiple/leading/trailing spaces tolerated).
+    /// Fills at most 4 token slices; the return value is the
+    /// true token count, which may exceed 4 (wrong-args path).
+    fn tokenize(line: []const u8, tokens: *[4][]const u8) usize {
         var count: usize = 0;
         var i: usize = 0;
         while (i < line.len) {
-            while (i < line.len and (line[i] == ' ' or line[i] == '\t' or line[i] == '\r')) : (i += 1) {}
+            while (i < line.len and line[i] == ' ') : (i += 1) {}
             if (i >= line.len) break;
-            if (count == tokens.len) return null;
             const start = i;
-            while (i < line.len and line[i] != ' ' and line[i] != '\t' and line[i] != '\r') : (i += 1) {}
-            tokens[count] = line[start..i];
+            while (i < line.len and line[i] != ' ') : (i += 1) {}
+            if (count < tokens.len) tokens[count] = line[start..i];
             count += 1;
         }
         return count;
@@ -1383,6 +2130,13 @@ pub const Store = struct {
     /// the key. A wrong hint would put the key in the wrong
     /// shard, so only code that computed
     /// ownerIndexHash(parsed.key_hash) may pass one.
+    ///
+    /// Reply/error bytes match docs/protocol.md exactly.
+    /// SUBSCRIBE is connection state: the epoll layer
+    /// intercepts it before execution (raw and VM); reaching
+    /// here means a serving path without push delivery
+    /// (threaded/TLS/io_uring), which gets an explicit error
+    /// instead of a silent divergence.
     pub fn executeParsed(
         self: *Store,
         parsed: Parsed,
@@ -1391,49 +2145,47 @@ pub const Store = struct {
     ) !ExecuteResult {
         const allocator = self.allocator;
         // On error the caller appends its own "-ERR ..." reply.
-        // Roll back any partial reply appended here first, or the
-        // wire gets e.g. "$val-ERR internal error" as one line.
+        // Roll back any partial reply appended here first.
         const saved_len = out.items.len;
         errdefer out.shrinkRetainingCapacity(saved_len);
         // One capacity reservation covers every fixed reply and
-        // the longest GET reply ($ + 256-byte value + newline);
-        // the arms below then appendAssumeCapacity instead of
-        // paying a capacity check per appendSlice/append. The
-        // unknown-command arm echoes an unbounded token and keeps
-        // the checked appends.
-        try out.ensureUnusedCapacity(allocator, max_token_len + 32);
-        if (parsed.kind == .too_many) {
-            out.appendSliceAssumeCapacity("-ERR too many arguments\n");
-            return .replied;
-        }
+        // the longest GET reply ($ + 4096-byte value + newline);
+        // MEMBERS (unbounded count) uses checked appends.
+        try out.ensureUnusedCapacity(allocator, max_value_len + 64);
         if (parsed.kind == .empty) {
             out.appendSliceAssumeCapacity("-ERR empty command\n");
             return .replied;
         }
+        if (parsed.kind == .unknown or parsed.kind == .too_many) {
+            // Never reflect raw client bytes back.
+            out.appendSliceAssumeCapacity("-ERR unknown command\n");
+            return .replied;
+        }
+        if (!parsed.args_valid) {
+            try out.appendSlice(allocator, "-ERR wrong number of arguments for ");
+            try out.appendSlice(allocator, parsed.kind.wireName());
+            try out.append(allocator, '\n');
+            return .replied;
+        }
         const args = parsed.tokens[1..parsed.count];
-        // Arg-count check before hashing/routing work: a malformed
-        // command errors out below without touching a shard. (The
-        // cross-core routing decision itself lives in
-        // event_loop.zig; it can consult parsed.args_valid the
-        // same way before dispatching remotely.)
-        const shard: ?*Shard = if (parsed.args_valid)
-            if (parsed.key) |key|
-                if (shard_hint) |hint| &self.shards[hint] else self.shardFor(key)
-            else
-                null
+        const shard: ?*Shard = if (parsed.key) |key|
+            if (shard_hint) |hint| &self.shards[hint] else self.shardFor(key)
         else
             null;
 
+        // Exact spec error strings, shared by every arm.
+        const err_key = "-ERR key must be printable ASCII, 1-256 bytes\n";
+        const err_value = "-ERR value must be printable ASCII, 1-4096 bytes\n";
+        const err_int = "-ERR value is not an integer or out of range\n";
+
         switch (parsed.kind) {
             .set => {
-                if (args.len != 2) {
-                    out.appendSliceAssumeCapacity("-ERR SET needs <key> <value>\n");
+                if (!validToken(args[0])) {
+                    out.appendSliceAssumeCapacity(err_key);
                     return .replied;
                 }
-                if (!validToken(args[0]) or !validToken(args[1])) {
-                    out.appendSliceAssumeCapacity(
-                        "-ERR key/value must be printable ASCII, max 256 bytes, no spaces\n",
-                    );
+                if (!validValueToken(args[1])) {
+                    out.appendSliceAssumeCapacity(err_value);
                     return .replied;
                 }
                 try self.setShard(shard.?, args[0], parsed.key_hash, args[1]);
@@ -1441,28 +2193,17 @@ pub const Store = struct {
                 return .replied;
             },
             .get => {
-                if (args.len != 1) {
-                    out.appendSliceAssumeCapacity("-ERR GET needs <key>\n");
-                    return .replied;
-                }
                 if (!validToken(args[0])) {
-                    out.appendSliceAssumeCapacity("-ERR bad key\n");
+                    out.appendSliceAssumeCapacity(err_key);
                     return .replied;
                 }
                 try self.getIntoShard(shard.?, args[0], parsed.key_hash, out);
-                // Checked append: a stored value longer than the
-                // 256-byte token cap (only via WAL/snapshot apply)
-                // can exactly fill the reservation above.
                 try out.append(allocator, '\n');
                 return .replied;
             },
             .del => {
-                if (args.len != 1) {
-                    out.appendSliceAssumeCapacity("-ERR DEL needs <key>\n");
-                    return .replied;
-                }
                 if (!validToken(args[0])) {
-                    out.appendSliceAssumeCapacity("-ERR bad key\n");
+                    out.appendSliceAssumeCapacity(err_key);
                     return .replied;
                 }
                 const deleted = try self.delShard(shard.?, args[0], parsed.key_hash);
@@ -1470,27 +2211,45 @@ pub const Store = struct {
                 return .replied;
             },
             .ping => {
-                if (args.len != 0) {
-                    out.appendSliceAssumeCapacity("-ERR PING takes no arguments\n");
-                } else {
-                    out.appendSliceAssumeCapacity("+PONG\n");
-                }
+                out.appendSliceAssumeCapacity("+PONG\n");
                 return .replied;
             },
             .quit => {
-                out.appendSliceAssumeCapacity("+BYE\n");
+                // Spec: no reply, connection closes.
                 return .quit;
             },
-            .incr => {
-                if (args.len != 1) {
-                    out.appendSliceAssumeCapacity("-ERR INCR needs <key>\n");
-                    return .replied;
-                }
+            .incr, .incrby, .decr => {
                 if (!validToken(args[0])) {
-                    out.appendSliceAssumeCapacity("-ERR bad key\n");
+                    out.appendSliceAssumeCapacity(err_key);
                     return .replied;
                 }
-                const total = try self.incrShard(shard.?, args[0], parsed.key_hash, self.node_id, 1);
+                var delta: i64 = 1;
+                if (parsed.kind == .incrby) {
+                    delta = parseStrictI64(args[1]) orelse {
+                        out.appendSliceAssumeCapacity(err_int);
+                        return .replied;
+                    };
+                } else if (parsed.kind == .decr) {
+                    var magnitude: i64 = 1;
+                    if (args.len == 2) {
+                        magnitude = parseStrictI64(args[1]) orelse {
+                            out.appendSliceAssumeCapacity(err_int);
+                            return .replied;
+                        };
+                        if (magnitude < 0) {
+                            out.appendSliceAssumeCapacity("-ERR decrement delta must not be negative\n");
+                            return .replied;
+                        }
+                    }
+                    delta = -magnitude;
+                }
+                const total = self.incrShard(shard.?, args[0], parsed.key_hash, self.node_id, delta) catch |err| {
+                    if (err == error.Overflow) {
+                        out.appendSliceAssumeCapacity("-ERR increment or decrement would overflow\n");
+                        return .replied;
+                    }
+                    return err;
+                };
                 var buf: [32]u8 = undefined;
                 buf[0] = ':';
                 const num = wal_mod.Wal.formatI64(buf[1..], total);
@@ -1499,51 +2258,100 @@ pub const Store = struct {
                 return .replied;
             },
             .crash => return error.ActorCrashed,
-            .addset => {
-                if (args.len != 2) {
-                    out.appendSliceAssumeCapacity("-ERR ADDSET needs <key> <member>\n");
-                    return .replied;
-                }
+            .addset, .delset, .hasset => {
                 if (!validToken(args[0]) or !validToken(args[1])) {
-                    out.appendSliceAssumeCapacity(
-                        "-ERR key/member must be printable ASCII, max 256 bytes, no spaces\n",
-                    );
+                    out.appendSliceAssumeCapacity(err_key);
                     return .replied;
                 }
-                var tag_buf: [128]u8 = undefined;
-                _ = try self.addSetFastShard(shard.?, args[0], parsed.key_hash, args[1], &tag_buf);
-                out.appendSliceAssumeCapacity("+OK\n");
+                switch (parsed.kind) {
+                    .addset => {
+                        var tag_buf: [128]u8 = undefined;
+                        _ = try self.addSetFastShard(shard.?, args[0], parsed.key_hash, args[1], &tag_buf);
+                        out.appendSliceAssumeCapacity("+OK\n");
+                    },
+                    .delset => {
+                        const removed = try self.delSetShard(shard.?, args[0], parsed.key_hash, args[1]);
+                        out.appendSliceAssumeCapacity(if (removed) ":1\n" else ":0\n");
+                    },
+                    else => {
+                        const present = self.hasSetShard(shard.?, args[0], parsed.key_hash, args[1]);
+                        out.appendSliceAssumeCapacity(if (present) ":1\n" else ":0\n");
+                    },
+                }
                 return .replied;
             },
-            .hasset => {
-                if (args.len != 2) {
-                    out.appendSliceAssumeCapacity("-ERR HASSET needs <key> <member>\n");
+            .card => {
+                if (!validToken(args[0])) {
+                    out.appendSliceAssumeCapacity(err_key);
                     return .replied;
                 }
-                if (!validToken(args[0]) or !validToken(args[1])) {
-                    out.appendSliceAssumeCapacity("-ERR bad key/member\n");
-                    return .replied;
-                }
-                const present = self.hasSetShard(shard.?, args[0], parsed.key_hash, args[1]);
-                out.appendSliceAssumeCapacity(if (present) ":1\n" else ":0\n");
+                var buf: [32]u8 = undefined;
+                buf[0] = ':';
+                const num = wal_mod.Wal.formatI64(buf[1..], self.cardShard(shard.?, args[0], parsed.key_hash));
+                out.appendSliceAssumeCapacity(buf[0 .. 1 + num.len]);
+                out.appendAssumeCapacity('\n');
                 return .replied;
             },
-            .unknown, .empty, .too_many => {},
+            .members => {
+                if (!validToken(args[0])) {
+                    out.appendSliceAssumeCapacity(err_key);
+                    return .replied;
+                }
+                try self.membersIntoShard(shard.?, args[0], parsed.key_hash, out);
+                return .replied;
+            },
+            .expire => {
+                if (!validToken(args[0])) {
+                    out.appendSliceAssumeCapacity(err_key);
+                    return .replied;
+                }
+                const seconds = parseStrictI64(args[1]) orelse {
+                    out.appendSliceAssumeCapacity(err_int);
+                    return .replied;
+                };
+                if (seconds < 0 or seconds > 2147483647) {
+                    out.appendSliceAssumeCapacity("-ERR invalid expire time\n");
+                    return .replied;
+                }
+                const existed = try self.expireShard(shard.?, args[0], parsed.key_hash, seconds);
+                out.appendSliceAssumeCapacity(if (existed) ":1\n" else ":0\n");
+                return .replied;
+            },
+            .ttl => {
+                if (!validToken(args[0])) {
+                    out.appendSliceAssumeCapacity(err_key);
+                    return .replied;
+                }
+                var buf: [32]u8 = undefined;
+                buf[0] = ':';
+                const num = wal_mod.Wal.formatI64(buf[1..], self.ttlShard(shard.?, args[0], parsed.key_hash));
+                out.appendSliceAssumeCapacity(buf[0 .. 1 + num.len]);
+                out.appendAssumeCapacity('\n');
+                return .replied;
+            },
+            .publish => {
+                if (!validToken(args[0])) {
+                    out.appendSliceAssumeCapacity(err_key);
+                    return .replied;
+                }
+                if (!validValueToken(args[1])) {
+                    out.appendSliceAssumeCapacity(err_value);
+                    return .replied;
+                }
+                const queued = self.publish(args[0], args[1]);
+                var buf: [32]u8 = undefined;
+                buf[0] = ':';
+                const num = wal_mod.Wal.formatI64(buf[1..], @intCast(queued));
+                out.appendSliceAssumeCapacity(buf[0 .. 1 + num.len]);
+                out.appendAssumeCapacity('\n');
+                return .replied;
+            },
+            .subscribe => {
+                out.appendSliceAssumeCapacity("-ERR SUBSCRIBE requires an epoll connection\n");
+                return .replied;
+            },
+            .unknown, .empty, .too_many => unreachable,
         }
-
-        // Never reflect raw client bytes: echo the command only
-        // when it is a short printable token, else a generic
-        // error (binary/control input must not come back on the
-        // wire or into logs that capture replies).
-        const cmd = parsed.tokens[0];
-        if (cmd.len <= 64 and validToken(cmd)) {
-            try out.appendSlice(allocator, "-ERR unknown command '");
-            try out.appendSlice(allocator, cmd);
-            try out.appendSlice(allocator, "'\n");
-        } else {
-            try out.appendSlice(allocator, "-ERR unknown command\n");
-        }
-        return .replied;
     }
 
     /// Compatibility wrapper for threaded/TLS paths and tests. Unlike
@@ -1684,6 +2492,10 @@ test "kv: replicated payload validation rejects malformed before WAL" {
         "INCR k node-a 0",
         "INCR k node-a 9223372036854775807",
         "ADDSET k m node-a:1",
+        "NEGCR k node-a 5",
+        "REMSET k m node-a:1,node-a:2",
+        "EXPIREAT k 1893456000000",
+        "PERSIST k",
     }) |payload| try testing.expect(Store.validateReplicatedPayload(payload));
     // Malformed: wrong arity, unknown verb, control/newline bytes,
     // double/leading/trailing space, negative/overflowing counter,
@@ -1706,6 +2518,13 @@ test "kv: replicated payload validation rejects malformed before WAL" {
         " SET k v",
         "SET k v ",
         "INCR k nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn 1",
+        "INCR k bad:node 1",
+        "NEGCR k node-a -1",
+        "REMSET k m ",
+        "REMSET k m node-a:1,,node-a:2",
+        "EXPIREAT k -1",
+        "EXPIREAT k 1x",
+        "PUBLISH ch msg",
     }) |payload| try testing.expect(!Store.validateReplicatedPayload(payload));
 
     // Rejected payloads are neither applied nor WAL-logged.
@@ -1733,11 +2552,9 @@ test "kv: replicated payload validation rejects malformed before WAL" {
         const ctr = try store.get("ctr", alloc);
         defer if (ctr) |c| alloc.free(c);
         try testing.expectEqualStrings("9223372036854775807", ctr.?);
-        // Local INCR on a saturated counter stays at the ceiling.
-        try testing.expectEqual(
-            std.math.maxInt(i64),
-            try store.incr("ctr"),
-        );
+        // Local INCR past the ceiling is overflow (spec),
+        // changes nothing, and is not WAL-logged.
+        try testing.expectError(error.Overflow, store.incr("ctr"));
     }
     const Ctx = struct {
         count: usize = 0,
@@ -1749,13 +2566,14 @@ test "kv: replicated payload validation rejects malformed before WAL" {
     };
     var ctx = Ctx{};
     const res = try wal_mod.Wal.replay(alloc, wal_path, Ctx.apply, &ctx);
-    // Only the valid ops were logged: three replicated + the
-    // local INCR. The two rejected payloads never reached the WAL.
-    try testing.expectEqual(@as(usize, 4), res.applied);
+    // Only the valid ops were logged: three replicated. The
+    // rejected payloads and the overflowing local INCR never
+    // reached the WAL.
+    try testing.expectEqual(@as(usize, 3), res.applied);
     try testing.expect(!res.truncated_tail);
 }
 
-test "kv: unknown command echo never reflects raw binary" {
+test "kv: unknown command never reflects raw input" {
     const alloc = testing.allocator;
     var store = Store.init(alloc, "node-a", null, null);
     defer store.deinit();
@@ -1766,7 +2584,7 @@ test "kv: unknown command echo never reflects raw binary" {
             try testing.expectEqualStrings(expected, r);
         }
     }.call;
-    try check(&store, "BOGUS x", "-ERR unknown command 'BOGUS'");
+    try check(&store, "BOGUS x", "-ERR unknown command");
     try check(&store, "BAD\x01CMD x", "-ERR unknown command");
     try check(&store, "BAD\x7fCMD x", "-ERR unknown command");
     // Overlong printable command: generic, not echoed.
@@ -2061,7 +2879,7 @@ test "kv: striped wal replay preserves per-key order across stripes" {
     }
 }
 
-test "kv: counter GET without mirror, SET wins, stale snapshot K cleared" {
+test "kv: counter GET without mirror, namespaces independent" {
     const alloc = testing.allocator;
     var store = Store.init(alloc, "node-a", null, null);
     defer store.deinit();
@@ -2081,22 +2899,25 @@ test "kv: counter GET without mirror, SET wins, stale snapshot K cleared" {
     try testing.expectEqual(@as(usize, 1), store.getIntoSlice("cnt", &buf).?);
     try testing.expectEqualStrings("2", buf[0..1]);
 
-    // SET wins over the counter; GET serves the value after.
+    // SET replaces the value, leaves the counter: GET serves
+    // the value, INCR still sees the counter total.
     try store.set("cnt", "plain");
     const got2 = (try store.get("cnt", alloc)).?;
     defer alloc.free(got2);
     try testing.expectEqualStrings("plain", got2);
+    try testing.expectEqual(@as(i64, 3), try store.incr("cnt"));
 
-    // Old snapshot shape: K line (stale mirror) then C line.
-    // mergeCounter must clear the values entry so GET is fresh.
+    // Snapshot shape: K line then C line on one key; both
+    // namespaces load, GET prefers the value.
     try store.putValueDirect("old", "999");
-    var counter = crdt.GCounter.init();
+    var counter = crdt.PNCounter.init();
     defer counter.deinit(alloc);
-    try counter.setEntry(alloc, "node-a", 7);
+    try counter.pos.setEntry(alloc, "node-a", 7);
     try store.mergeCounter("old", &counter);
     const got3 = (try store.get("old", alloc)).?;
     defer alloc.free(got3);
-    try testing.expectEqualStrings("7", got3);
+    try testing.expectEqualStrings("999", got3);
+    try testing.expectEqual(@as(i64, 8), try store.incr("old"));
 }
 
 test "kv: sso key boundaries and entry sizes" {
@@ -2115,5 +2936,214 @@ test "kv: sso key boundaries and entry sizes" {
     }
     try testing.expectEqual(@as(usize, 16), @sizeOf(Key));
     try testing.expectEqual(@as(usize, 40), @sizeOf(crdt.GCounter));
-    try testing.expectEqual(@as(usize, 32), @sizeOf(crdt.OrSet));
+    try testing.expectEqual(@as(usize, 48), @sizeOf(crdt.PNCounter));
+    try testing.expectEqual(@as(usize, 40), @sizeOf(crdt.OrSet));
+}
+
+test "kv: DELSET CARD MEMBERS sorted, re-add, WAL replay, tag_seq restore" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const wal_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/wal.log", .{tmp.sub_path});
+    defer alloc.free(wal_path);
+    const check = struct {
+        fn call(s: *Store, line: []const u8, expected: []const u8) !void {
+            const r = try s.execute(line, testing.allocator);
+            defer testing.allocator.free(r);
+            try testing.expectEqualStrings(expected, r);
+        }
+    }.call;
+    {
+        var w = try wal_mod.Wal.open(alloc, wal_path);
+        defer w.close();
+        var store = Store.init(alloc, "node-a", &w, null);
+        defer store.deinit();
+        try check(&store, "CARD nosuch", ":0");
+        try check(&store, "MEMBERS nosuch", "*0");
+        try check(&store, "DELSET nosuch m", ":0");
+        try check(&store, "ADDSET s banana", "+OK");
+        try check(&store, "ADDSET s apple", "+OK");
+        try check(&store, "ADDSET s cherry", "+OK");
+        try check(&store, "ADDSET s apple", "+OK");
+        try check(&store, "CARD s", ":3");
+        try check(&store, "MEMBERS s", "*3\n$apple\n$banana\n$cherry");
+        try check(&store, "DELSET s banana", ":1");
+        try check(&store, "DELSET s banana", ":0");
+        try check(&store, "HASSET s banana", ":0");
+        try check(&store, "CARD s", ":2");
+        try check(&store, "MEMBERS s", "*2\n$apple\n$cherry");
+        // Re-adding a removed member works.
+        try check(&store, "ADDSET s banana", "+OK");
+        try check(&store, "HASSET s banana", ":1");
+        try check(&store, "DELSET s banana", ":1");
+    }
+    // Restart: WAL replay restores tombstones, and the tag
+    // sequence is restored from replayed own-node tags, so a
+    // fresh ADDSET cannot reuse a tombstoned tag (the member
+    // would stay dead despite +OK).
+    {
+        var store = Store.init(alloc, "node-a", null, null);
+        defer store.deinit();
+        const Ctx = struct {
+            store: *Store,
+            fn apply(ctx: *anyopaque, payload: []const u8) !void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                try self.store.applyPayload(payload);
+            }
+        };
+        var ctx = Ctx{ .store = &store };
+        _ = try wal_mod.Wal.replay(alloc, wal_path, Ctx.apply, &ctx);
+        try check(&store, "HASSET s banana", ":0");
+        try check(&store, "CARD s", ":2");
+        try check(&store, "ADDSET s banana", "+OK");
+        try check(&store, "HASSET s banana", ":1");
+        try check(&store, "CARD s", ":3");
+    }
+}
+
+test "kv: INCRBY DECR PN-counter, overflow changes nothing" {
+    const alloc = testing.allocator;
+    var store = Store.init(alloc, "node-a", null, null);
+    defer store.deinit();
+    const check = struct {
+        fn call(s: *Store, line: []const u8, expected: []const u8) !void {
+            const r = try s.execute(line, testing.allocator);
+            defer testing.allocator.free(r);
+            try testing.expectEqualStrings(expected, r);
+        }
+    }.call;
+    try check(&store, "INCRBY c 10", ":10");
+    try check(&store, "INCRBY c -3", ":7");
+    try check(&store, "DECR c", ":6");
+    try check(&store, "DECR c 6", ":0");
+    try check(&store, "DECR c 5", ":-5");
+    try check(&store, "GET c", "$-5");
+    try check(&store, "INCRBY c 0", ":-5");
+    // Zero delta creates the counter (key exists).
+    try check(&store, "TTL fresh", ":-2");
+    try check(&store, "INCRBY fresh 0", ":0");
+    try check(&store, "TTL fresh", ":-1");
+    // Errors.
+    try check(&store, "DECR c -1", "-ERR decrement delta must not be negative");
+    try check(&store, "INCRBY c 007", "-ERR value is not an integer or out of range");
+    try check(&store, "INCRBY c +5", "-ERR value is not an integer or out of range");
+    try check(&store, "INCRBY c 9223372036854775808", "-ERR value is not an integer or out of range");
+    try check(&store, "INCRBY big 9223372036854775807", ":9223372036854775807");
+    try check(&store, "INCR big", "-ERR increment or decrement would overflow");
+    try check(&store, "GET big", "$9223372036854775807");
+    try check(&store, "INCRBY low -9223372036854775807", ":-9223372036854775807");
+    try check(&store, "DECR low", "-ERR increment or decrement would overflow");
+    // Failed overflow creates nothing.
+    try check(&store, "INCRBY nope 9223372036854775807", ":9223372036854775807");
+    try check(&store, "DEL nope", ":1");
+    // PN merge: peer decrements merge by max per half.
+    try store.applyReplicated("NEGCR c node-b 100");
+    try check(&store, "GET c", "$-105");
+    try store.applyReplicated("NEGCR c node-b 50");
+    try check(&store, "GET c", "$-105");
+}
+
+test "kv: EXPIRE TTL namespaces and expiry purge" {
+    const alloc = testing.allocator;
+    var store = Store.init(alloc, "node-a", null, null);
+    defer store.deinit();
+    const check = struct {
+        fn call(s: *Store, line: []const u8, expected: []const u8) !void {
+            const r = try s.execute(line, testing.allocator);
+            defer testing.allocator.free(r);
+            try testing.expectEqualStrings(expected, r);
+        }
+    }.call;
+    try check(&store, "TTL nosuch", ":-2");
+    try check(&store, "EXPIRE nosuch 10", ":0");
+    try check(&store, "SET k v", "+OK");
+    try check(&store, "TTL k", ":-1");
+    try check(&store, "EXPIRE k 100", ":1");
+    const ttl = try store.execute("TTL k", alloc);
+    defer alloc.free(ttl);
+    try testing.expect(std.mem.eql(u8, ttl, ":100") or std.mem.eql(u8, ttl, ":99"));
+    // SET clears expiry, other mutations preserve it.
+    try check(&store, "SET k v2", "+OK");
+    try check(&store, "TTL k", ":-1");
+    try check(&store, "EXPIRE k 100", ":1");
+    try check(&store, "INCR k", ":1");
+    const ttl2 = try store.execute("TTL k", alloc);
+    defer alloc.free(ttl2);
+    try testing.expect(!std.mem.eql(u8, ttl2, ":-1"));
+    // Invalid expire times.
+    try check(&store, "EXPIRE k -1", "-ERR invalid expire time");
+    try check(&store, "EXPIRE k 2147483648", "-ERR invalid expire time");
+    try check(&store, "EXPIRE k abc", "-ERR value is not an integer or out of range");
+    // EXPIRE 0 deletes immediately, all namespaces.
+    try check(&store, "ADDSET k m", "+OK");
+    try check(&store, "EXPIRE k 0", ":1");
+    try check(&store, "GET k", "$-1");
+    try check(&store, "HASSET k m", ":0");
+    try check(&store, "TTL k", ":-2");
+    // Past deadline via replication: key absent everywhere,
+    // next mutation recreates from scratch.
+    try check(&store, "SET e v", "+OK");
+    try check(&store, "INCR e", ":1");
+    try store.applyPayload("EXPIREAT e 1");
+    try check(&store, "GET e", "$-1");
+    try check(&store, "INCR e", ":1");
+    try check(&store, "GET e", "$1");
+    // Sweep removes due keys without a touching command.
+    try check(&store, "SET sw v", "+OK");
+    try store.applyPayload("EXPIREAT sw 1");
+    _ = store.sweepExpired(16);
+    const shard = store.shardFor("sw");
+    shard.mutex.lock();
+    defer shard.mutex.unlock();
+    try testing.expect(!Store.shardKeyExists(shard, "sw"));
+}
+
+test "kv: wire spec errors and limits" {
+    const alloc = testing.allocator;
+    var store = Store.init(alloc, "node-a", null, null);
+    defer store.deinit();
+    const check = struct {
+        fn call(s: *Store, line: []const u8, expected: []const u8) !void {
+            const r = try s.execute(line, testing.allocator);
+            defer testing.allocator.free(r);
+            try testing.expectEqualStrings(expected, r);
+        }
+    }.call;
+    try check(&store, "", "-ERR empty command");
+    try check(&store, "   ", "-ERR empty command");
+    try check(&store, "ping", "-ERR unknown command");
+    try check(&store, "GET", "-ERR wrong number of arguments for GET");
+    try check(&store, "GET a b", "-ERR wrong number of arguments for GET");
+    try check(&store, "DECR a b c", "-ERR wrong number of arguments for DECR");
+    try check(&store, "SUBSCRIBE", "-ERR wrong number of arguments for SUBSCRIBE");
+    try check(&store, "GET bad\x01key", "-ERR key must be printable ASCII, 1-256 bytes");
+    try check(&store, "GET a\tb", "-ERR key must be printable ASCII, 1-256 bytes");
+    try check(&store, "SET k bad\x7f", "-ERR value must be printable ASCII, 1-4096 bytes");
+    try check(&store, "QUIT", "");
+    try check(&store, "QUIT x", "-ERR wrong number of arguments for QUIT");
+    // 4096-byte value accepted, 4097 rejected.
+    const big = try alloc.alloc(u8, 4096);
+    defer alloc.free(big);
+    @memset(big, 'v');
+    const line = try std.fmt.allocPrint(alloc, "SET big {s}", .{big});
+    defer alloc.free(line);
+    try check(&store, line, "+OK");
+    const got = (try store.get("big", alloc)).?;
+    defer alloc.free(got);
+    try testing.expectEqual(@as(usize, 4096), got.len);
+    const line2 = try std.fmt.allocPrint(alloc, "SET big {s}v", .{big});
+    defer alloc.free(line2);
+    try check(&store, line2, "-ERR value must be printable ASCII, 1-4096 bytes");
+    // PUBLISH with no subscribers queues zero; SUBSCRIBE on a
+    // non-epoll path is an explicit error, never silent.
+    try check(&store, "PUBLISH news hello", ":0");
+    try check(&store, "SUBSCRIBE news", "-ERR SUBSCRIBE requires an epoll connection");
+    // Node id validation.
+    try testing.expect(Store.validNodeId("node-a_1"));
+    try testing.expect(!Store.validNodeId(""));
+    try testing.expect(!Store.validNodeId("bad node"));
+    try testing.expect(!Store.validNodeId("bad:node"));
+    try testing.expect(!Store.validNodeId("bad,node"));
+    try testing.expect(!Store.validNodeId("bad;node"));
+    try testing.expect(!Store.validNodeId("bad\nnode"));
 }

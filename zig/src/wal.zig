@@ -3,13 +3,17 @@
 //! Format: one record per line, fields separated by single spaces.
 //! Every record carries a checksum (see simd.hashBytes) so a torn tail
 //! write after a crash is detected and ignored instead of replayed.
-//!   SET <key> <value> <checksum>
+//!   SET <key> <value> <checksum>   (value <=4096 bytes)
 //!   DEL <key> <checksum>
-//!   INCR <key> <node> <absolute-value> <checksum>   (absolute per-node
-//!     value: replay/duplicate delivery merges by max, never double-counts)
+//!   INCR <key> <node> <absolute> <checksum>    (PN-Counter pos half:
+//!   NEGCR <key> <node> <absolute> <checksum>    neg half; absolute
+//!     per-node values merge by max, never double-count)
 //!   ADDSET <key> <member> <tag> <checksum>
-//!   REMSET <key> <member> <tag...> <checksum>   (tags comma-joined)
-//!   CLEARSET <key> <checksum>                    (whole set deleted by DEL)
+//!   REMSET <key> <member> <tag,...> <checksum> (DELSET tombstones,
+//!     comma-joined, chunked by the producer to <=900 bytes)
+//!   EXPIREAT <key> <deadline_ms> <checksum>    (wall-clock deadline)
+//!   PERSIST <key> <checksum>                   (expiry cleared;
+//!     accepted on replay, current producers clear via SET/DEL)
 //! The record format is unchanged from the single-file WAL; only
 //! the file layout changed (below), so old and new records are
 //! byte-identical and interchangeable.

@@ -254,6 +254,97 @@ pub const GCounter = struct {
     }
 };
 
+/// PN-Counter: a G-Counter for positive movement and a second
+/// G-Counter (heap-boxed, allocated only on first decrement)
+/// for negative movement magnitude. Total = pos - neg. Each
+/// half merges by per-node max, so concurrent INCRBY/DECR on
+/// different nodes both survive merge, and WAL/replication
+/// records carry the absolute per-node half value (INCR for
+/// pos, NEGCR for neg), making replay/duplicate delivery
+/// idempotent. Boxing neg keeps the common increment-only
+/// counter at 48 B (GCounter 40 + pointer) instead of 80 B.
+/// Per-node cumulative movement in one direction is capped at
+/// maxInt(i64) (the half entry itself); kv.zig reports that
+/// as overflow, per docs/protocol.md.
+pub const PNCounter = struct {
+    pos: GCounter = .{},
+    neg: ?*GCounter = null,
+
+    pub fn init() PNCounter {
+        return .{};
+    }
+
+    pub fn deinit(self: *PNCounter, allocator: std.mem.Allocator) void {
+        self.pos.deinit(allocator);
+        if (self.neg) |neg| {
+            neg.deinit(allocator);
+            allocator.destroy(neg);
+            self.neg = null;
+        }
+    }
+
+    fn negOrCreate(self: *PNCounter, allocator: std.mem.Allocator) !*GCounter {
+        if (self.neg) |neg| return neg;
+        const neg = try allocator.create(GCounter);
+        neg.* = GCounter.init();
+        self.neg = neg;
+        return neg;
+    }
+
+    pub fn total(self: *const PNCounter) i64 {
+        const p: i128 = self.pos.total();
+        const n: i128 = if (self.neg) |neg| neg.total() else 0;
+        const t = p - n;
+        if (t > std.math.maxInt(i64)) return std.math.maxInt(i64);
+        if (t < std.math.minInt(i64)) return std.math.minInt(i64);
+        return @intCast(t);
+    }
+
+    /// Exact total in i128 (unclamped): local overflow checks
+    /// must see a merged total outside i64 range, not the
+    /// clamped display value.
+    pub fn totalWide(self: *const PNCounter) i128 {
+        const p: i128 = self.pos.total();
+        const n: i128 = if (self.neg) |neg| neg.total() else 0;
+        return p - n;
+    }
+
+    pub fn merge(self: *PNCounter, allocator: std.mem.Allocator, other: *const PNCounter) !void {
+        try self.pos.merge(allocator, &other.pos);
+        if (other.neg) |other_neg| {
+            const neg = try self.negOrCreate(allocator);
+            try neg.merge(allocator, other_neg);
+        }
+    }
+
+    /// Serialize as `<pos>;<neg>` where each half is the
+    /// GCounter `node:count,...` form (either may be empty).
+    /// A text with no ';' is a pre-PN snapshot counter: pos
+    /// only. Node ids may not contain ':' ',' ';' (validated
+    /// at --node), so the form is unambiguous.
+    pub fn serialize(self: *const PNCounter, allocator: std.mem.Allocator) ![]u8 {
+        const pos_text = try self.pos.serialize(allocator);
+        defer allocator.free(pos_text);
+        if (self.neg == null) return allocator.dupe(u8, pos_text);
+        const neg_text = try self.neg.?.serialize(allocator);
+        defer allocator.free(neg_text);
+        return std.fmt.allocPrint(allocator, "{s};{s}", .{ pos_text, neg_text });
+    }
+
+    pub fn deserialize(allocator: std.mem.Allocator, text: []const u8) !PNCounter {
+        var counter = PNCounter.init();
+        errdefer counter.deinit(allocator);
+        if (std.mem.indexOfScalar(u8, text, ';')) |semi| {
+            counter.pos = try GCounter.deserialize(allocator, text[0..semi]);
+            const neg = try counter.negOrCreate(allocator);
+            neg.* = try GCounter.deserialize(allocator, text[semi + 1 ..]);
+        } else {
+            counter.pos = try GCounter.deserialize(allocator, text);
+        }
+        return counter;
+    }
+};
+
 /// Observed-remove set. Tags are strings (normally `node:seq`).
 ///
 /// Compact flat layout: adds and tombstones are lists of
@@ -275,6 +366,17 @@ pub const OrSet = struct {
     /// sets are add-only, and an inline ArrayList header cost
     /// 24 B in every sets-map entry. OrSet is 32 B, was 48 B.
     removes: ?*std.ArrayList(Pair) = null,
+    /// Distinct members with at least one live (untombstoned)
+    /// tag, maintained incrementally by add/remove/removeTag/
+    /// merge so CARD is O(1) instead of an O(n^2) distinct
+    /// scan on every presence-count read. kv.zig's prepared
+    /// add commit maintains it too (it bypasses add()).
+    /// OrSet is 40 B with this field (was 32 B).
+    live_count: u32 = 0,
+
+    pub fn card(self: *const OrSet) u32 {
+        return self.live_count;
+    }
 
     pub fn removesItems(self: *const OrSet) []const Pair {
         return if (self.removes) |removes| removes.items else &.{};
@@ -357,13 +459,18 @@ pub const OrSet = struct {
 
     pub fn add(self: *OrSet, allocator: std.mem.Allocator, member: []const u8, tag: []const u8) !void {
         if (pairListContains(self.adds.items, member, tag)) return;
+        // A tombstoned (member, tag) re-added verbatim stays
+        // dead: contains() decides, before and after.
+        const was_present = self.contains(member);
         try self.appendPair(allocator, &self.adds, member, tag);
+        if (!was_present and self.contains(member)) self.live_count += 1;
     }
 
     /// Remove every tag of `member` that this replica has observed.
     /// Returns the removed tags (caller owns them) so replication can carry
     /// the exact tombstones.
     pub fn remove(self: *OrSet, allocator: std.mem.Allocator, member: []const u8) ![][]u8 {
+        const was_present = self.contains(member);
         var removed: std.ArrayList([]u8) = .empty;
         errdefer {
             for (removed.items) |t| allocator.free(t);
@@ -387,6 +494,7 @@ pub const OrSet = struct {
             doomed.member.deinit(allocator);
             doomed.tag.deinit(allocator);
         }
+        if (was_present) self.live_count -= 1;
         return removed.toOwnedSlice(allocator);
     }
 
@@ -396,7 +504,9 @@ pub const OrSet = struct {
     /// which wiped every live tag the member had.
     pub fn removeTag(self: *OrSet, allocator: std.mem.Allocator, member: []const u8, tag: []const u8) !void {
         if (pairListContains(self.removesItems(), member, tag)) return;
+        const was_present = self.contains(member);
         try self.appendPair(allocator, try self.removesList(allocator), member, tag);
+        if (was_present and !self.contains(member)) self.live_count -= 1;
     }
 
     pub fn contains(self: *const OrSet, member: []const u8) bool {
@@ -442,6 +552,20 @@ pub const OrSet = struct {
             } else {
                 i += 1;
             }
+        }
+        // Merge is the rare path (gossip/snapshot use per-tag
+        // payloads): recount distinct live members exactly
+        // instead of tracking deltas through the union.
+        self.live_count = 0;
+        for (self.adds.items, 0..) |*pair, idx| {
+            var seen_before = false;
+            for (self.adds.items[0..idx]) |*earlier| {
+                if (earlier.member.eql(pair.member.slice())) {
+                    seen_before = true;
+                    break;
+                }
+            }
+            if (!seen_before) self.live_count += 1;
         }
     }
 
@@ -567,4 +691,75 @@ test "orset: add, contains, merge, add-wins over remove" {
         alloc.free(removed2);
     }
     try testing.expect(!c.contains("x"));
+}
+
+test "pncounter: incr/decr merge, serialize round trip, legacy form" {
+    const alloc = testing.allocator;
+    var a = PNCounter.init();
+    defer a.deinit(alloc);
+    var b = PNCounter.init();
+    defer b.deinit(alloc);
+    _ = try a.pos.increment(alloc, "node-a", 10);
+    const a_neg = try a.negOrCreate(alloc);
+    _ = try a_neg.increment(alloc, "node-a", 3);
+    _ = try b.pos.increment(alloc, "node-b", 1);
+    const b_neg = try b.negOrCreate(alloc);
+    _ = try b_neg.increment(alloc, "node-b", 5);
+    try testing.expectEqual(@as(i64, 7), a.total());
+    try a.merge(alloc, &b);
+    try b.merge(alloc, &a);
+    try testing.expectEqual(@as(i64, 3), a.total());
+    try testing.expectEqual(@as(i64, 3), b.total());
+    // Idempotent re-merge.
+    try a.merge(alloc, &b);
+    try testing.expectEqual(@as(i64, 3), a.total());
+
+    const text = try a.serialize(alloc);
+    defer alloc.free(text);
+    var c = try PNCounter.deserialize(alloc, text);
+    defer c.deinit(alloc);
+    try testing.expectEqual(@as(i64, 3), c.total());
+    // Pre-PN snapshot form (no ';') loads as pos-only.
+    var legacy = try PNCounter.deserialize(alloc, "node-a:4,node-b:2");
+    defer legacy.deinit(alloc);
+    try testing.expectEqual(@as(i64, 6), legacy.total());
+    try testing.expect(legacy.neg == null);
+    // Negative total.
+    var d = PNCounter.init();
+    defer d.deinit(alloc);
+    const d_neg = try d.negOrCreate(alloc);
+    _ = try d_neg.increment(alloc, "node-a", 9);
+    try testing.expectEqual(@as(i64, -9), d.total());
+}
+
+test "orset: live_count tracks add/remove/removeTag/merge" {
+    const alloc = testing.allocator;
+    var a = OrSet.init();
+    defer a.deinit(alloc);
+    try a.add(alloc, "x", "n:1");
+    try a.add(alloc, "x", "n:2"); // second tag, same member
+    try a.add(alloc, "y", "n:3");
+    try a.add(alloc, "x", "n:1"); // duplicate pair
+    try testing.expectEqual(@as(u32, 2), a.card());
+    try a.removeTag(alloc, "x", "n:1"); // still live via n:2
+    try testing.expectEqual(@as(u32, 2), a.card());
+    try a.removeTag(alloc, "x", "n:2");
+    try testing.expectEqual(@as(u32, 1), a.card());
+    // Re-adding a tombstoned tag verbatim stays dead.
+    try a.add(alloc, "x", "n:2");
+    try testing.expectEqual(@as(u32, 1), a.card());
+    try testing.expect(!a.contains("x"));
+    try a.add(alloc, "x", "n:4"); // fresh tag revives
+    try testing.expectEqual(@as(u32, 2), a.card());
+    const removed = try a.remove(alloc, "y");
+    defer {
+        for (removed) |t| alloc.free(t);
+        alloc.free(removed);
+    }
+    try testing.expectEqual(@as(u32, 1), a.card());
+    var b = OrSet.init();
+    defer b.deinit(alloc);
+    try b.add(alloc, "z", "n:9");
+    try a.merge(alloc, &b);
+    try testing.expectEqual(@as(u32, 2), a.card()); // x, z
 }

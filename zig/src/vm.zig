@@ -53,6 +53,21 @@
 //!           env.kv_addset(kp,kl,mp,ml) i32   (0 ok, -1 error, -2 bad token)
 //!           env.kv_hasset(kp,kl,mp,ml) i32   (1 present, 0 absent,
 //!                                              -2 bad token)
+//!           env.kv_delset(kp,kl,mp,ml) i32   (1 removed, 0 absent,
+//!                                              -1 error, -2 bad token)
+//!           env.kv_card(kp,kl) i32           (count, -2 bad key)
+//!           env.kv_members(kp,kl,op,oc) i32  (reply len, -2 bad key,
+//!                                              -3 reply > out buffer)
+//!           env.kv_incrby(kp,kl,delta,out) i32 (0 + i64 at out,
+//!                                              -2 bad key, -3 overflow)
+//!           env.kv_expire(kp,kl,secs) i32    (1 exists, 0 absent,
+//!                                              -2 bad key)
+//!           env.kv_ttl(kp,kl,out) i32        (0 + i64 at out, -2 bad key)
+//!           env.kv_publish(cp,cl,mp,ml) i32  (queued count, -2 bad
+//!                                              channel, -3 bad message)
+//!   SUBSCRIBE is host-intercepted in the epoll layer (both
+//!   raw and VM): subscriptions are connection state, and
+//!   deliveries bypass the guest entirely.
 //!   Bad token (-2) is distinct from missing/error so the guest
 //!   does not re-validate tokens in interpreted code: the host
 //!   validates once, natively, before touching the store, and
@@ -101,7 +116,7 @@ const mailbox_cap = 1024;
 /// Guest scratch buffers, sized so msg (8 KiB) + out (4 KiB) +
 /// 16 KiB stack + globals fit one 64 KiB linear-memory page.
 const msg_cap = 8 * 1024;
-const out_cap = 4 * 1024;
+const out_cap = 16 * 1024;
 
 pub const Options = struct {
     actors: usize = default_actors,
@@ -286,6 +301,13 @@ pub const Vm = struct {
         try lk.defineFuncCtx("env", "kv_incr", ctx, fn (*Caller, i32, i32, i32) i32, hostKvIncr);
         try lk.defineFuncCtx("env", "kv_addset", ctx, fn (*Caller, i32, i32, i32, i32) i32, hostKvAddSet);
         try lk.defineFuncCtx("env", "kv_hasset", ctx, fn (*Caller, i32, i32, i32, i32) i32, hostKvHasSet);
+        try lk.defineFuncCtx("env", "kv_delset", ctx, fn (*Caller, i32, i32, i32, i32) i32, hostKvDelSet);
+        try lk.defineFuncCtx("env", "kv_card", ctx, fn (*Caller, i32, i32) i32, hostKvCard);
+        try lk.defineFuncCtx("env", "kv_members", ctx, fn (*Caller, i32, i32, i32, i32) i32, hostKvMembers);
+        try lk.defineFuncCtx("env", "kv_incrby", ctx, fn (*Caller, i32, i32, i64, i32) i32, hostKvIncrBy);
+        try lk.defineFuncCtx("env", "kv_expire", ctx, fn (*Caller, i32, i32, i64) i32, hostKvExpire);
+        try lk.defineFuncCtx("env", "kv_ttl", ctx, fn (*Caller, i32, i32, i32) i32, hostKvTtl);
+        try lk.defineFuncCtx("env", "kv_publish", ctx, fn (*Caller, i32, i32, i32, i32) i32, hostKvPublish);
     }
 
     /// Instantiate into a dead actor. On any failure the new
@@ -881,6 +903,13 @@ fn tokenFrom(slice: []const u8, ptr: i32, len: i32) TokenResult {
     return .{ .ok = tok };
 }
 
+/// A guest value/message slice: printable ASCII, 1..4096.
+fn valueFrom(slice: []const u8, ptr: i32, len: i32) TokenResult {
+    const tok = sliceFrom(slice, ptr, len) orelse return .oob;
+    if (!Store.validValueToken(tok)) return .bad;
+    return .{ .ok = tok };
+}
+
 fn outFrom(slice: []u8, ptr: i32, len: i32) ?[]u8 {
     if (ptr < 0 or len < 0) return null;
     const p: usize = @intCast(ptr);
@@ -970,9 +999,9 @@ fn hostKvSet(caller: *Caller, kp: i32, kl: i32, vp: i32, vl: i32) i32 {
         .bad => return -2,
         .oob => return -1,
     };
-    const value = switch (tokenFrom(mem, vp, vl)) {
+    const value = switch (valueFrom(mem, vp, vl)) {
         .ok => |t| t,
-        .bad => return -2,
+        .bad => return -3,
         .oob => return -1,
     };
     vm.store.set(key, value) catch return -1;
@@ -1039,6 +1068,112 @@ fn hostKvHasSet(caller: *Caller, kp: i32, kl: i32, mp: i32, ml: i32) i32 {
     return if (vm.store.hasSet(key, member)) 1 else 0;
 }
 
+fn hostKvDelSet(caller: *Caller, kp: i32, kl: i32, mp: i32, ml: i32) i32 {
+    const vm = caller.data(Vm);
+    const mem = guestMem(caller) orelse return -1;
+    const key = switch (tokenFrom(mem, kp, kl)) {
+        .ok => |t| t,
+        .bad => return -2,
+        .oob => return -1,
+    };
+    const member = switch (tokenFrom(mem, mp, ml)) {
+        .ok => |t| t,
+        .bad => return -2,
+        .oob => return -1,
+    };
+    const removed = vm.store.delSet(key, member) catch return -1;
+    return if (removed) 1 else 0;
+}
+
+fn hostKvCard(caller: *Caller, kp: i32, kl: i32) i32 {
+    const vm = caller.data(Vm);
+    const mem = guestMem(caller) orelse return -1;
+    const key = switch (tokenFrom(mem, kp, kl)) {
+        .ok => |t| t,
+        .bad => return -2,
+        .oob => return -1,
+    };
+    return @intCast(@min(vm.store.card(key), std.math.maxInt(i32)));
+}
+
+/// Writes the MEMBERS reply body (`*n\n$m\n...`) into guest
+/// memory. Returns its length, -2 bad key, -3 reply larger
+/// than the guest out buffer (documented VM edge: raw path
+/// has no such cap), -1 error.
+fn hostKvMembers(caller: *Caller, kp: i32, kl: i32, op: i32, oc: i32) i32 {
+    const vm = caller.data(Vm);
+    const mem = guestMem(caller) orelse return -1;
+    const key = switch (tokenFrom(mem, kp, kl)) {
+        .ok => |t| t,
+        .bad => return -2,
+        .oob => return -1,
+    };
+    const out = outFrom(mem, op, oc) orelse return -1;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(vm.allocator);
+    vm.store.membersInto(key, &buf) catch return -1;
+    if (buf.items.len > out.len) return -3;
+    @memcpy(out[0..buf.items.len], buf.items);
+    return @intCast(buf.items.len);
+}
+
+fn hostKvIncrBy(caller: *Caller, kp: i32, kl: i32, delta: i64, out_ptr: i32) i32 {
+    const vm = caller.data(Vm);
+    const mem = guestMem(caller) orelse return -1;
+    const key = switch (tokenFrom(mem, kp, kl)) {
+        .ok => |t| t,
+        .bad => return -2,
+        .oob => return -1,
+    };
+    const out = outFrom(mem, out_ptr, 8) orelse return -1;
+    const value = vm.store.incrBy(key, vm.store.node_id, delta) catch |err| {
+        return if (err == error.Overflow) -3 else -1;
+    };
+    std.mem.writeInt(i64, out[0..8], value, .little);
+    return 0;
+}
+
+fn hostKvExpire(caller: *Caller, kp: i32, kl: i32, seconds: i64) i32 {
+    const vm = caller.data(Vm);
+    const mem = guestMem(caller) orelse return -1;
+    const key = switch (tokenFrom(mem, kp, kl)) {
+        .ok => |t| t,
+        .bad => return -2,
+        .oob => return -1,
+    };
+    const existed = vm.store.expire(key, seconds) catch return -1;
+    return if (existed) 1 else 0;
+}
+
+fn hostKvTtl(caller: *Caller, kp: i32, kl: i32, out_ptr: i32) i32 {
+    const vm = caller.data(Vm);
+    const mem = guestMem(caller) orelse return -1;
+    const key = switch (tokenFrom(mem, kp, kl)) {
+        .ok => |t| t,
+        .bad => return -2,
+        .oob => return -1,
+    };
+    const out = outFrom(mem, out_ptr, 8) orelse return -1;
+    std.mem.writeInt(i64, out[0..8], vm.store.ttl(key), .little);
+    return 0;
+}
+
+fn hostKvPublish(caller: *Caller, cp: i32, cl: i32, mp: i32, ml: i32) i32 {
+    const vm = caller.data(Vm);
+    const mem = guestMem(caller) orelse return -1;
+    const channel = switch (tokenFrom(mem, cp, cl)) {
+        .ok => |t| t,
+        .bad => return -2,
+        .oob => return -1,
+    };
+    const msg = switch (valueFrom(mem, mp, ml)) {
+        .ok => |t| t,
+        .bad => return -3,
+        .oob => return -1,
+    };
+    return @intCast(@min(vm.store.publish(channel, msg), std.math.maxInt(i32)));
+}
+
 // -- tests -----------------------------------------------------------------
 
 const testing = std.testing;
@@ -1069,15 +1204,24 @@ test "vm: protocol round trip inside wasm actors" {
         .{ "DEL k1", ":1\n" },
         .{ "GET k1", "$-1\n" },
         .{ "VERSION", "+VM1\n" },
-        .{ "BOGUS x", "-ERR unknown command 'BOGUS'\n" },
+        .{ "BOGUS x", "-ERR unknown command\n" },
+        .{ "INCRBY ctr 5", ":7\n" },
+        .{ "DECR ctr 2", ":5\n" },
+        .{ "DELSET s m1", ":1\n" },
+        .{ "CARD s", ":0\n" },
+        .{ "ADDSET s m2", "+OK\n" },
+        .{ "MEMBERS s", "*1\n$m2\n" },
+        .{ "TTL ctr", ":-1\n" },
+        .{ "EXPIRE ctr 100", ":1\n" },
+        .{ "PUBLISH news hello", ":0\n" },
         // Bad tokens: host validates (-2), guest maps to the
         // same wire errors its own check used to produce.
-        .{ "GET k\x01", "-ERR bad key\n" },
-        .{ "SET k v\x7f", "-ERR key/value must be printable ASCII, max 256 bytes, no spaces\n" },
-        .{ "DEL k\x01", "-ERR bad key\n" },
-        .{ "INCR k\x01", "-ERR bad key\n" },
-        .{ "ADDSET s m\x01", "-ERR key/member must be printable ASCII, max 256 bytes, no spaces\n" },
-        .{ "HASSET s m\x01", "-ERR bad key/member\n" },
+        .{ "GET k\x01", "-ERR key must be printable ASCII, 1-256 bytes\n" },
+        .{ "SET k v\x7f", "-ERR value must be printable ASCII, 1-4096 bytes\n" },
+        .{ "DEL k\x01", "-ERR key must be printable ASCII, 1-256 bytes\n" },
+        .{ "INCR k\x01", "-ERR key must be printable ASCII, 1-256 bytes\n" },
+        .{ "ADDSET s m\x01", "-ERR key must be printable ASCII, 1-256 bytes\n" },
+        .{ "HASSET s m\x01", "-ERR key must be printable ASCII, 1-256 bytes\n" },
     };
     for (cases) |c| {
         const reply = try execLine(vm, 0, c[0]);
