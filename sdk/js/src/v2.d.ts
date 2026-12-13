@@ -129,6 +129,8 @@ export interface ConnectV2Options {
   clientName?: string; authToken?: string | Buffer;
   allowInsecureAuth?: boolean; allowV1Fallback?: boolean;
   autoReconnect?: boolean;
+  /** Auto-batch concurrent bursts into one BATCH envelope (default true). */
+  autoBatch?: boolean;
   onPush?: (msg: PushMessage) => void;
   onGap?: (msg: PushMessage) => void;
   maxFrameBodyRecv?: number; maxValueRecv?: number;

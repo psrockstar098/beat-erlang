@@ -307,7 +307,7 @@ test("correlation id opt-in round-trips", () => withMock({}, async (port) => {
   await c.close();
 }));
 
-test("lazy pipeline/batch results: array semantics, held values, errors", () =>
+test("pipeline/batch results: array semantics, held values, errors", () =>
   withMock({}, async (port) => {
     const c = await ClientV2.connect({ port, decode: "utf8" });
     await c.set("k", "v");
@@ -341,5 +341,65 @@ test("int replies: safe-range Number, beyond-safe BigInt", () =>
     assert.equal(await c.decrBy("neg", 1), -9007199254740992n);
     await c.setCtr("small", 41);
     assert.equal(await c.incr("small"), 42);
+    await c.close();
+  }));
+
+test("auto-batch: concurrent burst coalesces, order + per-op errors preserved", () =>
+  withMock({}, async (port) => {
+    const c = await ClientV2.connect({ port, decode: "utf8" });
+    await c.set("k", "v1");
+    await c.setCtr("max", 9223372036854775807n);
+    // Same-tick burst >=16: one BATCH envelope under the hood.
+    // set-then-get in one burst must observe the set (wire order),
+    // and the OVERFLOW incr rejects alone without failing siblings.
+    const ops = [c.set("k", "v2"), c.get("k"),
+      c.incr("max").then(() => "no-throw", (e) => e.codeName)];
+    for (let i = 0; i < 61; i++) ops.push(c.get("k"));
+    const r = await Promise.all(ops);
+    assert.equal(r[1], "v2");
+    assert.equal(r[2], "OVERFLOW");
+    assert.ok(r.slice(3).every((v) => v === "v2"));
+    // Sustained concurrent workers (peak learned, sticky coalescing).
+    let done = 0;
+    await Promise.all(Array.from({ length: 64 }, async () => {
+      while (done < 640) { done++; assert.equal(await c.get("k"), "v2"); }
+    }));
+    await c.close();
+    // Opt-out still correct.
+    const c2 = await ClientV2.connect({ port, decode: "utf8", autoBatch: false });
+    const vals = await Promise.all(Array.from({ length: 64 }, () => c2.get("k")));
+    assert.ok(vals.every((v) => v === "v2"));
+    await c2.close();
+  }));
+
+test("pool auto-batch: burst on one conn, invalid op rejects alone", () =>
+  withMock({}, async (port) => {
+    const pool = await PoolV2.create({ port, size: 8, decode: "utf8" });
+    await pool.set("k", "v");
+    const ops = [pool.set("k", "v2"), pool.get("k"),
+      pool.get("").then(() => "no-throw", (e) => e.kind)];
+    for (let i = 0; i < 61; i++) ops.push(pool.get("k"));
+    const r = await Promise.all(ops);
+    assert.equal(r[1], "v2");
+    assert.equal(r[2], "invalid");
+    assert.ok(r.slice(3).every((v) => v === "v2"));
+    // Lone pool op still resolves (single dispatch, no envelope).
+    assert.equal(await pool.get("k"), "v2");
+    await pool.close();
+  }));
+
+test("subscribe: handler-only does not queue; late iterator gets new msgs", () =>
+  withMock({}, async (port) => {
+    const c = await ClientV2.connect({ port, decode: "utf8" });
+    const got = [];
+    const sub = await c.subscribe("news", (m) => got.push(m.message));
+    await c.publish("news", "first");
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(got, ["first"]);
+    const it = sub[Symbol.asyncIterator]();
+    await c.publish("news", "second");
+    const nxt = await it.next();
+    assert.equal(nxt.value.message, "second"); // not the queued "first"
+    await sub.close();
     await c.close();
   }));

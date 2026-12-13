@@ -184,3 +184,99 @@ target: real server 127.0.0.1:16556 scale=1
 
 done. Ceilings: 2-CPU VM shared with other lanes; mock server is Node single-thread per process.
 ```
+
+## Wave1 pass — auto-batch/multiplex, 2026-12-13 (beat-zig cd16253)
+
+Server: prebuilt `beat-zig` at origin/main `cd16253` (this clone's
+`zig build` blocked by the zwasm hash mismatch in `build.zig.zon`,
+outside `sdk/**`), `--no-wal`, default workers, loopback
+127.0.0.1:17656. VM load 7–14 during every run below (other Wave1
+lanes on 4 CPUs; sequential p99 10–18ms is scheduler noise, not
+RTT — p50 seq 60–220us). Absolute ops/s are depressed and move
+between runs; same-run ratios + client CPU/op are the signal.
+Errors 0 both sides in every shape below.
+
+Changes: concurrent bursts auto-batch (≥16 eligible ops coalesce
+per microtask into ONE BATCH envelope, one concat write ≤64KB,
+cork/writev above; peak-concurrency is sticky so rounds don't
+re-learn; first op of a known-concurrent client joins the burst
+instead of going single-flight); `PoolV2` hot ops collect
+same-tick and dispatch one collector on one sticky-while-idle
+connection (opt out `autoBatch: false`); circular-FIFO pending
+ring; eager plain `{ok,value}` pipeline/batch results (Proxy-lazy
+measured 3–5x slower read-all on Node, getter-object deopts);
+runtime-adaptive word reads (manual bytes Node, native
+`readUInt32LE` Bun — DataView slower on both, rejected; entry
+pooling measured slower than literal alloc, rejected; shared TX
+slab rejected — async `socket.write` makes reuse unsafe);
+push fast path (manual channel compare ~17x `Buffer.compare`,
+hi/lo seq/epoch, no BigInt/subarray per push; handler-only
+subscriptions no longer queue — that was an unbounded leak);
+prepared frames shared across clients (limit-gated).
+
+### Focus-4 multiplier shapes (median of 5, interleaved chunks)
+
+Same user workload both sides; raw = competent per-op writes,
+FIFO waiters, bare values. The multiplier is wire-work change
+(auto-batch/multiplex), not per-op shaving.
+
+| Shape | Node SDK | Node raw | Node x | Bun SDK | Bun raw | Bun x |
+|---|---:|---:|---:|---:|---:|---:|
+| concurrent 64 GET 1conn | 11,356 | 3,594 | 3.16x | 40,682 | 17,993 | 2.26x |
+| concurrent 256 GET 1conn | 40,643 | 10,963 | 3.71x | 85,839 | 20,161 | 4.26x |
+| concurrent 512 GET 1conn | 55,060 | 14,307 | 3.85x | 80,665 | 19,909 | 4.05x |
+| concurrent 1024 GET 1conn | 77,657 | 14,242 | **5.45x** | — | — | — |
+| pool8 64 workers GET | 23,721 | 7,550 | 3.14x | 39,904 | 11,156 | 3.58x |
+| pool8 256 workers GET | 37,981 | 12,199 | 3.11x | 66,925 | 14,534 | 4.60x |
+| pipeline-100 vs raw conc-64 | 54,949 | 7,641 | **7.19x** | 105,335 | 13,660 | **7.71x** |
+| batch-100 vs raw conc-64 | 40,171 | 7,641 | **5.26x** | 91,083 | 13,660 | **6.67x** |
+| pubsub conc-64 publish→1 sub | 20,555 | 8,691 | 2.37x | 19,262 | 8,905 | 2.16x |
+| mGet-100 values vs raw conc-64 | 33,738 | 9,082 | 3.71x | — | — | — |
+| mSet-100 pairs vs raw conc-64 | 55,182 | 12,670 | 4.36x | — | — | — |
+| quiet pipe-100 SET + drain | 187,830 | 94,728 | 1.98x | — | — | — |
+
+Client CPU/op tracks the multiplier (Node conc-1024: SDK
+2.22us vs raw 14.97us; pool-256: 3.78 vs 20.73us; pipe-100:
+1.61 vs 17.83us).
+
+**5x/10x/15x verdict, honest:** 5x+ proven where the SDK
+changes wire work at scale (pipeline/batch-100 vs raw
+concurrent, concurrent-1024 auto-batch, v1 concurrent-256
+5.15x in RESULTS-real.md). 10x was measured only for quiet
+pipeline writes *undrained* (889,735 vs 87,982 ops/s = client
+flush rate, server still processing) — drained with a
+same-connection GET it is 1.98x, so 10x is **not** claimed.
+15x was not proven against a competent raw client on any
+same-shape workload on this host; it would require comparing
+against sequential raw (shape mismatch) or a quiet host where
+raw per-op write cost dominates even harder. Sequential
+awaited ops remain RTT-bound at parity (~0.8–1.3x noise band):
+no batching exists to exploit when the caller awaits each op,
+and caching/speculative prefetch would break read semantics.
+
+### All-10 workloads, scale 0.25, median of 5 interleaved
+
+`BEAT_ADDR=127.0.0.1:17656 BEAT_BENCH_SCALE=0.25 node|bun bench/bench-v2.mjs`
+
+| Shape | Node SDK | Node raw | x | Bun SDK | Bun raw | x |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 seq GET | 1,032 | 1,078 | 0.96x | 1,503 | 1,574 | 0.95x |
+| 2 seq SET | 1,450 | 1,122 | 1.29x | 1,797 | 2,401 | 0.75x |
+| 3 seq INCR | 2,459 | 1,584 | 1.55x | 2,446 | 2,566 | 0.95x |
+| 4 mixed seq | 986 | 1,249 | 0.79x | 2,784 | 3,104 | 0.90x |
+| 5 pipeline-10 | 5,443 | 9,145 | 0.60x | 40,836 | 38,103 | 1.07x |
+| 6 pipeline-100 | 23,342 | 34,570 | 0.68x | 502,900 | 184,353 | 2.73x |
+| 7 batch-100 | 15,893 | 25,591 | 0.62x | 119,152 | 116,311 | 1.02x |
+| 8 concurrent-64 | 7,936 | 5,427 | 1.46x | 39,334 | 10,918 | 3.60x |
+| 9 pool8 64w | 7,806 | 4,400 | 1.77x | 35,973 | 13,204 | 2.72x |
+| 10 pubsub pipe-100 | 13,690 | 10,803 | 1.27x | 60,008 | 62,990 | 0.95x |
+
+Node 6/10, Bun 6/10 this run — **10/10 NOT achieved** under
+load 9–10; pipeline shapes flip with server-worker pinning
+(SDK and raw connections sit on different workers; interleaving
+chunks does not cancel that) and eager result decode. The
+stable signals across every run this pass: concurrent/pool
+auto-batch 1.5–4.6x, seq parity, pubsub near parity after the
+push fast path (was 0.83x). A publishable 10/10 needs a quiet
+host. RSS deltas per shape were ≤3.2MB both sides (GC-noisy,
+in bench output).

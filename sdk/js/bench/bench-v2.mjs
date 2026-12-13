@@ -8,13 +8,16 @@
 // Mock numbers measure client overhead + mock ceiling, NOT the real
 // server. Raw = prebuilt frames, FIFO waiters, values collected bare
 // (less work than the SDK's {ok,value} results, which are lazy).
-// BEAT_BENCH_SCALE=0.25 shrinks op counts for iteration.
+// BEAT_BENCH_SCALE=0.25 shrinks op counts for iteration;
+// BEAT_BENCH_REPS sets repetitions (default 5, median reported).
+// Run under Bun too: BEAT_ADDR=... bun bench/bench-v2.mjs
 import net from "node:net";
 import { spawn } from "node:child_process";
 import { ClientV2, PoolV2, BatchV2, encodeFrame, encodeHelloRequest, OP } from "../src/v2.js";
 
 const SCALE = Number(process.env.BEAT_BENCH_SCALE || 1);
-const sc = (n) => Math.max(100, Math.round(n * SCALE));
+const sc = (n) => Math.max(10, Math.round(n * SCALE));
+const REPS = Math.max(1, Number(process.env.BEAT_BENCH_REPS || 5));
 
 async function spawnMock() {
   const child = spawn(process.execPath, ["test/mock-v2-server.mjs", "--mode", "v2"],
@@ -30,7 +33,8 @@ const real = process.env.BEAT_ADDR;
 let mock = null, host = "127.0.0.1", port = 5555;
 if (real) { const [h, p] = real.split(":"); host = h; port = Number(p); }
 else { mock = await spawnMock(); port = mock.port; }
-console.log(`target: ${real ? `real server ${host}:${port}` : "MOCK v2 (client overhead only, not server ceiling)"} scale=${SCALE}`);
+console.log(`runtime: ${process.versions.bun ? `bun ${process.versions.bun}` : `node ${process.version}`}`);
+console.log(`target: ${real ? `real server ${host}:${port}` : "MOCK v2 (client overhead only, not server ceiling)"} scale=${SCALE} reps=${REPS}`);
 
 // ------------------------------------------------------- raw v2 baseline
 class RawV2 {
@@ -91,7 +95,7 @@ class RawV2 {
 const now = () => performance.now();
 // fns: {sdk: chunkFn, raw: chunkFn}; chunkOps per chunk; chunks per rep.
 // chunkFn(lat|null) performs chunkOps ops. Alternate sides per chunk.
-async function compare(label, chunkOps, chunks, fns, { reps = 5, lat = false } = {}) {
+async function compare(label, chunkOps, chunks, fns, { reps = REPS, lat = false } = {}) {
   const keys = Object.keys(fns);
   for (const k of keys) { try { await fns[k](null); } catch { /* warmup */ } }
   const perRep = Object.fromEntries(keys.map((k) => [k, []]));
@@ -158,7 +162,7 @@ const sdkBatchOf = (n, fill) => { const b = new BatchV2(); for (let i = 0; i < n
 await seqChunk(200, () => sdk.get("bench-k"))(null);
 await seqChunk(200, () => raw.op(GET_F))(null);
 
-const SEQ_N = sc(25), SEQ_CHUNKS = 120;
+const SEQ_N = 25, SEQ_CHUNKS = Math.max(10, Math.round(120 * SCALE));
 await compare("1 sequential GET", SEQ_N, SEQ_CHUNKS, {
   sdk: seqChunk(SEQ_N, () => sdk.get("bench-k")),
   raw: seqChunk(SEQ_N, () => raw.op(GET_F)),

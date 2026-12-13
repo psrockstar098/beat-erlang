@@ -182,3 +182,56 @@ client RSS alone was 893MB at 20k. True 50k ladder: CI step
 documented in `../README.md` (raised limits + this script).
 Latency is load-inflated throughout (mean 13.5ms @100 →
 437ms @5k); server RSS stays ≤9MB at every level.
+
+## Wave1 pass — v1 ring/shared lines + ramp, 2026-12-13 (beat-zig cd16253)
+
+Changes: circular-FIFO pending ring (was head-index array +
+slice compaction), hot GET/SET/INCR lines shared across clients
+(many-connection clients retain one line string), shared empty
+frame buffer. Server/load conditions as in RESULTS-v2.md Wave1
+section (load 5–11, errors 0 everywhere).
+
+`BEAT_ADDR=127.0.0.1:17656 BEAT_BENCH_SCALE=0.25 node|bun bench/bench.mjs`
+(median of 3 interleaved rounds):
+
+| Shape | Node SDK | Node raw | x | Bun SDK | Bun raw | x |
+|---|---:|---:|---:|---:|---:|---:|
+| seq GET | 1,870 | 1,869 | 1.00x | 3,046 | 3,104 | 0.98x |
+| seq SET | 2,355 | 1,673 | 1.41x | 2,825 | 3,554 | 0.79x |
+| seq INCR | 2,547 | 1,833 | 1.39x | 6,643 | 4,137 | 1.61x |
+| seq SET timeout5s | 1,923 | 1,539 | 1.25x | 3,155 | 3,169 | 1.00x |
+| 256-concurrent GET | 45,959 | 11,444 | **4.02x** | 53,145 | 15,197 | 3.50x |
+| pipeline 10 mixed | 20,862 | 27,200 | 0.77x | 30,970 | 20,109 | 1.54x |
+| pipelineBatch 10 | 14,179 | 19,837 | 0.71x | 26,291 | 27,870 | 0.94x |
+| pipeline 100 mixed | 135,504 | 164,379 | 0.82x | 229,467 | 51,152 | 4.49x |
+| pipelineBatch 100 | 175,456 | 171,492 | 1.02x | 123,779 | 51,342 | 2.41x |
+| pool32 mixed | 6,213 | 5,656 | 1.10x | 5,622 | 6,451 | 0.87x |
+| 128 conns x 38 GET | 6,724 | 5,191 | 1.30x | 6,580 | 5,989 | 1.10x |
+
+Node 7/11, Bun 6/11 — 10/10 NOT achieved under this load;
+pipeline-10/100 Node losses are the open item (eager bulk
+collector vs raw bare-line waiter; CPU%wall SDK below raw in
+both, wall is worker-pinning/scheduler). Focus-4 shape:
+v1 concurrent-256 in isolation measured **5.15x** Node
+(67,214 vs 13,044 ops/s, cpu/op 4.31 vs 17.81us, median of 5
+interleaved). Bench process RSS at end: Node 80.6MB, Bun
+47.6MB (both sides, all shapes).
+
+### Ramp 10k vs raw (4 server instances, sharded clients)
+
+`BEAT_ADDRS=127.0.0.1:17656,127.0.0.1:17658,127.0.0.1:17659,127.0.0.1:17660
+BEAT_RAMP_LEVELS=10000 BEAT_RAMP_OPS=10 node bench/ramp.mjs`
+(17657 was another lane's server; instances are `--workers 1
+--no-wal` except 17656 default workers; fd cap 4096/process):
+
+| Conns | SDK ops/s | raw ops/s | ratio | SDK CPU | raw CPU | SDK RSS | raw RSS | errors |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10,000 | 7,331 | 6,970 | **1.05x** | 9,651ms | 9,684ms | 452.9MB | 417.8MB | 0/0 |
+
+Both held 10k/10k connected, 100k ops, zero connect/op errors.
+Was 0.82–0.97x ops and +10–25% RSS in the previous pass; now
+1.05x ops, equal CPU, +8.4% client RSS. p50/p99 are histogram
+upper edges (SDK ≤2s/≤5s, raw ≤1s/≤5s) under load ~10 — latency
+is scheduler-bound at this level, not SDK-bound. 20k–50k not
+re-run this pass (host RAM/load shared with other lanes; cap
+shape already proven, CI ladder in README).

@@ -14,6 +14,12 @@ let mock = null, host = "127.0.0.1", port = 5555;
 if (useMock) { mock = await startMock(); port = mock.port; }
 else { const [h, p] = process.env.BEAT_ADDR.split(":"); host = h; port = Number(p); }
 const opts = { host, port, timeoutMs: 0 };
+// BEAT_BENCH_SCALE=0.25 shrinks op counts; BEAT_BENCH_REPS sets
+// interleaved rounds (default 3, median). Bun: bun bench/bench.mjs
+const SCALE = Number(process.env.BEAT_BENCH_SCALE || 1);
+const REPS = Math.max(1, Number(process.env.BEAT_BENCH_REPS || 3));
+const sc = (n) => Math.max(100, Math.round(n * SCALE));
+console.log(`runtime: ${process.versions.bun ? `bun ${process.versions.bun}` : `node ${process.version}`} scale=${SCALE} reps=${REPS}`);
 console.log(`target: ${useMock ? "MOCK (client overhead only, not server ceiling)" : `real server ${host}:${port}`}`);
 
 // ------------------------------------------------------------ raw client
@@ -72,7 +78,7 @@ function median(rows) {
   const s = [...rows].sort((a, b) => a.opsPerSec - b.opsPerSec);
   return s[Math.floor(s.length / 2)];
 }
-async function rounds(label, ops, sdkFn, rawFn, n = 3) {
+async function rounds(label, ops, sdkFn, rawFn, n = REPS) {
   const sdk = [], raw = [];
   for (let r = 0; r < n; r++) {
     // Interleave + alternate order to cancel drift/contention.
@@ -100,7 +106,7 @@ for (const [name, sdkOp, rawLine] of [
   ["seq 1conn SET", (c) => c.set(K, "value123"), `SET ${K} value123\n`],
   ["seq 1conn INCR", (c) => c.incr(N), `INCR ${N}\n`],
 ]) {
-  const OPS = 10000;
+  const OPS = sc(10000);
   const c = await connect(opts); await c.set(K, "value123");
   const r = await Raw.open();
   results.push(await rounds(name, OPS,
@@ -112,7 +118,7 @@ for (const [name, sdkOp, rawLine] of [
 // 1b. Sequential with a per-op deadline armed (timeoutMs 5000):
 // the shape where a setTimeout/clearTimeout per op would show.
 {
-  const OPS = 10000;
+  const OPS = sc(10000);
   const c = await connect({ ...opts, timeoutMs: 5000 }); await c.set(K, "value123");
   const r = await Raw.open();
   results.push(await rounds("seq 1conn SET timeout5s", OPS,
@@ -124,7 +130,7 @@ for (const [name, sdkOp, rawLine] of [
 // 2. Concurrent promises on ONE connection (SDK auto-pipelines/coalesces;
 //    raw writes per op). The idiomatic JS shape.
 {
-  const OPS = 40000, CONC = 256;
+  const OPS = sc(40000), CONC = 256;
   const c = await connect(opts); await c.set(K, "value123");
   const r = await Raw.open();
   const runSdk = async () => {
@@ -149,7 +155,7 @@ for (const [name, sdkOp, rawLine] of [
 
 // 3. Pipeline depth 10 / 100, single connection, mixed ops
 for (const depth of [10, 100]) {
-  const BATCHES = Math.floor(40000 / depth), OPS = BATCHES * depth;
+  const BATCHES = Math.floor(sc(40000) / depth), OPS = BATCHES * depth;
   const cmds = Array.from({ length: depth }, (_, i) =>
     i % 3 === 0 ? setCmd(K, "value123") : i % 3 === 1 ? getCmd(K) : incrCmd(N));
   const payload = Array.from({ length: depth }, (_, i) =>
@@ -173,7 +179,7 @@ for (const depth of [10, 100]) {
 
 // 4. Pool 32 vs 32 raw sockets, sequential per worker, mixed
 {
-  const WORKERS = 32, PER = 1500, OPS = WORKERS * PER;
+  const WORKERS = 32, PER = sc(1500), OPS = WORKERS * PER;
   const pool = await Pool.create({ ...opts, size: WORKERS, prewarm: true });
   const raws = await Promise.all(Array.from({ length: WORKERS }, () => Raw.open()));
   const mix = (i) => i % 3;
@@ -200,13 +206,13 @@ for (const depth of [10, 100]) {
 
 // 5. Many connections: 256 clients x 200 sequential GETs
 {
-  const CONNS = 128, PER = 150, OPS = CONNS * PER;
+  const CONNS = 128, PER = Math.max(20, Math.round(150 * SCALE)), OPS = CONNS * PER;
   const clients = await Promise.all(Array.from({ length: CONNS }, () => connect(opts)));
   const raws = await Promise.all(Array.from({ length: CONNS }, () => Raw.open()));
-  results.push(await rounds("128 conns x 150 GET", OPS,
+  results.push(await rounds(`${CONNS} conns x ${PER} GET`, OPS,
     async () => { await Promise.all(clients.map(async (c) => { for (let i = 0; i < PER; i++) await c.get(K); })); },
     async () => { await Promise.all(raws.map(async (r) => { for (let i = 0; i < PER; i++) await r.op(`GET ${K}\n`); })); },
-    2));
+    Math.max(2, REPS - 1)));
   await Promise.all(clients.map((c) => c.close()));
   raws.forEach((r) => r.close());
 }
