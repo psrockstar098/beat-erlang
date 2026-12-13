@@ -821,19 +821,27 @@ func main() {
 			}
 		}
 	}()
-	sub, err := beat.Subscribe(context.Background(), *addr, sdkOpts, "benchchan-sdk", false)
+	// SDK pubsub best shape: MuxClient subscription with OnPush
+	// inline in the reader goroutine (no channel hop). The
+	// dedicated Subscription/Messages() API is the ergonomic
+	// shape; raw counts inline in its reader too.
+	var sdkDelivered atomic.Int64
+	muxSubOpts := sdkOpts
+	muxSubOpts.OnPush = func(p beat.Push) {
+		if borrowed(p.Payload) == value {
+			sdkDelivered.Add(1)
+		}
+	}
+	muxSub, err := beat.DialMux(*addr, beat.MuxOptions{Options: muxSubOpts})
 	if err != nil {
+		fmt.Println("sdk mux subscribe dial:", err)
+		os.Exit(1)
+	}
+	defer muxSub.Close()
+	if err := muxSub.Subscribe("benchchan-sdk"); err != nil {
 		fmt.Println("sdk subscribe:", err)
 		os.Exit(1)
 	}
-	var sdkDelivered atomic.Int64
-	go func() {
-		for m := range sub.Messages() {
-			if borrowed(m.Message) == value {
-				sdkDelivered.Add(1)
-			}
-		}
-	}()
 	sdkPub, err := beat.ConnectOptions(*addr, sdkOpts)
 	if err != nil {
 		fmt.Println("sdk pub dial:", err)
