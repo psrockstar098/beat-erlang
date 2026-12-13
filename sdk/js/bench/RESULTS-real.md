@@ -63,3 +63,66 @@ SDK faster in 3/8 shapes; concurrent-on-one-connection is the big
 win (11.14× here, ~7× under contention), sequential/pool/many-conn
 near parity, deep pipeline trails raw by ~19%. Bench process RSS
 87.7 MB at end (both sides, as above).
+
+## Improve pass 2026-12-13 — single-flight + bulk pipeline, contended VM
+
+Changes: seq op on an idle connection is one write with no
+queue/outbox/entry allocation; a pipeline is one bulk collector
+parsing replies straight into the results array in a single chunk
+loop; in-place reply parser (no line slice, manual int parse,
+interned `+OK`/`+PONG`); reused `Batch` skips the payload compare
+via `batch.version`; lazy per-client containers + hot GET/SET/INCR
+line fields; `localAddress` source bind. Same bench, real server
+(`--no-wal`, default workers, loopback), Node 24, shared VM under
+heavy contention from other SDK lanes (load average ~8–11, seq
+absolute ops/s ~3–4k vs 13–16k in the quiet run above — ratios
+within a run are the signal and even those swung; two full runs
+reported as-is). Errors 0 both sides, every shape.
+
+| Shape | Run 1 SDK | Run 1 raw | ratio | Run 2 SDK | Run 2 raw | ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| seq 1conn GET | 3,067 | 4,506 | 0.68× | 1,952 | 3,016 | 0.65× |
+| seq 1conn SET | 3,547 | 3,702 | 0.96× | 3,998 | 1,740 | 2.30× |
+| seq 1conn INCR | 3,573 | 3,897 | 0.92× | 4,067 | 3,461 | 1.18× |
+| 1conn 256-concurrent GET | 110,108 | 12,295 | **8.96×** | 163,687 | 15,624 | **10.48×** |
+| pipeline 10 mixed | 21,042 | 18,163 | 1.16× | 22,716 | 16,571 | 1.37× |
+| pipelineBatch 10 mixed | 43,280 | 16,682 | 2.59× | 17,507 | 44,435 | 0.39× |
+| pipeline 100 mixed | 385,470 | 295,878 | **1.30×** | 165,869 | 223,714 | 0.74× |
+| pipelineBatch 100 mixed | 280,994 | 177,046 | 1.59× | 203,698 | 184,072 | 1.11× |
+| pool32 vs 32 raw sockets mixed | 7,802 | 7,385 | 1.06× | 6,157 | 4,743 | 1.30× |
+| 128 conns × 150 GET | 9,966 | 9,295 | 1.07× | 10,211 | 9,138 | 1.12× |
+
+SDK faster in 7/10 shapes in both runs (was 3/8 in the quiet run
+above). Pipeline-100 — the shape this pass targeted, 0.81× before —
+won run 1 (1.30×) and lost run 2 (0.74×) under contention;
+pipelineBatch-100 won both (1.59×/1.11×), pipeline-10 won both,
+concurrent GET stayed ~9–10×, pool/many-conn flipped to wins.
+Sequential single-op still trails on GET (0.65–0.68× here; SET/INCR
+swung both ways) — a quiet-box re-run is needed for a seq verdict.
+CPU (% of wall, median round) tracked the winner per shape; bench
+process RSS at end 84.5 MB / 59.1 MB (both sides, as above).
+
+### Connection ramp 10k–50k (`bench/ramp.mjs`)
+
+13 server instances (`--workers 1 --no-wal`, one per port, each
+under this VM's 4096 fd hard limit — a single instance caps near
+4k), client connections sharded ≤2500 per worker process, source
+addresses rotating over `127.0.0.1..8`, 10 sequential GETs per
+connection, replies verified. Both sides held every level with
+zero connect/op errors; cap ≥50k on this host shape (not probed
+higher). RSS/CPU are client-worker totals (CPU includes dialing).
+
+| Conns | SDK ops/s | raw ops/s | ratio | SDK CPU | raw CPU | SDK RSS | raw RSS | errors |
+|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 10,000 | 10,413 | 10,686 | 0.97× | 6,783ms | 6,324ms | 447.5MB | 406.1MB | 0/0 |
+| 20,000 | 12,241 | 13,784 | 0.89× | 14,216ms | 14,739ms | 878.5MB | 802.9MB | 0/0 |
+| 30,000 | 11,627 | 12,164 | 0.96× | 22,572ms | 21,569ms | 1,306MB | 1,191MB | 0/0 |
+| 50,000 | 11,354 | 13,334 | 0.85× | 90,523ms | 53,122ms | 1,725MB | 1,366MB | 0/0 |
+
+Re-run of 10k/50k after the lazy-container + hot-line pass:
+10k SDK 11,276 vs raw 13,805 (0.82×, RSS 426.5 vs 391.8MB),
+50k SDK 13,325 vs raw 14,383 (0.93×, RSS 1,963.5 vs 1,601.6MB),
+held with 0 errors both. Honest read: at many-connection
+sequential GET the SDK holds the same 50k cap as raw but trails
+~5–15% on ops/s and uses ~10–25% more client RSS — the remaining
+gap is per-connection client state/dial cost, not the op path.

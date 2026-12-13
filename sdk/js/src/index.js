@@ -195,7 +195,7 @@ function snapEqual(snap, cmds) {
 export class Client {
   #sock = null;
   #buf = ""; // leftover partial line (replies are ASCII, <= 8192+)
-  #pending = []; // FIFO of makeEntry() objects (general path)
+  #pending = null; // FIFO of makeEntry() objects (general path, lazy)
   #head = 0;
   // Sole in-flight op on an idle connection (seq fast path): fields,
   // not an entry object — no per-op allocation beyond the promise.
@@ -203,18 +203,21 @@ export class Client {
   #singleResolve = null; #singleReject = null; #singleMap = null;
   #singleTimer = null; #singleArrayLeft = 0; #singleArrayItems = null;
   #bulk = null; // sole in-flight pipeline collector (pipeline fast path)
-  #outbox = []; // entries queued, not yet written
+  #outbox = null; // entries queued, not yet written (lazy)
   #flushScheduled = false;
   #closed = true;
   #closing = false;
   #lastLine = null; // {name, args, line} prepared-line cache (1 entry)
-  #fastCache = Object.create(null); // verb -> {a, b, line}
+  #fastCache = null; // verb -> {a, b, line} (lazy)
+  #hotGetKey = null; #hotGetLine = null;
+  #hotSetKey = null; #hotSetVal = null; #hotSetLine = null;
+  #hotIncrKey = null; #hotIncrLine = null;
   #pipeCache = null; // {snap, lines, payload, batch, version}
   #opts;
   #timeoutMs;
 
   constructor(opts) { this.#opts = opts; this.#timeoutMs = opts.timeoutMs; }
-  get #idle() { return !this.#single && !this.#bulk && this.#head === this.#pending.length; }
+  get #idle() { return !this.#single && !this.#bulk && (!this.#pending || this.#head === this.#pending.length); }
   get closed() { return this.#closed || this.#closing; }
   get addr() { return `${this.#opts.host}:${this.#opts.port}`; }
 
@@ -304,14 +307,14 @@ export class Client {
 
   #teardown(e) {
     this.#closed = true;
-    this.#outbox.length = 0;
+    if (this.#outbox) this.#outbox.length = 0;
     const singleReject = this.#single ? this.#singleReject : null;
     const bulk = this.#bulk;
     this.#single = false; this.#singleResolve = null; this.#singleReject = null;
     this.#singleMap = null; this.#bulk = null;
     if (this.#singleTimer) { clearTimeout(this.#singleTimer); this.#singleTimer = null; }
-    const pending = this.#pending.slice(this.#head);
-    this.#pending.length = 0;
+    const pending = this.#pending ? this.#pending.slice(this.#head) : [];
+    if (this.#pending) this.#pending.length = 0;
     this.#head = 0;
     if (singleReject) singleReject(e);
     if (bulk) { if (bulk.timer) clearTimeout(bulk.timer); bulk.reject(e); }
@@ -359,7 +362,7 @@ export class Client {
 
   #onLine(s, start, end) {
     if (this.#single) return this.#singleLine(s, start, end);
-    const p = this.#pending[this.#head];
+    const p = this.#pending?.[this.#head];
     if (!p) { this.#failAll(err("protocol", `beat: unsolicited reply ${JSON.stringify(s.slice(start, end))}`)); return; }
     try {
       if (p.arrayLeft > 0) {
@@ -536,7 +539,7 @@ export class Client {
           // Still in outbox: remove, connection stays usable.
           const i = this.#pending.indexOf(p);
           if (i >= this.#head) this.#pending.splice(i, 1);
-          const j = this.#outbox.indexOf(p);
+          const j = this.#outbox ? this.#outbox.indexOf(p) : -1;
           if (j >= 0) this.#outbox.splice(j, 1);
           if (p.cleanup) p.cleanup();
           p.reject(err("canceled", "beat: canceled"));
@@ -552,9 +555,9 @@ export class Client {
         if (p.onAbort) signal.removeEventListener("abort", p.onAbort);
       };
     }
-    this.#pending.push(p);
+    (this.#pending ??= []).push(p);
     if (skipOutbox) return;
-    this.#outbox.push(p);
+    (this.#outbox ??= []).push(p);
     if (!this.#single && !this.#bulk && this.#pending.length - this.#head === 1) {
       this.#flush(); // idle connection: write now, no tick delay
     } else if (!this.#flushScheduled) {
@@ -566,7 +569,7 @@ export class Client {
   #flush() {
     this.#flushScheduled = false;
     const batch = this.#outbox;
-    if (this.#closed || batch.length === 0) return;
+    if (this.#closed || !batch || batch.length === 0) return;
     let payload;
     if (batch.length === 1) payload = batch[0].line;
     else {
@@ -681,25 +684,25 @@ export class Client {
     return this.#enqueueMapped(`${name}\n`, opts, map);
   }
   #op1(name, a, opts, map) {
-    const slot = this.#fastCache[name];
+    const slot = this.#fastCache?.[name];
     let line;
     if (slot && slot.a === a && slot.b === undefined) line = slot.line;
     else {
       if (!validToken(a)) return Promise.reject(invalidToken());
       line = `${name} ${a}\n`;
-      this.#fastCache[name] = { a, b: undefined, line };
+      (this.#fastCache ??= Object.create(null))[name] = { a, b: undefined, line };
     }
     return this.#enqueueMapped(line, opts, map);
   }
   #op2(name, a, b, opts, map) {
     b = String(b);
-    const slot = this.#fastCache[name];
+    const slot = this.#fastCache?.[name];
     let line;
     if (slot && slot.a === a && slot.b === b) line = slot.line;
     else {
       if (!validToken(a) || !validToken(b, name === "SET" || name === "PUBLISH" ? 4096 : 256)) return Promise.reject(invalidToken());
       line = `${name} ${a} ${b}\n`;
-      this.#fastCache[name] = { a, b, line };
+      (this.#fastCache ??= Object.create(null))[name] = { a, b, line };
     }
     return this.#enqueueMapped(line, opts, map);
   }
@@ -714,12 +717,46 @@ export class Client {
 
   ping(opts) { return this.#op0("PING", opts, TO_PONG); }
   /** -> string value, or null when missing. Counters read as decimal. */
-  get(key, opts) { return this.#op1("GET", key, opts); }
-  set(key, value, opts) { return this.#op2("SET", key, value, opts, TO_VOID); }
+  get(key, opts) {
+    if (!opts && !this.#closed && !this.#closing && this.#idle) {
+      let line = this.#hotGetLine;
+      if (key !== this.#hotGetKey) {
+        if (!validToken(key)) return Promise.reject(invalidToken());
+        line = `GET ${key}\n`;
+        this.#hotGetKey = key; this.#hotGetLine = line;
+      }
+      return this.#singleOp(line, undefined, null);
+    }
+    return this.#op1("GET", key, opts);
+  }
+  set(key, value, opts) {
+    if (!opts && !this.#closed && !this.#closing && this.#idle) {
+      let line = this.#hotSetLine;
+      if (key !== this.#hotSetKey || value !== this.#hotSetVal) {
+        const v = String(value);
+        if (!validToken(key) || !validToken(v, 4096)) return Promise.reject(invalidToken());
+        line = `SET ${key} ${v}\n`;
+        this.#hotSetKey = key; this.#hotSetVal = value; this.#hotSetLine = line;
+      }
+      return this.#singleOp(line, undefined, TO_VOID);
+    }
+    return this.#op2("SET", key, value, opts, TO_VOID);
+  }
   /** -> true when the key existed. */
   del(key, opts) { return this.#op1("DEL", key, opts, TO_BOOL); }
   /** -> new counter total (number; exact up to 2^53). */
-  incr(key, opts) { return this.#op1("INCR", key, opts); }
+  incr(key, opts) {
+    if (!opts && !this.#closed && !this.#closing && this.#idle) {
+      let line = this.#hotIncrLine;
+      if (key !== this.#hotIncrKey) {
+        if (!validToken(key)) return Promise.reject(invalidToken());
+        line = `INCR ${key}\n`;
+        this.#hotIncrKey = key; this.#hotIncrLine = line;
+      }
+      return this.#singleOp(line, undefined, null);
+    }
+    return this.#op1("INCR", key, opts);
+  }
   addSet(key, member, opts) { return this.#op2("ADDSET", key, member, opts, TO_VOID); }
   hasSet(key, member, opts) { return this.#op2("HASSET", key, member, opts, TO_BOOL); }
   // Newer commands. If the server build lacks one it replies -ERR,
