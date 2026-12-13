@@ -1,0 +1,7 @@
+{application, beat,
+ [{description, "Beat client SDK for Erlang/OTP (zero deps)"},
+  {vsn, "0.1.0"},
+  {registered, []},
+  {applications, [kernel, stdlib, ssl]},
+  {modules, [beat, beat_pool]},
+  {licenses, ["MIT"]}]}.
