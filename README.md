@@ -84,7 +84,29 @@ from the tree on 2026-12-13 and archived (code intact in git
 history); they return in that sequence. Design and shared
 semantics: [docs/sdk.md](docs/sdk.md).
 
-## Benchmarks — CI ramp, 2026-12-12 — CI ramp, 2026-12-12
+SDK speed, 2026-12-13 optimize pass (interleaved median-of-5, 0 errors;
+full method/tables: `sdk/js/bench/RESULTS-v2.md`,
+`sdk/python/bench/RESULTS-opt.md`). Two raw baselines, never mixed:
+per-op raw (one round trip per op) and competent same-shape raw
+(optimally batched, bare values — less work than typed SDK results).
+
+- **Python** (real server, loopback): vs per-op raw, 10/10 app shapes
+  ≥5× — write pipeline 27.80×, mixed 18.68×, pipeline-100 17.68×,
+  gather-256 17.31×, batch-100 16.03×, get_many 14.94×, pool 11.63×,
+  pubsub 9.26×; sequential parity (round-trip bound). Vs competent
+  same-shape raw: 0.66–1.27× by shape — parity class, typed results
+  included. RSS 24–33 MiB. Tests 58 pass, 1 skipped.
+- **JS/TS** (mock v2 server, client overhead): Node vs per-op raw —
+  pipeline-1000 398,246 ops/s (6.51×), concurrent-1024 230,413
+  (5.21×), batch-100 231,500 (5.09×), pool 193,035 (4.86×);
+  sequential parity. Vs competent same-shape raw: 0.86–1.03× outside
+  pool (1.79×) — parity. Tests Node 60/60, Bun v2 34/34.
+
+Honest: 10×/15× vs an optimally batched same-shape raw client is not
+proven and is not claimed; the huge multiples are vs per-op raw,
+which is how naive clients actually call it.
+
+## Benchmarks — CI ramp, 2026-12-12
 
 Run [48983438623](https://github.com/psrockstar098/beat-erlang/actions/runs/48983438623),
 bench `20261212-141230` (pass 2: SSO inline keys, store memory −40%,

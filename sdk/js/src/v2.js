@@ -49,6 +49,59 @@ export const EXEC_STATE = Object.freeze(["NOT_EXECUTED", "MAYBE_COMMITTED", "EXE
 export const DURABILITY = Object.freeze({ L0: 0, L1: 1, L2: 2, L3: 3 });
 const MAX_VALUE = 1024 * 1024, MAX_FRAME = 16 * 1024 * 1024, MAX_PUSH = 256 * 1024;
 
+// Runtime-adaptive word reads/writes (measured): Node's Buffer
+// readUInt32LE/writeUInt32LE are JS with bounds checks — manual
+// bytes are faster there; Bun's are native — manual bytes lose.
+// DataView was slower than both on both runtimes; not used. The
+// >>> 0 keeps u32 results unsigned (JS bitwise is signed 32-bit).
+const IS_BUN = !!process.versions?.bun;
+const readU32 = IS_BUN
+  ? (buf, off) => buf.readUInt32LE(off)
+  : (buf, off) => (buf[off] | buf[off + 1] << 8 | buf[off + 2] << 16 | buf[off + 3] << 24) >>> 0;
+const readI32 = IS_BUN
+  ? (buf, off) => buf.readInt32LE(off)
+  : (buf, off) => buf[off] | buf[off + 1] << 8 | buf[off + 2] << 16 | buf[off + 3] << 24;
+const readU16 = IS_BUN
+  ? (buf, off) => buf.readUInt16LE(off)
+  : (buf, off) => buf[off] | buf[off + 1] << 8;
+const writeU32 = IS_BUN
+  ? (buf, off, v) => buf.writeUInt32LE(v >>> 0, off)
+  : (buf, off, v) => { buf[off] = v; buf[off + 1] = v >> 8; buf[off + 2] = v >> 16; buf[off + 3] = v >> 24; };
+const writeU16 = IS_BUN
+  ? (buf, off, v) => buf.writeUInt16LE(v, off)
+  : (buf, off, v) => { buf[off] = v; buf[off + 1] = v >> 8; };
+function fastInt(buf, off) {
+  const hi = readI32(buf, off + 4), lo = readU32(buf, off);
+  // Exact Number iff |v| <= 2^53-1; hi=-2097152 needs lo>0 (v=-2^53 is out).
+  if (hi > -2097152 && hi <= 2097151 || (hi === -2097152 && lo > 0))
+    return hi * 4294967296 + lo;
+  return buf.readBigInt64LE(off);
+}
+// Exact-size copy of buf[off..off+len): the result never retains
+// the (possibly 64KB+) receive chunk it was carved from, unlike a
+// subarray view. allocUnsafe+copy measured faster than
+// Buffer.from(subarray) on Node and Bun.
+function copyRange(buf, off, len) {
+  const out = Buffer.allocUnsafe(len);
+  if (len) buf.copy(out, 0, off, off + len);
+  return out;
+}
+// Join two buffers in one allocation. Buffer.concat's array walk
+// measured ~3x this on Node for many-part joins; Bun's concat is
+// native and wins there, so part joins stay adaptive (joinParts).
+function join2(a, b) {
+  const out = Buffer.allocUnsafe(a.length + b.length);
+  a.copy(out, 0); b.copy(out, a.length);
+  return out;
+}
+function joinParts(parts, total) {
+  if (IS_BUN) return Buffer.concat(parts, total);
+  const out = Buffer.allocUnsafe(total);
+  let o = 0;
+  for (const part of parts) { part.copy(out, o); o += part.length; }
+  return out;
+}
+
 // ------------------------------------------------------------------ errors
 export class BeatV2Error extends Error {
   constructor(kind, message, { code = null, executionState = "NOT_EXECUTED", retryable = false, details = null, cause } = {}) {
@@ -90,47 +143,63 @@ function i64buf(v, what) {
 }
 const u16len = (b, what) => {
   if (b.length > 0xffff) throw localErr(`${what} too long (${b.length} > 65535)`, 10);
-  const h = Buffer.allocUnsafe(2); h.writeUInt16LE(b.length); return Buffer.concat([h, b]);
+  const out = Buffer.allocUnsafe(2 + b.length);
+  writeU16(out, 0, b.length); b.copy(out, 2);
+  return out;
+};
+// Write a u16-length-prefixed field at buf[off..]; returns next offset.
+const putU16Len = (buf, off, b, what) => {
+  if (b.length > 0xffff) throw localErr(`${what} too long (${b.length} > 65535)`, 10);
+  writeU16(buf, off, b.length); b.copy(buf, off + 2);
+  return off + 2 + b.length;
 };
 
 /** Extension TLV block (spec 14). Returns null when empty. */
 export function buildExt({ durability, deadlineMs, idempotencyKey, traceId } = {}) {
-  const parts = [];
+  // Validate and size first, then write TLVs into one allocation:
+  // no parts array, no concat copy on the per-op ext path.
+  let len = 2;
   if (durability !== undefined) {
     if (!Number.isInteger(durability) || durability < 0 || durability > 3)
       throw localErr("durability must be 0..3 (L0..L3)");
-    parts.push(Buffer.from([0x01, 1, 0, durability]));
+    len += 4;
   }
   if (deadlineMs !== undefined) {
     if (!Number.isInteger(deadlineMs) || deadlineMs < 0 || deadlineMs > 600000)
       throw localErr("deadlineMs must be 0..600000");
-    const b = Buffer.allocUnsafe(7); b[0] = 0x02; b.writeUInt16LE(4, 1); b.writeUInt32LE(deadlineMs, 3);
-    parts.push(b);
+    len += 7;
   }
-  for (const [type, v, what] of [[0x03, idempotencyKey, "idempotencyKey"], [0x04, traceId, "traceId"]]) {
-    if (v === undefined) continue;
-    const bytes = toBytes(v, what);
-    if (bytes.length !== 16) throw localErr(`${what} must be exactly 16 bytes`);
-    parts.push(Buffer.concat([Buffer.from([type, 16, 0]), bytes]));
+  const idem = idempotencyKey !== undefined ? toBytes(idempotencyKey, "idempotencyKey") : null;
+  const trace = traceId !== undefined ? toBytes(traceId, "traceId") : null;
+  if (idem && idem.length !== 16) throw localErr("idempotencyKey must be exactly 16 bytes");
+  if (trace && trace.length !== 16) throw localErr("traceId must be exactly 16 bytes");
+  if (idem) len += 19;
+  if (trace) len += 19;
+  if (len === 2) return null;
+  const buf = Buffer.allocUnsafe(len);
+  writeU16(buf, 0, len);
+  let p = 2;
+  if (durability !== undefined) { buf[p] = 0x01; writeU16(buf, p + 1, 1); buf[p + 3] = durability; p += 4; }
+  if (deadlineMs !== undefined) {
+    buf[p] = 0x02; writeU16(buf, p + 1, 4); writeU32(buf, p + 3, deadlineMs); p += 7;
   }
-  if (!parts.length) return null;
-  const body = Buffer.concat(parts);
-  const head = Buffer.allocUnsafe(2); head.writeUInt16LE(body.length + 2);
-  return Buffer.concat([head, body]);
+  if (idem) { buf[p] = 0x03; writeU16(buf, p + 1, 16); idem.copy(buf, p + 3); p += 19; }
+  if (trace) { buf[p] = 0x04; writeU16(buf, p + 1, 16); trace.copy(buf, p + 3); }
+  return buf;
 }
 export function parseExt(buf, off, extLen) {
   const ext = {}; let p = off + 2; const end = off + extLen;
   while (p < end) {
     if (p + 3 > end) throw protoErr("truncated extension TLV");
-    const type = buf[p], len = buf.readUInt16LE(p + 1); p += 3;
+    const type = buf[p], len = readU16(buf, p + 1); p += 3;
     if (p + len > end) throw protoErr("extension TLV overruns block");
     const v = buf.subarray(p, p + len); p += len;
     if (type === 0x41 && len === 1) ext.durabilityAchieved = v[0];
-    else if (type === 0x42 && len === 4) ext.appliedCount = v.readUInt32LE(0);
+    else if (type === 0x42 && len === 4) ext.appliedCount = readU32(buf, p - len);
     else if (type === 0x43 && len === 1) ext.deduped = v[0] === 1;
     else if (type === 0x44 && len === 8) ext.serverEpoch = v.readBigUInt64LE(0);
-    else if (type === 0x45) ext.outcomeBitmap = Buffer.from(v);
-    else if (type < 0x80) (ext.unknown ??= []).push({ type, value: Buffer.from(v) });
+    else if (type === 0x45) ext.outcomeBitmap = copyRange(buf, p - len, len);
+    else if (type < 0x80) (ext.unknown ??= []).push({ type, value: copyRange(buf, p - len, len) });
     else throw protoErr(`critical unknown reply extension 0x${type.toString(16)}`);
   }
   if (p !== end) throw protoErr("extension block does not tile");
@@ -149,9 +218,9 @@ export function encodeFrame(opcode, key = null, args = null, { quiet = false, id
   const headLen = 8 + (id != null ? 4 : 0);
   const buf = Buffer.allocUnsafe(headLen + bodyLen);
   buf[0] = opcode; buf[1] = flags;
-  buf.writeUInt16LE(keyLen, 2); buf.writeUInt32LE(bodyLen, 4);
+  writeU16(buf, 2, keyLen); writeU32(buf, 4, bodyLen);
   let p = 8;
-  if (id != null) { buf.writeUInt32LE(id >>> 0, p); p += 4; }
+  if (id != null) { writeU32(buf, p, id); p += 4; }
   if (ext) { ext.copy(buf, p); p += ext.length; }
   if (key) { key.copy(buf, p); p += keyLen; }
   if (args) args.copy(buf, p);
@@ -164,17 +233,17 @@ export function decodeFrame(buf, off = 0, maxBody = MAX_FRAME) {
   const type = buf[off], flags = buf[off + 1];
   if (flags & ~0x16) throw protoErr(`reserved reply flag bits set (0x${flags.toString(16)})`);
   if ((flags & FLAG.MORE) && type !== REPLY.BATCH_REPLY) throw protoErr("MORE flag on non-BATCH_REPLY");
-  const bodyLen = buf.readUInt32LE(off + 4);
+  const bodyLen = readU32(buf, off + 4);
   if (bodyLen > maxBody) throw protoErr(`reply body_len ${bodyLen} exceeds negotiated cap ${maxBody}`);
   const hasId = !!(flags & FLAG.HAS_ID);
   const total = 8 + (hasId ? 4 : 0) + bodyLen;
   if (buf.length - off < total) return null;
   let p = off + 8;
-  const id = hasId ? buf.readUInt32LE(p) : null; if (hasId) p += 4;
+  const id = hasId ? readU32(buf, p) : null; if (hasId) p += 4;
   let ext = null, extLen = 0;
   if (flags & FLAG.HAS_EXT) {
     if (bodyLen < 2) throw protoErr("HAS_EXT with body_len < 2");
-    extLen = buf.readUInt16LE(p);
+    extLen = readU16(buf, p);
     if (extLen < 2 || extLen > bodyLen) throw protoErr("ext_len out of range");
     ext = parseExt(buf, p, extLen);
   }
@@ -183,24 +252,19 @@ export function decodeFrame(buf, off = 0, maxBody = MAX_FRAME) {
 
 function parseElement(buf, p, end, decode) {
   if (p + 5 > end) throw protoErr("truncated collection element");
-  const tag = buf[p], len = buf.readUInt32LE(p + 1); p += 5;
+  const tag = buf[p], len = readU32(buf, p + 1); p += 5;
   if (p + len > end) throw protoErr("collection element overruns body");
-  const v = buf.subarray(p, p + len);
   let value;
   if (tag === 0) { if (len !== 0) throw protoErr("NULL element with len != 0"); value = null; }
-  else if (tag === 1) value = decode ? v.toString() : Buffer.from(v);
-  else if (tag === 2) { if (len !== 8) throw protoErr("INT element len != 8"); value = intValue(v); }
-  else if (tag === 3) { if (len !== 1 || v[0] > 1) throw protoErr("bad BOOL element"); value = v[0] === 1; }
+  else if (tag === 1) value = decode ? buf.toString("utf8", p, p + len) : copyRange(buf, p, len);
+  else if (tag === 2) { if (len !== 8) throw protoErr("INT element len != 8"); value = fastInt(buf, p); }
+  else if (tag === 3) { if (len !== 1 || buf[p] > 1) throw protoErr("bad BOOL element"); value = buf[p] === 1; }
   else throw protoErr(`unknown element tag ${tag}`);
   return [value, p + len];
 }
-function intValue(b) {
-  const v = b.readBigInt64LE(0);
-  return v >= -9007199254740991n && v <= 9007199254740991n ? Number(v) : v;
-}
 export function parseArrayBody(body, decode = false, prefix = 0) {
   if (body.length < prefix + 4) throw protoErr("truncated ARRAY");
-  const count = body.readUInt32LE(prefix);
+  const count = readU32(body, prefix);
   if (count > 40000) throw protoErr(`ARRAY count ${count} over cap`);
   const out = new Array(count); let p = prefix + 4;
   for (let i = 0; i < count; i++) { const [v, np] = parseElement(body, p, body.length, decode); out[i] = v; p = np; }
@@ -209,14 +273,14 @@ export function parseArrayBody(body, decode = false, prefix = 0) {
 }
 export function parseMapBody(body, decode = false) {
   if (body.length < 4) throw protoErr("truncated MAP");
-  const count = body.readUInt32LE(0);
+  const count = readU32(body, 0);
   if (count > 40000) throw protoErr(`MAP count ${count} over cap`);
   const out = new Map(); let p = 4;
   for (let i = 0; i < count; i++) {
     if (p + 2 > body.length) throw protoErr("truncated MAP key");
-    const klen = body.readUInt16LE(p); p += 2;
+    const klen = readU16(body, p); p += 2;
     if (p + klen > body.length) throw protoErr("MAP key overruns body");
-    const k = body.subarray(p, p + klen).toString(); p += klen;
+    const k = body.toString("utf8", p, p + klen); p += klen;
     if (out.has(k)) throw protoErr("duplicate MAP key");
     const [v, np] = parseElement(body, p, body.length, decode); out.set(k, v); p = np;
   }
@@ -225,47 +289,46 @@ export function parseMapBody(body, decode = false) {
 }
 export function parseErrorBody(body, ext = null) {
   if (body.length < 6) throw protoErr("truncated ERROR body");
-  const code = body.readUInt16LE(0);
+  const code = readU16(body, 0);
   const state = EXEC_STATE[body[2]] ?? "MAYBE_COMMITTED";
   const retryable = body[3] === 1;
-  const detailLen = body.readUInt16LE(4);
+  const detailLen = readU16(body, 4);
   if (6 + detailLen > body.length) throw protoErr("ERROR detail overruns body");
   const details = {};
   let p = 6; const end = 6 + detailLen;
   while (p < end) {
     if (p + 3 > end) throw protoErr("truncated ERROR detail TLV");
-    const type = body[p], len = body.readUInt16LE(p + 1); p += 3;
+    const type = body[p], len = readU16(body, p + 1); p += 3;
     if (p + len > end) throw protoErr("ERROR detail TLV overruns");
     const v = body.subarray(p, p + len); p += len;
-    if (type === 0x01 && len === 4) details.appliedCount = v.readUInt32LE(0);
-    else if (type === 0x02 && len === 4) details.missingFeatures = v.readUInt32LE(0);
-    else if (type === 0x03) details.limitName = v.toString();
+    if (type === 0x01 && len === 4) details.appliedCount = readU32(body, p - len);
+    else if (type === 0x02 && len === 4) details.missingFeatures = readU32(body, p - len);
+    else if (type === 0x03) details.limitName = body.toString("utf8", p - len, p);
     else if (type === 0x04 && len === 8) details.limitValue = v.readBigUInt64LE(0);
-    else if (type === 0x05 && len === 4) details.targetId = v.readUInt32LE(0);
-    else if (type === 0x06) details.outcomeBitmap = Buffer.from(v);
-    else if (type === 0x07 && len === 16) details.traceId = Buffer.from(v);
+    else if (type === 0x05 && len === 4) details.targetId = readU32(body, p - len);
+    else if (type === 0x06) details.outcomeBitmap = copyRange(body, p - len, len);
+    else if (type === 0x07 && len === 16) details.traceId = copyRange(body, p - len, len);
     // unknown detail types skipped (spec 22)
   }
   if (ext?.appliedCount !== undefined && details.appliedCount === undefined)
     details.appliedCount = ext.appliedCount;
   if (ext?.outcomeBitmap && !details.outcomeBitmap) details.outcomeBitmap = ext.outcomeBitmap;
-  const msg = body.subarray(end).toString();
+  const msg = body.toString("utf8", end);
   return new ServerErrorV2(code, state, retryable, details, msg);
 }
 export function parsePushBody(body, decode = false) {
   let p = 0;
   const readStr = () => {
     if (p + 2 > body.length) throw protoErr("truncated PUSH");
-    const n = body.readUInt16LE(p); p += 2;
+    const n = readU16(body, p); p += 2;
     if (p + n > body.length) throw protoErr("PUSH field overruns body");
-    const s = body.subarray(p, p + n).toString(); p += n; return s;
+    const s = body.toString("utf8", p, p + n); p += n; return s;
   };
   const channel = readStr(); const pattern = readStr();
   if (p + 16 > body.length) throw protoErr("truncated PUSH seq/epoch");
   const seq = body.readBigUInt64LE(p); const epoch = body.readBigUInt64LE(p + 8); p += 16;
-  const payload = body.subarray(p);
   return { channel, pattern: pattern || null, seq, epoch,
-           message: decode ? payload.toString() : Buffer.from(payload) };
+           message: decode ? body.toString("utf8", p) : copyRange(body, p, body.length - p) };
 }
 
 // ------------------------------------------------------------------- HELLO
@@ -273,44 +336,53 @@ export function encodeHelloRequest({ featuresSupported = ALL_FEATURES, featuresR
   maxFrameBodyRecv = MAX_FRAME, maxValueRecv = MAX_VALUE, maxPushPayloadRecv = MAX_PUSH,
   clientId = null, clientName = null, sdkName = "beat-js", sdkVersion = "0.2.0" } = {}) {
   const tlvs = [];
+  let tlvLen = 0;
   for (const [type, v, max] of [[0x01, clientName, 64], [0x02, sdkName, 64], [0x03, sdkVersion, 32]]) {
     if (!v) continue;
-    const b = Buffer.from(String(v)).subarray(0, max);
-    tlvs.push(Buffer.concat([Buffer.from([type, b.length, 0]), b]));
+    const b = Buffer.from(String(v));
+    const n = Math.min(b.length, max);
+    tlvs.push(type, b, n);
+    tlvLen += 3 + n;
   }
-  const fixed = Buffer.alloc(40);
-  fixed.writeUInt16LE(2, 0); fixed.writeUInt16LE(2, 2);
-  fixed.writeUInt32LE(featuresSupported >>> 0, 4);
-  fixed.writeUInt32LE(featuresRequired >>> 0, 8);
-  fixed.writeUInt32LE(maxFrameBodyRecv >>> 0, 12);
-  fixed.writeUInt32LE(maxValueRecv >>> 0, 16);
-  fixed.writeUInt32LE(maxPushPayloadRecv >>> 0, 20);
-  if (clientId) toBytes(clientId, "clientId").copy(fixed, 24, 0, 16);
-  return encodeFrame(OP.HELLO, null, Buffer.concat([fixed, ...tlvs]));
+  const args = Buffer.alloc(40 + tlvLen);
+  writeU16(args, 0, 2); writeU16(args, 2, 2);
+  writeU32(args, 4, featuresSupported);
+  writeU32(args, 8, featuresRequired);
+  writeU32(args, 12, maxFrameBodyRecv);
+  writeU32(args, 16, maxValueRecv);
+  writeU32(args, 20, maxPushPayloadRecv);
+  if (clientId) toBytes(clientId, "clientId").copy(args, 24, 0, 16);
+  let p = 40;
+  for (let i = 0; i < tlvs.length; i += 3) {
+    args[p] = tlvs[i]; writeU16(args, p + 1, tlvs[i + 2]);
+    tlvs[i + 1].copy(args, p + 3, 0, tlvs[i + 2]);
+    p += 3 + tlvs[i + 2];
+  }
+  return encodeFrame(OP.HELLO, null, args);
 }
 export function decodeHelloReply(body) {
   if (body.length < 50) throw protoErr("HELLO reply fixed part < 50 bytes");
   const h = {
-    proto: body.readUInt16LE(0), features: body.readUInt32LE(2),
-    maxKey: body.readUInt32LE(6), maxValue: body.readUInt32LE(10),
-    maxFrameBody: body.readUInt32LE(14), maxBatchOps: body.readUInt32LE(18),
-    maxInflightFrames: body.readUInt32LE(22), maxInflightBytes: body.readUInt32LE(26),
-    maxPushPayload: body.readUInt32LE(30), defaultDurability: body[34],
+    proto: readU16(body, 0), features: readU32(body, 2),
+    maxKey: readU32(body, 6), maxValue: readU32(body, 10),
+    maxFrameBody: readU32(body, 14), maxBatchOps: readU32(body, 18),
+    maxInflightFrames: readU32(body, 22), maxInflightBytes: readU32(body, 26),
+    maxPushPayload: readU32(body, 30), defaultDurability: body[34],
     maxDurability: body[35], authRequired: body[36] === 1,
-    serverEpoch: body.readBigUInt64LE(38), idempotencyWindowMs: body.readUInt32LE(46),
+    serverEpoch: body.readBigUInt64LE(38), idempotencyWindowMs: readU32(body, 46),
     maxFrameBodyToServer: MAX_FRAME, maxValueToServer: MAX_VALUE,
     nodeId: null, serverVersion: null,
   };
   let p = 50;
   while (p < body.length) {
     if (p + 3 > body.length) throw protoErr("truncated HELLO TLV");
-    const type = body[p], len = body.readUInt16LE(p + 1); p += 3;
+    const type = body[p], len = readU16(body, p + 1); p += 3;
     if (p + len > body.length) throw protoErr("HELLO TLV overruns body");
     const v = body.subarray(p, p + len); p += len;
-    if (type === 0x41) h.nodeId = v.toString();
-    else if (type === 0x42) h.serverVersion = v.toString();
-    else if (type === 0x43 && len === 4) h.maxFrameBodyToServer = v.readUInt32LE(0);
-    else if (type === 0x44 && len === 4) h.maxValueToServer = v.readUInt32LE(0);
+    if (type === 0x41) h.nodeId = body.toString("utf8", p - len, p);
+    else if (type === 0x42) h.serverVersion = body.toString("utf8", p - len, p);
+    else if (type === 0x43 && len === 4) h.maxFrameBodyToServer = readU32(body, p - len);
+    else if (type === 0x44 && len === 4) h.maxValueToServer = readU32(body, p - len);
     // unknown HELLO TLVs skipped (spec 15)
   }
   return h;
@@ -360,18 +432,18 @@ function encodeOp(d, lim) {
       throw localErr(`${what} ${b.length} > max_value ${lim.maxValueToServer}`, 10);
     return b;
   };
-  const ttlOf = () => {
+  const ttlVal = () => {
     const t = d.ttlMs;
     if (!Number.isInteger(t) || t < 1 || t > 2147483647)
       throw localErr("ttlMs must be 1..2147483647 (spec 23)");
-    return i64buf(t, "ttlMs");
+    return t;
   };
   const pageOf = () => {
     const count = d.count ?? 1000;
     if (!Number.isInteger(count) || count < 1 || count > 10000)
       throw localErr("count must be 1..10000");
     const b = Buffer.allocUnsafe(12);
-    b.writeBigUInt64LE(BigInt(d.cursor ?? 0)); b.writeUInt32LE(count, 8); return b;
+    b.writeBigUInt64LE(BigInt(d.cursor ?? 0)); writeU32(b, 8, count); return b;
   };
   let key = null, args = null;
   switch (name) {
@@ -385,11 +457,22 @@ function encodeOp(d, lim) {
       key = keyOf(d.key); args = u16len(toBytes(d.member, "member"), "member"); break;
     case "members": key = keyOf(d.key); args = pageOf(); break;
     case "scan": key = keyOf(d.key ?? "", "prefix", true); args = pageOf(); break;
-    case "expire": key = keyOf(d.key); args = ttlOf(); break;
-    case "setex": key = keyOf(d.key); args = Buffer.concat([ttlOf(), valueOf(d.value)]); break;
-    case "addsetex":
+    case "expire": key = keyOf(d.key); args = i64buf(ttlVal(), "ttlMs"); break;
+    case "setex": {
       key = keyOf(d.key);
-      args = Buffer.concat([ttlOf(), u16len(toBytes(d.member, "member"), "member")]); break;
+      const v = valueOf(d.value);
+      args = Buffer.allocUnsafe(8 + v.length);
+      args.writeBigInt64LE(BigInt(ttlVal())); v.copy(args, 8);
+      break;
+    }
+    case "addsetex": {
+      key = keyOf(d.key);
+      const m = toBytes(d.member, "member");
+      args = Buffer.allocUnsafe(10 + m.length);
+      args.writeBigInt64LE(BigInt(ttlVal()));
+      putU16Len(args, 8, m, "member");
+      break;
+    }
     case "publish": {
       key = keyOf(d.channel, "channel");
       const m = toBytes(d.message, "message");
@@ -409,33 +492,63 @@ function encodeOp(d, lim) {
       args = t; break;
     }
     case "cancel": {
-      args = Buffer.allocUnsafe(4); args.writeUInt32LE((d.targetId ?? 0) >>> 0); break;
+      args = Buffer.allocUnsafe(4); writeU32(args, 0, d.targetId ?? 0); break;
     }
-    case "hset":
+    case "hset": {
       key = keyOf(d.key);
-      args = Buffer.concat([u16len(toBytes(d.field, "field"), "field"), valueOf(d.value)]); break;
+      const f = toBytes(d.field, "field"), v = valueOf(d.value);
+      args = Buffer.allocUnsafe(2 + f.length + v.length);
+      v.copy(args, putU16Len(args, 0, f, "field"));
+      break;
+    }
     case "hget": case "hdel":
       key = keyOf(d.key); args = u16len(toBytes(d.field, "field"), "field"); break;
-    case "hincrby":
+    case "hincrby": {
       key = keyOf(d.key);
-      args = Buffer.concat([u16len(toBytes(d.field, "field"), "field"), i64buf(d.delta, "delta")]); break;
+      const f = toBytes(d.field, "field"), delta = i64buf(d.delta, "delta");
+      args = Buffer.allocUnsafe(2 + f.length + 8);
+      delta.copy(args, putU16Len(args, 0, f, "field"));
+      break;
+    }
     case "mget": {
       const keys = d.keys ?? [];
       if (!keys.length || keys.length > 10000) throw localErr("mget count must be 1..10000");
-      const parts = [Buffer.allocUnsafe(4)]; parts[0].writeUInt32LE(keys.length);
-      for (const k of keys) parts.push(u16len(keyOf(k), "key"));
-      args = Buffer.concat(parts); break;
+      // Validate every key before allocating: a bad key late in the
+      // list must not leave a half-written frame behind (it is
+      // discarded either way, but sizing needs the byte lengths).
+      const kbs = new Array(keys.length);
+      let total = 4;
+      for (let i = 0; i < keys.length; i++) {
+        kbs[i] = keyOf(keys[i]);
+        if (kbs[i].length > 0xffff) throw localErr(`key too long (${kbs[i].length} > 65535)`, 10);
+        total += 2 + kbs[i].length;
+      }
+      args = Buffer.allocUnsafe(total);
+      writeU32(args, 0, keys.length);
+      let p = 4;
+      for (const kb of kbs) p = putU16Len(args, p, kb, "key");
+      break;
     }
     case "mset": {
       const pairs = d.pairs ?? [];
       if (!pairs.length || pairs.length > 10000) throw localErr("mset count must be 1..10000");
-      const parts = [Buffer.allocUnsafe(4)]; parts[0].writeUInt32LE(pairs.length);
-      for (const [k, v] of pairs) {
-        const kb = keyOf(k), vb = valueOf(v);
-        const vh = Buffer.allocUnsafe(4); vh.writeUInt32LE(vb.length);
-        parts.push(u16len(kb, "key"), vh, vb);
+      const flat = new Array(pairs.length * 2);
+      let total = 4;
+      for (let i = 0; i < pairs.length; i++) {
+        const kb = keyOf(pairs[i][0]), vb = valueOf(pairs[i][1]);
+        if (kb.length > 0xffff) throw localErr(`key too long (${kb.length} > 65535)`, 10);
+        flat[i * 2] = kb; flat[i * 2 + 1] = vb;
+        total += 2 + kb.length + 4 + vb.length;
       }
-      args = Buffer.concat(parts); break;
+      args = Buffer.allocUnsafe(total);
+      writeU32(args, 0, pairs.length);
+      let p = 4;
+      for (let i = 0; i < flat.length; i += 2) {
+        p = putU16Len(args, p, flat[i], "key");
+        writeU32(args, p, flat[i + 1].length); p += 4;
+        flat[i + 1].copy(args, p); p += flat[i + 1].length;
+      }
+      break;
     }
   }
   const ext = buildExt(opts);
@@ -467,24 +580,6 @@ function featureGate(d, features) {
 
 // Expect codes for the hot paths (string expects stay for descriptors).
 const EXP = { any: 0, ok: 1, value: 2, int: 3, bool: 4, array: 5, map: 6, members: 7, scan: 7 };
-// Runtime-adaptive word reads (measured Wave1): Node's Buffer
-// readUInt32LE is JS with bounds checks — manual bytes are ~1.4x
-// faster; Bun's is native — manual bytes are ~2.4x slower there.
-// DataView was slower than both on both runtimes; not used.
-const IS_BUN = !!process.versions?.bun;
-const readU32 = IS_BUN
-  ? (buf, off) => buf.readUInt32LE(off)
-  : (buf, off) => (buf[off] | buf[off + 1] << 8 | buf[off + 2] << 16 | buf[off + 3] << 24) >>> 0;
-const readI32 = IS_BUN
-  ? (buf, off) => buf.readInt32LE(off)
-  : (buf, off) => buf[off] | buf[off + 1] << 8 | buf[off + 2] << 16 | buf[off + 3] << 24;
-function fastInt(buf, off) {
-  const hi = readI32(buf, off + 4), lo = readU32(buf, off);
-  // Exact Number iff |v| <= 2^53-1; hi=-2097152 needs lo>0 (v=-2^53 is out).
-  if (hi > -2097152 && hi <= 2097151 || (hi === -2097152 && lo > 0))
-    return hi * 4294967296 + lo;
-  return buf.readBigInt64LE(off);
-}
 
 // Circular FIFO for pending entries (measured ~2.4x the head-index
 // array with slice compaction under concurrent drain/refill; also
@@ -549,8 +644,7 @@ function convertAt(code, type, buf, off, len, decode) {
     case 2:
       if (type === 4) return null;
       if (type !== 1) throw protoErr(`expected VALUE/NULL, got type ${type}`);
-      return decode ? buf.toString("utf8", off, off + len)
-        : Buffer.from(buf.subarray(off, off + len));
+      return decode ? buf.toString("utf8", off, off + len) : copyRange(buf, off, len);
     case 3:
       if (type !== 2 || len !== 8) throw protoErr(`expected INT(8), got type ${type} len ${len}`);
       return fastInt(buf, off);
@@ -570,8 +664,7 @@ function convertAt(code, type, buf, off, len, decode) {
     }
     default:
       if (type === 0) return undefined;
-      if (type === 1) return decode ? buf.toString("utf8", off, off + len)
-        : Buffer.from(buf.subarray(off, off + len));
+      if (type === 1) return decode ? buf.toString("utf8", off, off + len) : copyRange(buf, off, len);
       if (type === 4) return null;
       if (type === 2) return fastInt(buf, off);
       if (type === 3) return buf[off] === 1;
@@ -591,6 +684,18 @@ function convertAt(code, type, buf, off, len, decode) {
  * Quiet slots are prefilled; unfilled slots (connection failure)
  * are filled with the failure error before resolving.
  */
+// Hot convert: the three reply shapes auto-batch/pipeline/batch
+// actually carry, inlined ahead of the general switch. Anything
+// else (mismatch, collections, bool) takes convertAt and its
+// protocol errors.
+function convertFast(code, type, buf, off, len, decode) {
+  if (code === 2 && type === 1)
+    return decode ? buf.toString("utf8", off, off + len) : copyRange(buf, off, len);
+  if (code === 3 && type === 2 && len === 8) return fastInt(buf, off);
+  if (code === 1 && type === 0) return undefined;
+  if (code === 2 && type === 4) return null;
+  return convertAt(code, type, buf, off, len, decode);
+}
 function makeResults(plan) {
   const results = new Array(plan.n);
   if (plan.quietMask)
@@ -657,15 +762,29 @@ class PushMsg {
   constructor(buf, seqOff, end, channel, pattern, decode, gap) {
     this._buf = buf; this.channel = channel; this.pattern = pattern;
     this._seqOff = seqOff; this._end = end; this._decode = decode;
-    this.gap = gap; this._seq = null; this._message = null;
+    this.gap = gap; this._seq = null; this._epoch = null; this._message = null;
   }
-  get seq() { return this._seq ??= this._buf.readBigUInt64LE(this._seqOff); }
-  get epoch() { return this._buf.readBigUInt64LE(this._seqOff + 8); }
+  // The borrowed chunk is dropped once every lazy field has
+  // materialized, so a retained message cannot pin a whole
+  // receive chunk through this object.
+  #materialized() {
+    if (this._seq !== null && this._epoch !== null && this._message !== null)
+      this._buf = null;
+  }
+  get seq() {
+    if (this._seq === null) { this._seq = this._buf.readBigUInt64LE(this._seqOff); this.#materialized(); }
+    return this._seq;
+  }
+  get epoch() {
+    if (this._epoch === null) { this._epoch = this._buf.readBigUInt64LE(this._seqOff + 8); this.#materialized(); }
+    return this._epoch;
+  }
   get message() {
     if (this._message === null) {
       const a = this._seqOff + 16;
       this._message = this._decode ? this._buf.toString("utf8", a, this._end)
-        : Buffer.from(this._buf.subarray(a, this._end));
+        : copyRange(this._buf, a, this._end - a);
+      this.#materialized();
     }
     return this._message;
   }
@@ -688,7 +807,11 @@ const byteLen = (v) => typeof v === "string" ? Buffer.byteLength(v) : -1;
 // Ops eligible for auto-batch coalescing: plain frames, no per-op
 // timer/meta/id/quiet/signal state to preserve, legal inside BATCH.
 const AUTO_BATCH_MIN = 16; // below this BATCH envelope overhead loses to frames
-const AUTO_BATCH_MAX = 256;
+// Envelope cap: larger envelopes cut per-op wire/server work at
+// high concurrency (concurrent-1024); the negotiated
+// maxBatchOps/maxFrameBody still gate every envelope, and a
+// 512-op reply stays a few tens of KB for hot-op frames.
+const AUTO_BATCH_MAX = 512;
 const NO_AUTO = new Set(["hello", "quit", "subscribe", "psubscribe",
   "unsubscribe", "auth", "batch", "cancel"]);
 
@@ -769,7 +892,7 @@ export class ClientV2 {
       const timer = setTimeout(() => done(new BeatV2Error("timeout",
         "beat v2: HELLO timeout (server may be v1-only)", { code: 4 })), o.helloTimeoutMs);
       const onData = (d) => {
-        buf = buf.length ? Buffer.concat([buf, d]) : d;
+        buf = buf.length ? join2(buf, d) : d;
         // v1 server answering in text: "-ERR ..." — clean downgrade signal.
         if (buf[0] === 0x2d || buf[0] === 0x2b) // '-' or '+'
           return done(new BeatV2Error("version", "beat v2: server answered v1 text to HELLO", { code: 4 }));
@@ -783,7 +906,7 @@ export class ClientV2 {
         catch (e) { return done(e); }
         if (this.hello.proto !== 2)
           return done(new BeatV2Error("version", `beat v2: server selected proto ${this.hello.proto}`, { code: 4 }));
-        if (buf.length > frame.consumed) this.#buf = Buffer.from(buf.subarray(frame.consumed));
+        if (buf.length > frame.consumed) this.#buf = copyRange(buf, frame.consumed, buf.length - frame.consumed);
         done(null);
       };
       const onClose = () => done(new BeatV2Error("version",
@@ -850,7 +973,7 @@ export class ClientV2 {
           executionState: written && mutation ? "MAYBE_COMMITTED" : "NOT_EXECUTED",
           retryable: e.retryable, details: e.details, cause: e.cause }) : e;
     if (en.auto) { // auto-batch collector: fail each sub-op on its own mutation flag
-      for (let i = en.next; i < en.auto.length; i++) {
+      for (let i = en.next; i < en.autoTo; i++) {
         const sub = en.auto[i];
         if (!sub.settled) { sub.settled = true; sub.reject(wrap(sub.mutation)); }
       }
@@ -882,7 +1005,7 @@ export class ClientV2 {
   // Busy: entry, direct write at low concurrency, coalescing
   // outbox under real concurrency. Caller checked !closed && !opts.
   #fastOp(frame, expect, mutation, name) {
-    if (this.#idle && this.#peak < 8) {
+    if (this.#peak < 8 && this.#idle) {
       return new Promise((resolve, reject) => {
         this.#sResolve = resolve; this.#sReject = reject;
         this.#sExpect = expect; this.#sMutation = mutation; this.#sName = name;
@@ -902,7 +1025,7 @@ export class ClientV2 {
       const en = slimEntry(frame, resolve, reject, expect, name, mutation);
       // No coalescing queue to join and low concurrency: write now,
       // skip the outbox/flush layers (pool-like shape).
-      if (!this.#outbox?.length && this.#peak < 8 && !this.#closed) {
+      if (this.#peak < 8 && !this.#outbox?.length && !this.#closed) {
         en.written = true;
         this.#ring().push(en);
         if (this.#pending.count > this.#peak) this.#peak = this.#pending.count;
@@ -994,38 +1117,67 @@ export class ClientV2 {
   #canBatch() {
     return this.#opts.autoBatch && this.hello && (this.hello.features & FEATURE.BATCH);
   }
-  // Wrap a run of eligible entries in one collector. batch=true:
-  // one BATCH envelope (header + sub-frames, writev via cork, no
-  // concat copy — a shared TX slab would be unsafe to reuse before
-  // the async write flushes). batch=false: frames as-is, replies
-  // settle sub-entries in order (pool bursts below the BATCH floor).
-  #collector(entries, batch) {
-    const en = makeEntry(null, null, null, 0, batch ? "auto-batch" : "burst",
-      entries.some((e) => e.mutation));
-    en.auto = entries; en.batch = batch;
-    return en;
+  // Wrap entries[from..to) in one collector — offsets into the
+  // caller's array, no slice copy; the array is read-only for the
+  // collector's lifetime and must not be recycled while it lives.
+  // batch=true: one BATCH envelope. batch=false: frames as-is,
+  // replies settle sub-entries in order (bursts below the floor).
+  #collector(entries, batch, from, to, mutation) {
+    return { frame: null, resolve: null, reject: null, quiet: false,
+      mutation, expect: 0, name: batch ? "auto-batch" : "burst",
+      written: false, settled: false, timer: null, meta: false,
+      batch, batchExt: null, results: null, id: null, fast: false,
+      auto: entries, autoFrom: from, autoTo: to, next: from };
+  }
+  // TX slab ring: reusable envelope buffers, recycled ONLY from
+  // the socket.write callback (the point Node/Bun guarantee the
+  // bytes are flushed). Reusing a slab before its callback would
+  // overwrite queued bytes — that is the invariant that makes
+  // the ring safe. All slabs busy or oversize: fresh allocation.
+  #txSlabs = null; // [{buf, busy}] lazy, 4 slots
+  // Returns [view, slot|null]: slot null = fresh allocation, no
+  // callback needed. Caller fills view, then #txCommit writes it.
+  #txAcquire(len) {
+    if (len >= 4096) {
+      const slabs = this.#txSlabs ??= [{ buf: null, busy: false }, { buf: null, busy: false },
+        { buf: null, busy: false }, { buf: null, busy: false }];
+      for (const slot of slabs) {
+        if (slot.busy) continue;
+        if (!slot.buf || slot.buf.length < len)
+          slot.buf = Buffer.allocUnsafe(Math.max(len, 8192));
+        slot.busy = true;
+        return [slot.buf.subarray(0, len), slot];
+      }
+    }
+    return [Buffer.allocUnsafe(len), null];
+  }
+  #txCommit(view, slot) {
+    if (slot) this.#sock.write(view, () => { slot.busy = false; });
+    else this.#sock.write(view);
   }
   #writeEntry(en) {
     const sock = this.#sock;
     if (!en.auto) { sock.write(en.frame); return; }
-    const subs = en.auto;
-    if (subs.length === 1 && !en.batch) { sock.write(subs[0].frame); return; }
+    const subs = en.auto, from = en.autoFrom, to = en.autoTo;
+    if (to - from === 1 && !en.batch) { sock.write(subs[from].frame); return; }
     let bodyLen = 0;
-    for (const e of subs) bodyLen += e.frame.length;
+    for (let i = from; i < to; i++) bodyLen += subs[i].frame.length;
     if (bodyLen <= 65536) {
-      // One concat write beats 65 corked write() calls for small
-      // frames (per-call JS->native cost dominates the copy).
-      // A reused TX slab is unsafe here: socket.write is async
-      // and the next burst would overwrite queued bytes.
+      // One combined write beats per-frame corked write() calls
+      // for small frames (per-call JS->native cost dominates the
+      // copy), into a callback-recycled TX slab when one is free.
       const headLen = en.batch ? 8 : 0;
-      const buf = Buffer.allocUnsafe(headLen + bodyLen);
+      const [buf, slot] = this.#txAcquire(headLen + bodyLen);
       if (en.batch) {
         buf[0] = OP.BATCH; buf[1] = FLAG.BATCH;
-        buf.writeUInt16LE(0, 2); buf.writeUInt32LE(bodyLen, 4);
+        writeU16(buf, 2, 0); writeU32(buf, 4, bodyLen);
       }
       let o = headLen;
-      for (const e of subs) { e.frame.copy(buf, o); o += e.frame.length; }
-      sock.write(buf);
+      for (let i = from; i < to; i++) {
+        const f = subs[i].frame;
+        f.copy(buf, o); o += f.length;
+      }
+      this.#txCommit(buf, slot);
       return;
     }
     // Large frames: cork/writev, no copy.
@@ -1033,10 +1185,10 @@ export class ClientV2 {
     if (en.batch) {
       const hdr = Buffer.allocUnsafe(8);
       hdr[0] = OP.BATCH; hdr[1] = FLAG.BATCH;
-      hdr.writeUInt16LE(0, 2); hdr.writeUInt32LE(bodyLen, 4);
+      writeU16(hdr, 2, 0); writeU32(hdr, 4, bodyLen);
       sock.write(hdr);
     }
-    for (const e of subs) sock.write(e.frame);
+    for (let i = from; i < to; i++) sock.write(subs[i].frame);
     sock.uncork();
   }
   #outboxSpare = null;
@@ -1071,43 +1223,83 @@ export class ClientV2 {
       sock.uncork();
       return; // callback still reads entries; don't recycle the array
     }
-    // Group consecutive eligible entries; a run at/over the floor
-    // becomes one BATCH envelope. Barriers (pipeline/batch/meta/
-    // timer/id entries) keep their own pending slot and wire order.
     const canBatch = this.#canBatch();
     const maxOps = Math.min(AUTO_BATCH_MAX, this.hello?.maxBatchOps || AUTO_BATCH_MAX);
     const maxBody = (this.hello?.maxFrameBodyToServer ?? MAX_FRAME) - 8;
     const sock = this.#sock;
-    let writes = 0;
-    const emit = (en) => { en.written = true; ring.push(en); writes++; };
-    let i = 0;
+    // Fast path: every entry eligible (the concurrent-burst shape).
+    // One scan computes mutation + eligibility; collectors take
+    // offsets into `entries`, which they own until settled, so
+    // there is no plan array, no slice, and the array is not
+    // recycled as the outbox spare.
+    if (canBatch && entries.length >= AUTO_BATCH_MIN) {
+      let mutation = false, allEligible = true;
+      for (const e of entries) {
+        if (e.mutation) mutation = true;
+        if (!e.fast && !this.#eligible(e)) { allEligible = false; break; }
+      }
+      if (allEligible) {
+        const collectors = [];
+        let i = 0;
+        while (i < entries.length) {
+          let j = i, bytes = 0;
+          while (j < entries.length && j - i < maxOps &&
+                 bytes + entries[j].frame.length <= maxBody) {
+            entries[j].written = true;
+            bytes += entries[j].frame.length; j++;
+          }
+          if (j === i) j = i + 1; // single frame over maxBody: send alone, server judges
+          if (j - i >= AUTO_BATCH_MIN || collectors.length === 0 && j === entries.length)
+            collectors.push(this.#collector(entries, j - i >= AUTO_BATCH_MIN, i, j, mutation));
+          else
+            for (let k = i; k < j; k++) collectors.push(entries[k]);
+          i = j;
+        }
+        for (const en of collectors) { en.written = true; ring.push(en); }
+        if (collectors.length === 1) this.#writeEntry(collectors[0]);
+        else {
+          sock.cork();
+          for (const en of collectors) this.#writeEntry(en);
+          sock.uncork();
+        }
+        return;
+      }
+    }
+    // General path: group consecutive eligible entries; a run
+    // at/over the floor becomes one BATCH envelope. Barriers
+    // (pipeline/batch/meta/timer/id entries) keep their own
+    // pending slot and wire order.
+    let i = 0, ownsEntries = false;
     const plan = []; // pending entries in wire order
     while (i < entries.length) {
       if (canBatch && this.#eligible(entries[i])) {
-        let j = i, bytes = 0;
+        let j = i, bytes = 0, mutation = false;
         while (j < entries.length && j - i < maxOps && this.#eligible(entries[j]) &&
                bytes + entries[j].frame.length <= maxBody) {
+          if (entries[j].mutation) mutation = true;
+          entries[j].written = true;
           bytes += entries[j].frame.length; j++;
         }
         if (j - i >= AUTO_BATCH_MIN) {
-          const subs = entries.slice(i, j);
-          for (const e of subs) e.written = true;
-          plan.push(this.#collector(subs, true));
+          plan.push(this.#collector(entries, true, i, j, mutation));
+          ownsEntries = true;
           i = j;
           continue;
         }
       }
       plan.push(entries[i++]);
     }
-    for (const en of plan) emit(en);
+    for (const en of plan) { en.written = true; ring.push(en); }
     if (plan.length === 1) this.#writeEntry(plan[0]);
     else {
       sock.cork();
       for (const en of plan) this.#writeEntry(en);
       sock.uncork();
     }
-    entries.length = 0;
-    this.#outboxSpare = entries;
+    if (!ownsEntries) {
+      entries.length = 0;
+      this.#outboxSpare = entries;
+    }
     // Peak is sticky (reset on teardown/dial only): concurrent
     // rounds pass through an idle instant between reply and the
     // workers' next ops, and resetting there would make every
@@ -1122,26 +1314,30 @@ export class ClientV2 {
    * BATCH envelope at/over the floor, coalesced frames below it.
    * This is the multiplex win: 64 concurrent pool ops become one
    * server batch instead of 64 writes spread over 8 connections.
-   * list: [{name,key,value,message,resolve,reject}]
+   * flat[from..to): stride-6 [name,key,value,message,resolve,reject]
    */
-  _burst(list) {
+  _burst(flat, from, to) {
     if (this.#closed) {
       const e = new BeatV2Error("closed", "beat v2: client is closed");
-      for (const it of list) it.reject(e);
+      for (let i = from; i < to; i += 6) flat[i + 5](e);
       return;
     }
     const entries = [];
-    for (const it of list) {
+    let mutation = false;
+    for (let i = from; i < to; i += 6) {
+      const name = flat[i];
       try {
-        const frame = this.#hotFrame(it.name, it.key, it.value, it.message);
-        entries.push(slimEntry(frame, it.resolve, it.reject,
-          EXP[EXPECT[it.name]], it.name, WRITE_OPS.has(it.name) || it.name === "publish"));
-      } catch (e) { it.reject(e); } // invalid op rejects alone; rest proceed
+        const frame = this.#hotFrame(name, flat[i + 1], flat[i + 2], flat[i + 3]);
+        const mut = WRITE_OPS.has(name) || name === "publish";
+        if (mut) mutation = true;
+        entries.push(slimEntry(frame, flat[i + 4], flat[i + 5],
+          EXP[EXPECT[name]], name, mut));
+      } catch (e) { flat[i + 5](e); } // invalid op rejects alone; rest proceed
     }
     if (!entries.length) return;
     if (entries.length === 1) { this.#sendEntry(entries[0]); return; }
     const batch = entries.length >= AUTO_BATCH_MIN && this.#canBatch();
-    const en = this.#collector(entries, batch);
+    const en = this.#collector(entries, batch, 0, entries.length, mutation);
     const total = (this.#pending?.count ?? 0) + entries.length;
     if (total > this.#peak) this.#peak = total;
     this.#sendEntry(en);
@@ -1222,7 +1418,7 @@ export class ClientV2 {
   }
 
   #onData(chunk) {
-    let buf = this.#buf ? Buffer.concat([this.#buf, chunk]) : chunk;
+    let buf = this.#buf ? join2(this.#buf, chunk) : chunk;
     this.#buf = null;
     let off = 0;
     const decode = this.#decode;
@@ -1245,7 +1441,7 @@ export class ClientV2 {
             this.#sResolve = this.#sReject = null;
             if (this.#sTimer) { clearTimeout(this.#sTimer); this.#sTimer = null; }
             this.lastMeta = null;
-            try { resolve(convertAt(expect, type, buf, bodyOff, bodyLen, decode)); }
+            try { resolve(convertFast(expect, type, buf, bodyOff, bodyLen, decode)); }
             catch (e) { reject(e); this.#onDead(e); }
             continue;
           }
@@ -1256,18 +1452,20 @@ export class ClientV2 {
             const sub = en.auto[en.next++];
             if (!sub.settled) {
               sub.settled = true;
-              try { sub.resolve(convertAt(sub.expect, type, buf, bodyOff, bodyLen, decode)); }
+              try { sub.resolve(convertFast(sub.expect, type, buf, bodyOff, bodyLen, decode)); }
               catch (e) { sub.reject(e); this.#onDead(e); }
             }
-            if (en.next === en.auto.length) ring.pop();
+            if (en.next === en.autoTo) ring.pop();
             continue;
           }
           if (en.results && !en.batch) { // pipeline collector
-            const i = en.slots[en.next++];
+            // slots is null when reply order is result order
+            // (no quiet ops): the reply index is the slot.
+            const i = en.slots ? en.slots[en.next++] : en.next++;
             try {
-              en.results[i] = { ok: true, value: convertAt(en.expectCodes[i], type, buf, bodyOff, bodyLen, decode) };
+              en.results[i] = { ok: true, value: convertFast(en.expectCodes[i], type, buf, bodyOff, bodyLen, decode) };
             } catch (e) { en.results[i] = { ok: false, error: e }; }
-            if (en.next === en.slots.length) {
+            if (en.next === (en.slots ? en.slots.length : en.results.length)) {
               ring.pop();
               if (en.timer) clearTimeout(en.timer);
               if (!en.settled) { en.settled = true; en.resolve(en.results); }
@@ -1279,7 +1477,7 @@ export class ClientV2 {
             if (en.timer) clearTimeout(en.timer);
             if (!en.settled) {
               en.settled = true; this.lastMeta = null;
-              try { en.resolve(convertAt(en.expect, type, buf, bodyOff, bodyLen, decode)); }
+              try { en.resolve(convertFast(en.expect, type, buf, bodyOff, bodyLen, decode)); }
               catch (e) { en.reject(e); this.#onDead(e); }
             }
             continue;
@@ -1333,19 +1531,20 @@ export class ClientV2 {
               catch (e) { sub.reject(e); this.#onDead(e); }
             }
           }
-          if (en.next === en.auto.length) ring.pop();
+          if (en.next === en.autoTo) ring.pop();
           continue;
         }
         if (en.results && !en.batch) {
-          if (en.next >= en.slots.length) throw protoErr("more pipeline replies than requests");
-          const i = en.slots[en.next++];
+          const slotCount = en.slots ? en.slots.length : en.results.length;
+          if (en.next >= slotCount) throw protoErr("more pipeline replies than requests");
+          const i = en.slots ? en.slots[en.next++] : en.next++;
           if (frame.type === REPLY.ERROR)
             en.results[i] = { ok: false, error: parseErrorBody(frame.body, frame.ext) };
           else {
             try { en.results[i] = { ok: true, value: this.#convertCode(en.expectCodes[i], frame) }; }
             catch (e) { en.results[i] = { ok: false, error: e }; }
           }
-          if (en.next === en.slots.length) {
+          if (en.next === slotCount) {
             ring.pop();
             if (en.timer) clearTimeout(en.timer);
             if (!en.settled) { en.settled = true; en.resolve(en.results); }
@@ -1363,7 +1562,7 @@ export class ClientV2 {
           if (en.auto) { // whole-envelope error: reject every sub-op
             const err = parseErrorBody(frame.body, frame.ext);
             en.settled = true;
-            for (let i = en.next; i < en.auto.length; i++) {
+            for (let i = en.next; i < en.autoTo; i++) {
               const sub = en.auto[i];
               if (!sub.settled) { sub.settled = true; sub.reject(err); }
             }
@@ -1377,7 +1576,9 @@ export class ClientV2 {
       this.#onDead(e instanceof BeatV2Error ? e : protoErr(e.message));
       return;
     }
-    if (off < buf.length) this.#buf = Buffer.from(buf.subarray(off));
+    // Leftover is an exact-size copy: a subarray would pin the
+    // whole chunk for the sake of a partial frame tail.
+    if (off < buf.length) this.#buf = copyRange(buf, off, buf.length - off);
   }
   #settle(en, frame) {
     if (en.timer) clearTimeout(en.timer);
@@ -1401,62 +1602,76 @@ export class ClientV2 {
   }
   #collectBatch(en, frame) {
     const body = frame.body, decode = this.#decode;
-    const totalSlots = en.auto ? en.auto.length : en.slots.length;
-    let off = 0;
+    const maxBody = this.hello?.maxFrameBody ?? MAX_FRAME;
+    const subs = en.auto, results = en.results, slots = en.slots;
+    const totalSlots = subs ? en.autoTo : (slots ? slots.length : results.length);
+    // Local cursor, written back at the end: on a protocol error
+    // the teardown path re-walks from the stale cursor, where the
+    // per-sub settled checks skip everything already resolved.
+    let next = en.next, off = 0;
     while (off < body.length) {
       if (body.length - off < 8) throw protoErr("BATCH_REPLY sub-frames do not tile body");
       const type = body[off], flags = body[off + 1];
+      const bodyLen = readU32(body, off + 4);
+      if (bodyLen > maxBody)
+        throw protoErr(`reply body_len ${bodyLen} exceeds negotiated cap`);
+      let p, total;
+      if (flags === 0) { // plain sub-reply: the hot shape
+        p = off + 8; total = 8 + bodyLen;
+      } else {
+        if (type === REPLY.BATCH_REPLY || type === REPLY.PUSH)
+          throw protoErr("nested BATCH_REPLY/PUSH inside batch");
+        if (flags & ~0x16) throw protoErr(`reserved reply flag bits set (0x${flags.toString(16)})`);
+        total = 8 + ((flags & FLAG.HAS_ID) ? 4 : 0) + bodyLen;
+        p = off + 8 + ((flags & FLAG.HAS_ID) ? 4 : 0);
+        if (flags & FLAG.HAS_EXT) {
+          if (bodyLen < 2) throw protoErr("HAS_EXT with body_len < 2");
+          const extLen = readU16(body, p);
+          if (extLen < 2 || extLen > bodyLen) throw protoErr("ext_len out of range");
+          if (off + total > body.length) throw protoErr("BATCH_REPLY sub-frames do not tile body");
+          parseExt(body, p, extLen); // validate; per-sub ext not surfaced
+          p += extLen;
+        }
+      }
       if (type === REPLY.BATCH_REPLY || type === REPLY.PUSH)
         throw protoErr("nested BATCH_REPLY/PUSH inside batch");
-      if (flags & ~0x16) throw protoErr(`reserved reply flag bits set (0x${flags.toString(16)})`);
-      const bodyLen = readU32(body, off + 4);
-      if (bodyLen > (this.hello?.maxFrameBody ?? MAX_FRAME))
-        throw protoErr(`reply body_len ${bodyLen} exceeds negotiated cap`);
-      const total = 8 + ((flags & FLAG.HAS_ID) ? 4 : 0) + bodyLen;
       if (off + total > body.length) throw protoErr("BATCH_REPLY sub-frames do not tile body");
-      if (en.next >= totalSlots) throw protoErr("more batch reply slots than sub-ops");
-      let p = off + 8 + ((flags & FLAG.HAS_ID) ? 4 : 0);
-      if (flags & FLAG.HAS_EXT) {
-        if (bodyLen < 2) throw protoErr("HAS_EXT with body_len < 2");
-        const extLen = body[p] | body[p + 1] << 8;
-        if (extLen < 2 || extLen > bodyLen) throw protoErr("ext_len out of range");
-        parseExt(body, p, extLen); // validate; per-sub ext not surfaced
-        p += extLen;
-      }
+      if (next >= totalSlots) throw protoErr("more batch reply slots than sub-ops");
       const len = off + total - p;
-      if (en.auto) {
-        const sub = en.auto[en.next++];
+      if (subs) {
+        const sub = subs[next++];
         if (!sub.settled) {
           sub.settled = true;
           if (type === REPLY.ERROR)
-            sub.reject(parseErrorBody(body.subarray(p, off + total), null));
+            sub.reject(parseErrorBody(copyRange(body, p, len), null));
           else {
-            try { sub.resolve(convertAt(sub.expect, type, body, p, len, decode)); }
+            try { sub.resolve(convertFast(sub.expect, type, body, p, len, decode)); }
             catch (e) { sub.reject(e); this.#onDead(e); }
           }
         }
       } else {
-        const i = en.slots[en.next++];
+        const i = slots ? slots[next++] : next++;
         if (type === REPLY.ERROR)
-          en.results[i] = { ok: false, error: parseErrorBody(body.subarray(p, off + total), null) };
+          results[i] = { ok: false, error: parseErrorBody(copyRange(body, p, len), null) };
         else {
-          try { en.results[i] = { ok: true, value: convertAt(en.expectCodes[i], type, body, p, len, decode) }; }
-          catch (e) { en.results[i] = { ok: false, error: e }; }
+          try { results[i] = { ok: true, value: convertFast(en.expectCodes[i], type, body, p, len, decode) }; }
+          catch (e) { results[i] = { ok: false, error: e }; }
         }
       }
       off += total;
     }
+    en.next = next;
     en.batchExt = frame.ext;
   }
   #settleBatch(en) {
     if (en.timer) clearTimeout(en.timer);
     if (en.settled) return; en.settled = true;
     this.lastMeta = en.batchExt;
-    const totalSlots = en.auto ? en.auto.length : en.slots.length;
+    const totalSlots = en.auto ? en.autoTo : (en.slots ? en.slots.length : en.results.length);
     if (en.next !== totalSlots) {
-      const e = protoErr(`batch reply slots ${en.next} != sub-ops ${totalSlots}`);
+      const e = protoErr(`batch reply slots ${en.next - (en.autoFrom ?? 0)} != sub-ops ${totalSlots - (en.autoFrom ?? 0)}`);
       if (en.auto) {
-        for (let i = en.next; i < en.auto.length; i++)
+        for (let i = en.next; i < en.autoTo; i++)
           if (!en.auto[i].settled) { en.auto[i].settled = true; en.auto[i].reject(e); }
       } else en.reject(e);
       this.#onDead(protoErr("batch slot count mismatch"));
@@ -1494,7 +1709,7 @@ export class ClientV2 {
           cache.seqLo = seqLo; cache.seqHi = seqHi;
           const msg = new PushMsg(buf, seqOff, end, cache.channel, null, this.#decode, gap);
           if (gap) this.#opts.onGap?.(msg);
-          if (cache.handlers.length) for (const h of cache.handlers) h(msg);
+          if (cache.handlers.length) for (let i = 0; i < cache.handlers.length; i++) cache.handlers[i](msg);
           else this.#opts.onPush?.(msg);
           return;
         }
@@ -1519,7 +1734,7 @@ export class ClientV2 {
         if (cache) this.#seqSeen.set(`${cache.epochHi}:${cache.epochLo}:${cache.channel}`,
           cache.seqHi * 4294967296 + cache.seqLo);
         this.#pushCache = { channel,
-          chanBytes: Buffer.from(buf.subarray(bodyOff + 2, bodyOff + 2 + clen)),
+          chanBytes: copyRange(buf, bodyOff + 2, clen),
           epochLo, epochHi, seqLo, seqHi,
           handlers: handlers ? [...handlers] : [] };
       }
@@ -1530,6 +1745,8 @@ export class ClientV2 {
   ping(payload, opts) { return this.#op({ name: "ping", payload, opts }); }
   get(key, opts) {
     if (!opts && !this.#closed) {
+      if (this.#hotGetFrame && this.#hotGetKey === key)
+        return this.#fastOp(this.#hotGetFrame, EXP.value, false, "get");
       try { return this.#fastOp(this.#hotFrame("get", key), EXP.value, false, "get"); }
       catch (e) { return Promise.reject(e); }
     }
@@ -1538,6 +1755,8 @@ export class ClientV2 {
   async getString(key, opts) { const v = await this.get(key, opts); return v == null ? null : v.toString(); }
   set(key, value, opts) {
     if (!opts && !this.#closed) {
+      if (this.#hotSetFrame && this.#hotSetKey === key && this.#hotSetVal === value)
+        return this.#fastOp(this.#hotSetFrame, EXP.ok, true, "set");
       try { return this.#fastOp(this.#hotFrame("set", key, value), EXP.ok, true, "set"); }
       catch (e) { return Promise.reject(e); }
     }
@@ -1545,6 +1764,8 @@ export class ClientV2 {
   }
   del(key, opts) {
     if (!opts && !this.#closed) {
+      if (this.#hotDelFrame && this.#hotDelKey === key)
+        return this.#fastOp(this.#hotDelFrame, EXP.int, true, "del");
       try { return this.#fastOp(this.#hotFrame("del", key), EXP.int, true, "del"); }
       catch (e) { return Promise.reject(e); }
     }
@@ -1552,6 +1773,8 @@ export class ClientV2 {
   }
   incr(key, opts) {
     if (!opts && !this.#closed) {
+      if (this.#hotIncrFrame && this.#hotIncrKey === key)
+        return this.#fastOp(this.#hotIncrFrame, EXP.int, true, "incr");
       try { return this.#fastOp(this.#hotFrame("incr", key), EXP.int, true, "incr"); }
       catch (e) { return Promise.reject(e); }
     }
@@ -1579,6 +1802,8 @@ export class ClientV2 {
   addSetEx(key, ttlMs, member, opts) { return this.#op({ name: "addsetex", key, ttlMs, member, opts }); }
   publish(channel, message, opts) {
     if (!opts && !this.#closed) {
+      if (this.#hotPubFrame && this.#hotPubCh === channel && this.#hotPubMsg === message)
+        return this.#fastOp(this.#hotPubFrame, EXP.int, true, "publish");
       try { return this.#fastOp(this.#hotFrame("publish", channel, undefined, message), EXP.int, true, "publish"); }
       catch (e) { return Promise.reject(e); }
     }
@@ -1622,13 +1847,23 @@ export class ClientV2 {
         throw localErr(`${d.name} illegal inside BATCH (spec 9A)`);
       return encodeOp(d, this.#lim);
     });
+    let framesLen = 0;
+    for (const f of frames) framesLen += f.length;
     let payload;
     if (batchOpts) {
       const ext = buildExt(batchOpts);
-      payload = encodeFrame(OP.BATCH, null, Buffer.concat(frames),
-        { id: batchOpts.id ?? null, ext, batch: true });
+      const headLen = 8 + (batchOpts.id != null ? 4 : 0);
+      payload = Buffer.allocUnsafe(headLen + (ext ? ext.length : 0) + framesLen);
+      payload[0] = OP.BATCH;
+      payload[1] = FLAG.BATCH | (batchOpts.id != null ? FLAG.HAS_ID : 0) | (ext ? FLAG.HAS_EXT : 0);
+      writeU16(payload, 2, 0);
+      writeU32(payload, 4, (ext ? ext.length : 0) + framesLen);
+      let p = 8;
+      if (batchOpts.id != null) { writeU32(payload, p, batchOpts.id); p += 4; }
+      if (ext) { ext.copy(payload, p); p += ext.length; }
+      for (const f of frames) { f.copy(payload, p); p += f.length; }
     } else {
-      payload = frames.length === 1 ? frames[0] : Buffer.concat(frames);
+      payload = frames.length === 1 ? frames[0] : joinParts(frames, framesLen);
     }
     const n = list.length;
     const expectCodes = new Uint8Array(n);
@@ -1642,8 +1877,11 @@ export class ClientV2 {
       if (d.opts?.quiet) { quietMask[i] = 1; anyQuiet = true; }
       else slots.push(i);
     }
+    // slots null = identity (no quiet ops): reply index is the
+    // result index, no slot array to allocate or look up per op.
     const plan = { version: isBatch ? ops.version : -1, payload,
-      slots: Int32Array.from(slots), expectCodes,
+      slots: anyQuiet ? Int32Array.from(slots) : null,
+      replyCount: slots.length, expectCodes,
       quietMask: anyQuiet ? quietMask : null, mutation, n };
     if (isBatch && (!batchOpts || (!batchOpts.id && !batchOpts.durability &&
         !batchOpts.deadlineMs && !batchOpts.idempotencyKey && !batchOpts.traceId)))
@@ -1657,7 +1895,7 @@ export class ClientV2 {
     let plan;
     try { plan = this.#plan(ops, null); } catch (e) { return Promise.reject(e); }
     const results = makeResults(plan);
-    if (!plan.slots.length) { // all quiet: flush and resolve
+    if (!plan.replyCount) { // all quiet: flush and resolve
       return new Promise((resolve, reject) => {
         const en = makeEntry(plan.payload, () => resolve(results), reject, EXP.ok, "pipeline", true);
         en.quiet = true;
@@ -1817,7 +2055,8 @@ export class PoolV2 {
         : name === "set" ? c.set(key, value, opts) : c[name](key, opts);
     }
     return new Promise((resolve, reject) => {
-      this.#queue.push({ name, key, value, message, resolve, reject });
+      // Flat stride-6 queue: one array, no per-op item object.
+      this.#queue.push(name, key, value, message, resolve, reject);
       if (!this.#queueQueued) {
         this.#queueQueued = true;
         queueMicrotask(() => { this.#queueQueued = false; this.#flushQueue(); });
@@ -1828,8 +2067,8 @@ export class PoolV2 {
     const q = this.#queue;
     if (!q.length) return;
     this.#queue = [];
-    for (let i = 0; i < q.length; i += AUTO_BATCH_MAX) {
-      const chunk = q.slice(i, i + AUTO_BATCH_MAX);
+    for (let i = 0; i < q.length; i += AUTO_BATCH_MAX * 6) {
+      const from = i, to = Math.min(q.length, i + AUTO_BATCH_MAX * 6);
       // Sticky burst client while it is idle (one hot connection /
       // server worker beats rotating per burst); spread only when
       // the sticky client is busy with a previous burst.
@@ -1841,11 +2080,13 @@ export class PoolV2 {
         c ??= this._pick();
         this.#burstClient = c;
       }
-      if (c) c._burst(chunk);
-      else for (const it of chunk)
-        this.do((x) => it.name === "publish" ? x.publish(it.key, it.message)
-          : it.name === "set" ? x.set(it.key, it.value) : x[it.name](it.key))
-          .then(it.resolve, it.reject);
+      if (c) c._burst(q, from, to);
+      else for (let k = from; k < to; k += 6) {
+        const name = q[k], key = q[k + 1], value = q[k + 2], message = q[k + 3];
+        this.do((x) => name === "publish" ? x.publish(key, message)
+          : name === "set" ? x.set(key, value) : x[name](key))
+          .then(q[k + 4], q[k + 5]);
+      }
     }
   }
   get(key, opts) { return this.#submit("get", key, undefined, undefined, opts); }
@@ -1859,9 +2100,10 @@ export class PoolV2 {
   release() { /* connections are shared FIFO; release is a no-op */ }
   async close() {
     this.#closed = true;
-    if (this.#queue.length) { // dispatch queued ops before closing
+    if (this.#queue.length) { // reject queued ops before closing
       const q = this.#queue; this.#queue = [];
-      for (const it of q) it.reject(new BeatV2Error("closed", "beat v2: pool closed"));
+      const e = new BeatV2Error("closed", "beat v2: pool closed");
+      for (let i = 5; i < q.length; i += 6) q[i](e);
     }
     await Promise.all(this.#clients.map((c) => c.close().catch(() => {})));
     this.#clients = [];

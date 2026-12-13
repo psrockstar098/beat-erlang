@@ -14,7 +14,7 @@ from beat_v2 import (  # noqa: E402
     OP, FEATURE, encode_frame, decode_frame, build_ext, encode_hello_request,
     decode_hello_reply, parse_error_body, parse_push_body, parse_array_body,
     ClientV2, PoolV2, BatchV2, AsyncClientV2, AsyncPoolV2, connect_auto,
-    BeatV2Error, idempotency_key)
+    BeatV2Error, idempotency_key, maybe_install_uvloop)
 from mock_v2_server import start_mock  # noqa: E402
 
 
@@ -487,6 +487,140 @@ class Focus4Test(unittest.TestCase):
             asyncio.run(run())
         finally:
             srv.close()
+
+
+class OptTest(unittest.TestCase):
+    """Cursor RX/TX, coalescing, deque pubsub, pool borrow paths."""
+
+    def test_batch_reuse_reset(self):
+        srv, port = start_mock()
+        try:
+            c = ClientV2.connect(port=port, decode="utf8")
+            b = BatchV2().sets([("a", "1"), ("b", "2")])
+            self.assertEqual(c.pipeline(b).values(), [None, None])
+            b.reset().gets(["a", "b", "missing"])
+            self.assertEqual(c.pipeline(b).values(), ["1", "2", None])
+            with self.assertRaises(BeatV2Error):
+                b.reset().gets(["a", ""])
+            # Failed bulk build leaves the builder usable (no partial ops).
+            b.reset().get("a")
+            self.assertEqual(c.pipeline(b).values(), ["1"])
+            big = "x" * 50000
+            b.reset().set("big", big, quiet=True)
+            c.write_pipeline(b)
+            self.assertEqual(c.get("big"), big)
+            b.reset().get("a")  # parts mode -> buffer mode after reset
+            self.assertEqual(c.pipeline(b).values(), ["1"])
+            c.close()
+        finally:
+            srv.close()
+
+    def test_sync_pool_exhausted_and_threads(self):
+        import threading
+        srv, port = start_mock()
+        try:
+            pool = PoolV2.create(size=2, port=port, decode="utf8")
+            pool.set("k", "v")
+            a, b = pool.acquire(), pool.acquire()
+            with self.assertRaises(BeatV2Error) as cm:
+                pool.acquire(timeout=0)
+            self.assertEqual(cm.exception.kind, "pool_exhausted")
+            pool.release(a)
+            pool.release(b)
+            out, errors = [], []
+
+            def work():
+                try:
+                    for _ in range(50):
+                        out.append(pool.get("k"))
+                except Exception as e:  # noqa: BLE001
+                    errors.append(e)
+            threads = [threading.Thread(target=work) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(errors, [])
+            self.assertEqual(out, ["v"] * 200)
+            pool.close()
+            self.assertEqual(pool.get("k"), "v")  # recreates after close
+            pool.close()
+        finally:
+            srv.close()
+
+    def test_sync_pubsub_large_split_and_quiet_validation(self):
+        srv, port = start_mock()
+        try:
+            c = ClientV2.connect(port=port, decode="utf8")
+            sub = c.subscribe("big-chan")
+            payload = "y" * 200000  # splits across receives
+            self.assertEqual(c.publish("big-chan", payload), 1)
+            got = []
+            while not got:
+                got = sub.poll_many(1, timeout=5)
+            self.assertEqual(got[0]["message"], payload)
+            with self.assertRaises(BeatV2Error):
+                c.set_quiet("", "v")
+            with self.assertRaises(BeatV2Error):
+                c.publish_quiet("ch", "z" * (256 * 1024 + 1))
+            sub.close()
+            c.close()
+        finally:
+            srv.close()
+
+    def test_async_pubsub_drain_timeout_close_cancel(self):
+        srv, port = start_mock()
+        try:
+            async def run():
+                c = await AsyncClientV2.connect(port=port, decode="utf8")
+                seen = []
+                sub = await c.subscribe("burst", on_message=seen.append)
+                pub = BatchV2()
+                for i in range(30):
+                    pub.publish("burst", f"m{i}", quiet=True)
+                await c.write_pipeline(pub)
+                got = []
+                while len(got) < 30:
+                    got.extend(await sub.recv_many(30, timeout=5))
+                self.assertEqual([m["message"] for m in got],
+                                 [f"m{i}" for i in range(30)])
+                self.assertEqual(len(seen), 30)
+                with self.assertRaises(asyncio.TimeoutError):
+                    await sub.recv_many(1, timeout=0.05)
+                # Cancelled waiter does not eat the next message.
+                task = asyncio.ensure_future(sub.recv_many(1, timeout=5))
+                await asyncio.sleep(0.05)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                await c.publish("burst", "after-cancel")
+                got = await sub.recv_many(1, timeout=5)
+                self.assertEqual(got[0]["message"], "after-cancel")
+                await sub.close()
+                with self.assertRaises(StopAsyncIteration):
+                    await sub.__anext__()
+                # Coalesced gather + one cancelled future: FIFO aligned.
+                futs = [c.incr("ctr") for _ in range(50)]
+                futs[10].cancel()
+                vals = await asyncio.gather(*futs, return_exceptions=True)
+                self.assertIsInstance(vals[10], asyncio.CancelledError)
+                self.assertEqual(
+                    [v for i, v in enumerate(vals) if i != 10],
+                    [i + 1 for i in range(50) if i != 10])
+                self.assertEqual(await c.incr("ctr"), 51)
+                await c.close()
+
+            asyncio.run(run())
+        finally:
+            srv.close()
+
+    def test_uvloop_optional(self):
+        try:
+            import uvloop  # noqa: F401
+        except ImportError:
+            self.assertFalse(maybe_install_uvloop())
+        else:
+            self.skipTest("uvloop installed; not installing policy in tests")
 
 
 if __name__ == "__main__":

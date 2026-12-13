@@ -280,3 +280,102 @@ auto-batch 1.5–4.6x, seq parity, pubsub near parity after the
 push fast path (was 0.83x). A publishable 10/10 needs a quiet
 host. RSS deltas per shape were ≤3.2MB both sides (GC-noisy,
 in bench output).
+
+## Huge pass — TX slab ring, offset collectors, single-alloc codec (2026-12-13)
+
+New harness `bench/bench-huge.mjs`: THREE sides interleaved in
+rotating chunks, median of 5 reps — SDK, naive raw (per-op writes,
+per-op Promise, plain parser), and competent raw (same shape,
+optimally batched by hand: prebuilt payloads/envelopes, microtask
+collect + BATCH envelope for concurrent shapes, fast parser, bare
+values — less work than the SDK's {ok,value} results). Mock v2
+server (node-spawned for both runtimes; client overhead + mock
+ceiling, NOT the real server — no real server was running and
+building one is outside sdk/js ownership; `BEAT_ADDR=host:port`
+runs the same harness against it). Errors 0 on every side/shape.
+Sequential rows are RTT-bound (p50 82–118us Node): ratios there
+are scheduler noise around parity, by physics.
+
+Changes: TX slab ring for combined writes >=4KB (4 slabs/client,
+recycled ONLY in the socket.write callback — reuse before the
+callback would overwrite queued bytes; all-busy/oversize falls
+back to fresh allocation; <4KB stays allocUnsafe, callback
+registration costs more than the pool allocation there);
+collectors take offsets into the outbox array (no slice, no plan
+array on the all-eligible flush fast path); AUTO_BATCH_MAX
+256 -> 512 (negotiated maxBatchOps/maxFrameBody still gate);
+pipeline/batch identity slots (no slot array/lookup when no quiet
+ops); flat stride-6 pool queue (no per-op item object, no chunk
+slice); convertFast inline lane for VALUE/INT/OK/NULL;
+#collectBatch hoisted locals + flags==0 lane; single-allocation
+encoders everywhere (ext/HELLO/setex/addsetex/hset/hincrby/
+mget/mset/batch payload — zero Buffer.concat left in src/v2.js
+except Bun's native concat in joinParts, which measured faster
+there); manual u32/u16 reads+writes on Node (>>>0 unsigned),
+native on Bun; bounded exact-size copies (copyRange) for values,
+leftovers, error/ext fields — no subarray retention of receive
+chunks; PushMsg drops the borrowed chunk once seq/epoch/message
+materialize.
+
+Microbench validation (isolated): slab subarray+copy 1.19x
+allocUnsafe+copy for a 64-frame envelope (Node), 1.06x Bun;
+copyRange 1.23x Buffer.from(subarray) Node, 1.72x Bun; manual
+join ~3.5x Buffer.concat for 64 parts Node (concat wins Bun,
+hence adaptive).
+
+### Node v24.22.1, mock, median of 5 interleaved
+
+| Shape | SDK ops/s | x naive | x competent | SDK p50/p99 | SDK cpu | SDK rssΔ |
+|---|---:|---:|---:|---|---:|---:|
+| seq GET | 6,905 | 0.84x | 1.07x | 118us/469us | 60.1% | 1.38MB |
+| seq SET | 6,723 | 0.98x | 0.89x | 115us/459us | 56.8% | 3.25MB |
+| seq INCR | 7,653 | 1.00x | 0.92x | 96us/526us | 57.5% | 0.13MB |
+| mixed seq | 10,127 | 0.99x | 0.97x | 85us/273us | 57.7% | 4.5MB |
+| pipeline-10 | 68,457 | 1.59x | 0.95x | 131us/322us | 61.3% | 0MB |
+| pipeline-100 | 247,719 | 4.21x | 0.98x | 338us/2,236us | 31.4% | 0MB |
+| pipeline-1000 | 398,246 | 6.51x | 1.01x | 2,466us/2,947us | 29.2% | 0.75MB |
+| batch-100 | 231,500 | 5.09x | 0.99x | 387us/1,058us | 41% | 0MB |
+| concurrent-64 | 131,172 | 3.00x | 0.88x | 385us/2,393us | 81.8% | 6.88MB |
+| concurrent-256 | 211,319 | 3.15x | 0.86x | 984us/5,489us | 48.7% | -0.27MB |
+| concurrent-1024 | 230,413 | 5.21x | 1.03x | 4,000us/6,802us | 58.8% | 2.5MB |
+| pool8 256w | 193,035 | 4.86x | 1.79x | 995us/9,500us | 50.4% | 2.51MB |
+| pubsub pipe-100 | 28,428 | 1.29x | 0.98x | 2,567us/12,049us | 59.1% | 3.38MB |
+
+(p50/p99: per-op for seq/mixed/concurrent/pool, per-round for
+pipeline/batch/pubsub. Competent pool splits envelopes over 8
+connections, which loses to the SDK's sticky single connection
+against the single-thread mock; expect the reverse pressure on a
+multi-worker real server.)
+
+### Bun 1.4.4, same mock, median of 5 interleaved
+
+| Shape | SDK ops/s | x naive | x competent | SDK p50/p99 | SDK cpu | SDK rssΔ |
+|---|---:|---:|---:|---|---:|---:|
+| seq GET | 10,128 | 0.89x | 1.07x | 74us/329us | 60.8% | 4.07MB |
+| seq SET | 9,604 | 1.11x | 1.10x | 75us/270us | 67.2% | -2.77MB |
+| seq INCR | 10,521 | 0.92x | 0.94x | 76us/291us | 48.9% | -1.61MB |
+| mixed seq | 11,138 | 1.08x | 1.07x | 72us/325us | 50.4% | -1.25MB |
+| pipeline-10 | 70,723 | 1.61x | 1.22x | 109us/351us | 68.6% | 0.16MB |
+| pipeline-100 | 226,869 | 3.73x | 0.94x | 344us/3,275us | 26.5% | 1.2MB |
+| pipeline-1000 | 296,810 | 4.38x | 0.97x | 2,591us/5,908us | 22.2% | 0.34MB |
+| batch-100 | 187,987 | 3.61x | 0.89x | 405us/2,939us | 41.2% | 3.82MB |
+| concurrent-64 | 159,087 | 2.89x | 0.94x | 367us/808us | 88.1% | -2.55MB |
+| concurrent-256 | 191,757 | 3.28x | 0.97x | 928us/11,813us | 50.6% | 3.63MB |
+| concurrent-1024 | 169,304 | 2.76x | 0.89x | 5,058us/15,497us | 51.9% | 3.09MB |
+| pool8 256w | 229,599 | 4.31x | 1.73x | 929us/4,382us | 52.5% | -6.57MB |
+| pubsub pipe-100 | 18,012 | 0.99x | 0.76x | 3,690us/17,523us | 43.8% | 0.5MB |
+
+**Verdict, honest:** 10x/15x NOT reached on this harness. Best
+vs naive per-op raw: pipeline-1000 6.51x, concurrent-1024
+5.21x, batch-100 5.09x, pool 4.86x (Node). The naive side here
+already pipelines its writes concurrently, so it is a stronger
+baseline than sequential raw; the remaining gap to 10x is the
+mock server ceiling + per-op Promise API cost, not wire work —
+vs competent same-shape raw the SDK is at parity (Node
+0.86–1.03x outside pool, Bun 0.76–1.22x), i.e. there is no
+large client-side multiplier left to extract without changing
+the API (per-op Promise) or the wire shape. A publishable
+10x/15x claim needs the real server (multi-worker batch
+processing is where envelope size pays) and/or a sequential-raw
+baseline, which would be a shape mismatch. Tests 60/60 Node,
+34/34 v2 under Bun.
