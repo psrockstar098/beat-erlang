@@ -203,11 +203,11 @@ init(Opts0) ->
     Fast = case maps:get(tls, Opts, false) =:= false andalso
                 maps:get(ping_on_acquire, Opts, false) =:= false of
                true ->
-                   Tid = ets:new(beat_v2_pool_idle,
-                                 [set, public,
-                                  {read_concurrency, true},
-                                  {write_concurrency, true}]),
-                   F = {Tid, atomics:new(1, [])},
+                   F = {ets:new(beat_v2_pool_idle,
+                                [set, public,
+                                 {read_concurrency, true},
+                                 {write_concurrency, true}]),
+                        atomics:new(1, [])},
                    persistent_term:put({?MODULE, self()}, F),
                    F;
                false -> undefined
@@ -219,8 +219,8 @@ init(Opts0) ->
             {Idle, Total} = prewarm(Opts, Size, [], 0),
             case Fast of
                 undefined -> {ok, State#state{idle = Idle, total = Total}};
-                {Tid, _} ->
-                    [ets:insert(Tid, {client_ref(C), C, D})
+                {FastTid, _} ->
+                    [ets:insert(FastTid, {client_ref(C), C, D})
                      || {C, D} <- Idle],
                     {ok, State#state{total = Total}}
             end
