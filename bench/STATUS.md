@@ -4,6 +4,33 @@ Newest first. Bad runs stay listed; that is the point. Compare numbers
 within one run only — CI runner variance is 20–40% between runs.
 Full JSON/markdown per run: `bench/results/` and CI artifacts.
 
+## 2026-12-13 — open-loop quiet latency run: corrected p99.9 measured (run 49137231364)
+
+Harness gained open-loop mode (`--rate` / `--rate-per-conn`,
+intended-send scheduling, offered/sent/completed/late/dropped,
+send lag, service vs corrected latency, 0.5%-bucket histogram
+p50/p99/p99.9 over every op; closed-loop gains p99.9 too).
+Quiet run via one-shot `bench/quiet-open-loop.marker` (run.sh
+ran only `bench/run-quiet-open-loop.sh`, no compare/proto/500k
+pollution): 50k/100k/150k/200k held cumulative, offered
+1 req/s/conn, 10 s/level, mixed, zig-multi vs Erlang, both
+rc=0, 0 errors, all levels fully held. Completed of offered /
+corrected p99.9: zig-multi 499,998/500k, 154.1 ms @50k;
+999,934/1M, 286.0 ms @100k; 1,236,115/1.5M, 2,254.5 ms @150k;
+1,157,794/2M, 3,102.3 ms @200k. Erlang 428,744/500k,
+4,693.2 ms @50k; 529,529/1M, 6,236.4 ms @100k;
+574,324/1.5M, 10,902.7 ms @150k; 583,693/2M, 11,233.9 ms
+@200k. Drops are almost all no-idle-connection: 1 req/s/conn
+at 150k+ exceeds what either server drains at pipeline 1 on
+this runner, and the client itself lags (send-lag p99 569 ms
+zig / 811 ms Erlang @200k, client CPU ~149-196%), so the top
+levels grade client+server together. The 150k->200k connect
+increment took ~372 s (zig) / ~389 s (Erlang) after the 150k
+measure — connect-after-load is its own wall. Artifact:
+bench-results-a10be02, quiet-open-loop-summary.md. Marker
+removed after this run; normal pushes are back to the headline
+compare.
+
 ## 2026-12-12 — zig-uring lane: CI permits io_uring, measured (run 49020856843)
 
 Compare is now five impls: zig-single, zig-multi (epoll),
