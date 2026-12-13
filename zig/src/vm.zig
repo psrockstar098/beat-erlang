@@ -202,6 +202,7 @@ pub const SharedState = struct {
     embedded_v2: std.atomic.Value(bool) = .init(false),
 };
 
+/// WASM-actor variant host; isolation/fuel/hot-swap, slower than raw.
 pub const Vm = struct {
     allocator: std.mem.Allocator,
     store: *Store,

@@ -471,6 +471,7 @@ pub const FileResult = struct {
     exists: bool = false,
 };
 
+/// Replay outcome per stripe; a torn tail is reported, not replayed.
 pub const ReplayResult = struct {
     applied: usize = 0,
     /// Any file had a torn/corrupt tail.
@@ -480,6 +481,8 @@ pub const ReplayResult = struct {
     files: [stripe_count + 1]FileResult = @splat(.{}),
 };
 
+/// Striped WAL. Replies release only after the batch reaches the
+/// kernel; fdatasync lags on a background thread (see module doc).
 pub const Wal = struct {
     allocator: std.mem.Allocator,
     /// Legacy single-file path (wal.log); stripes are

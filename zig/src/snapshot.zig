@@ -154,6 +154,8 @@ fn saveShard(shard: *Store.Shard, allocator: std.mem.Allocator, w: *std.Io.Write
     }
 }
 
+/// Write a checksummed snapshot; load() rejects a body whose
+/// SHA256 does not match instead of partially restoring.
 pub fn save(store: *Store, path: []const u8) !void {
     return saveWithCap(store, path, max_snapshot_bytes);
 }

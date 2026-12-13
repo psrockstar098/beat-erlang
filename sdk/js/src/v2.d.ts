@@ -1,5 +1,14 @@
 import type { TLSSocketOptions } from "node:tls";
 
+/**
+ * BEAT Protocol v2.2.1 client types (spec: docs/protocol-v2.md).
+ * Safety contract: mutations are never auto-retried. A failure
+ * after the frame flushed reports executionState MAYBE_COMMITTED;
+ * before flush, NOT_EXECUTED. Reconnect redials + HELLO +
+ * resubscribes only. BATCH is an envelope, not a transaction.
+ * Values are binary-safe to 1 MiB; Buffer unless decode:"utf8".
+ */
+/** Wire constants. Values are spec-frozen; do not renumber. */
 export const OP: Readonly<Record<string, number>>;
 export const REPLY: Readonly<Record<string, number>>;
 export const FLAG: Readonly<Record<string, number>>;
@@ -9,9 +18,11 @@ export const ERR: Readonly<Record<number, string>>;
 export const EXEC_STATE: readonly string[];
 export const DURABILITY: Readonly<{ L0: 0; L1: 1; L2: 2; L3: 3 }>;
 
+/** Whether a failed mutation may have applied. MAYBE_COMMITTED means: check before retrying. */
 export type ExecutionState =
   | "NOT_EXECUTED" | "MAYBE_COMMITTED" | "EXECUTED_PARTIAL" | "EXECUTED_FAILED";
 
+/** Structured v2 failure: branch on kind/code/executionState, not message. */
 export class BeatV2Error extends Error {
   readonly kind: string;
   readonly code: number | null;
@@ -30,11 +41,13 @@ export class ServerErrorV2 extends BeatV2Error {
   readonly serverMessage: string;
 }
 
+/** Coerce a value to wire bytes; throws BeatV2Error on unsupported/oversize input. */
 export function toBytes(v: string | Buffer | Uint8Array | number | bigint,
   what?: string): Buffer;
 export function buildExt(opts?: OpOptions): Buffer | null;
 export function parseExt(buf: Buffer, off: number, extLen: number):
   Record<string, unknown>;
+/** Encode one frame. Codec helpers are exported for tests/golden vectors; prefer ClientV2. */
 export function encodeFrame(opcode: number, key?: Buffer | null,
   args?: Buffer | null, opts?: { quiet?: boolean; id?: number | null;
   ext?: Buffer | null; batch?: boolean }): Buffer;
@@ -42,6 +55,7 @@ export interface ReplyFrame {
   type: number; flags: number; id: number | null;
   ext: Record<string, unknown> | null; body: Buffer; consumed: number;
 }
+/** Decode one reply frame, or null when `buf` holds only a partial frame. */
 export function decodeFrame(buf: Buffer, off?: number, maxBody?: number):
   ReplyFrame | null;
 export function parseArrayBody(body: Buffer, decode?: boolean, prefix?: number):
@@ -56,6 +70,7 @@ export interface PushMessage {
 }
 export function parsePushBody(body: Buffer, decode?: boolean): PushMessage;
 export function encodeHelloRequest(opts?: Record<string, unknown>): Buffer;
+/** Negotiated HELLO limits/features. Directional caps are already min()-ed with local ones. */
 export interface HelloInfo {
   proto: number; features: number; maxKey: number; maxValue: number;
   maxFrameBody: number; maxBatchOps: number; maxInflightFrames: number;
@@ -67,6 +82,12 @@ export interface HelloInfo {
 }
 export function decodeHelloReply(body: Buffer): HelloInfo;
 
+/**
+ * Per-op extensions. durability: 0 memory, 1 WAL buffered,
+ * 2 WAL written, 3 WAL fsynced. idempotencyKey makes a retry safe
+ * inside the server window; without it a MAYBE_COMMITTED write must
+ * not be blindly replayed. quiet suppresses the reply (writes only).
+ */
 export interface OpOptions {
   quiet?: boolean;
   durability?: 0 | 1 | 2 | 3;
@@ -91,6 +112,7 @@ export type PipelineResult<T = unknown> =
   | { ok: true; value: T; quiet?: boolean }
   | { ok: false; error: BeatV2Error };
 
+/** Reusable BATCH envelope; one WAL barrier for all sub-ops, not a transaction. */
 export class BatchV2 {
   ops: OpDescriptor[];
   readonly version: number;
@@ -120,6 +142,11 @@ export class BatchV2 {
   mSet(pairs: Array<[string | Buffer, string | Buffer]>, opts?: OpOptions): this;
 }
 
+/**
+ * Dial + HELLO options. AUTH over plaintext is refused unless
+ * allowInsecureAuth (loopback dev). allowV1Fallback is opt-in and
+ * never applies silently when an auth token was given.
+ */
 export interface ConnectV2Options {
   addr?: string; host?: string; port?: number;
   timeoutMs?: number; helloTimeoutMs?: number;
@@ -142,6 +169,11 @@ export interface Subscription extends AsyncIterable<PushMessage> {
   close(): Promise<void>;
 }
 
+/**
+ * One v2 connection, safe for concurrent calls. Missing keys
+ * resolve to null. close() is final; reconnect() redials and
+ * resubscribes but never replays writes.
+ */
 export class ClientV2 {
   private constructor(opts?: ConnectV2Options | string);
   readonly closed: boolean;
@@ -205,6 +237,7 @@ export class ClientV2 {
 export interface PoolV2Options extends ConnectV2Options {
   size?: number; prewarm?: boolean;
 }
+/** Bounded pool of ClientV2, exclusive checkout; hot ops may dispatch round-robin. */
 export class PoolV2 {
   constructor(opts?: PoolV2Options);
   static create(opts?: PoolV2Options): Promise<PoolV2>;
@@ -221,7 +254,9 @@ export class PoolV2 {
   batch(ops: BatchV2 | OpDescriptor[], opts?: OpOptions): Promise<PipelineResult[]>;
 }
 
+/** Dial + HELLO. Rejects if negotiation fails; no silent v1 downgrade. */
 export function connectV2(opts?: ConnectV2Options | string): Promise<ClientV2>;
+/** Try v2 first; v1 fallback only when allowV1Fallback and no auth token. */
 export function connectAuto(opts?: ConnectV2Options):
   Promise<ClientV2 | import("./index.js").Client>;
 declare const _default: {

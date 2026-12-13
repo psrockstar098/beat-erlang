@@ -47,7 +47,10 @@ Keys/values/members/channels accept `bytes` (fast path) or `str`.
 `get`/`members` return `bytes` (`None` for a missing key); pass
 `decode_responses=True` for `str`.
 
-## API parity with Go/JS
+## API at a glance
+
+Same patterns and `kind` strings as the JS/TS SDK
+([`sdk/js`](../js)); design: [`docs/sdk.md`](../../docs/sdk.md).
 
 | Pattern | Python |
 |---|---|
@@ -56,7 +59,7 @@ Keys/values/members/channels accept `bytes` (fast path) or `str`.
 | Generic | `client.command(name, *args)` sends any protocol verb; `-ERR` surfaces as `ServerError`, never faked locally |
 | Pool | `Pool(size=, prewarm=, ping_on_acquire=)`, `pool.do(fn)`, `pool.checkout()`, `acquire(timeout=)` (`0` → `PoolExhausted`), `try_acquire()`; `AsyncPool` twin |
 | Reconnect | `connect_with_backoff(...)`, `client.reconnect(backoff)` — dial-only, never replays writes |
-| Deadlines | `timeout` bounds connect + each operation; expiry kills the connection (reply stream desync), parity with Go |
+| Deadlines | `timeout` bounds connect + each operation; expiry kills the connection (reply stream desync) |
 | Pipeline | `client.pipeline([(name, *args), ...])` or reusable `Batch` + `pipeline_batch`; invalid token anywhere ⇒ nothing sent; per-command results, `-ERR` as `ServerError` in place, IO failure raises `PipelineError` with `.results` received so far |
 | mTLS | `tls_ca=/tls_cert=/tls_key=/server_hostname=` (or your own `ssl_context=`) for a server started with `--tls-cert/--tls-key/--tls-ca`; TLS ≥ 1.2, verify on by default |
 | Errors | `BeatError.kind`: `invalid_token`, `server` (`ServerError.server_message`), `io`, `timeout`, `closed`, `protocol`, `pool_exhausted`, `tls`, `canceled`; classify with `beat.kind(err)`, redial decision with `beat.dial_retryable(err)` |

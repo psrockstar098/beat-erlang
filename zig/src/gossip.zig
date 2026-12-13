@@ -71,6 +71,8 @@ pub const Peer = struct {
     last_seen_ms: i64 = 0,
 };
 
+/// SWIM-lite membership + replication over UDP; see module doc
+/// for suspect/dead timings and the replication contract.
 pub const Gossip = struct {
     allocator: std.mem.Allocator,
     node_id: []const u8,

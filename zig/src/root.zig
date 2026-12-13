@@ -1,6 +1,14 @@
 //! Library root: re-exports every module so `zig build test` runs all
 //! of their tests and downstream code can import one root.
-
+//!
+//! This is the server/library, not a client SDK: embedders drive
+//! `kv.Store` / `event_loop` / `protocol_v2.Conn` directly and own
+//! allocator + thread lifetimes (each module doc states its own
+//! ownership and thread-safety contract). Client SDKs are JS/TS
+//! (`sdk/js`) and Python (`sdk/python`); see docs/sdk.md.
+//!
+//! NOTE: adding a module here also requires adding it to the test
+//! block below, or its tests silently never run.
 pub const actor = @import("actor.zig");
 pub const sys = @import("sys.zig");
 pub const supervisor = @import("supervisor.zig");

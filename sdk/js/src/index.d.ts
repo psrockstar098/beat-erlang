@@ -1,23 +1,38 @@
 import type { TLSSocketOptions } from "node:tls";
 
+/**
+ * BEAT v1 client types. Contract summary (design: docs/sdk.md):
+ * one connection per Client; concurrent calls queue FIFO and writes
+ * coalesce per tick. No hidden retries — a failed write may or may
+ * not have applied; reconnect redials only, never replays an op.
+ * Tokens are printable ASCII 0x21..0x7e, 1-256 bytes, validated
+ * client-side before anything is sent.
+ */
+/** Stable error taxonomy; same kind strings as the Python SDK. */
 export type ErrorKind =
   | "ok" | "invalid_token" | "server" | "io" | "timeout" | "closed"
   | "protocol" | "pool_exhausted" | "tls" | "canceled" | "unknown";
 
+/** Every SDK failure. Branch on `kind`, not on the message. */
 export class BeatError extends Error {
   readonly name: "BeatError" | "ServerError";
   readonly kind: Exclude<ErrorKind, "ok" | "unknown">;
   cause?: unknown;
   constructor(kind: BeatError["kind"], message: string, cause?: unknown);
 }
+/** The server replied `-ERR`; `serverMessage` is its text verbatim. */
 export class ServerError extends BeatError {
   serverMessage: string;
   constructor(message: string);
 }
+/** Classify any thrown value; non-SDK errors are `"unknown"`, falsy is `"ok"`. */
 export function kind(e: unknown): ErrorKind;
+/** True only when redialing may help (io/timeout). Never a reason to replay a write. */
 export function dialRetryable(e: unknown): boolean;
+/** Client-side token check mirroring the server; `max` defaults to 256. */
 export function validToken(t: string | number, max?: number): boolean;
 
+/** Dial options. `addr` ("host:port") wins over host/port when set. */
 export interface ConnectOptions {
   addr?: string; // "host:port"
   host?: string; // default 127.0.0.1
@@ -27,7 +42,9 @@ export interface ConnectOptions {
   signal?: AbortSignal | null;
   localAddress?: string; // source IP to bind (ephemeral-port spread at many conns)
 }
+/** Per-operation bound; mid-op abort/timeout kills the connection (reply-stream desync). A pre-aborted signal sends nothing. */
 export interface OpOptions { signal?: AbortSignal; timeoutMs?: number }
+/** Bounded dial-retry policy for connectWithBackoff/reconnect. Dialing only. */
 export interface Backoff {
   maxAttempts?: number; initialMs?: number; maxMs?: number;
   multiplier?: number; jitter?: number;
@@ -35,6 +52,7 @@ export interface Backoff {
 }
 export function defaultBackoff(): Required<Omit<Backoff, "onRetry">>;
 
+/** One prepared command line; build via cmd() or the *Cmd helpers. */
 export interface Cmd { name: string; args: string[] }
 export function cmd(name: string, ...args: Array<string | number>): Cmd;
 export function pingCmd(): Cmd;
@@ -52,11 +70,17 @@ export function membersCmd(key: string): Cmd;
 export function incrByCmd(key: string, delta: number): Cmd;
 export function decrCmd(key: string): Cmd;
 
+/** Generic reply: string, integer, null (missing), or nested array. */
 export type ReplyValue = string | number | null | ReplyValue[];
 export type PipelineResult =
   | { ok: true; value: ReplyValue }
   | { ok: false; error: BeatError };
 
+/**
+ * Reusable pipeline. `version` bumps on add/reset so pipelineBatch
+ * can reuse the prebuilt payload; mutating `cmds` directly bypasses
+ * that cache key — don't.
+ */
 export class Batch {
   cmds: Cmd[];
   readonly version: number; // bumps on add/reset; pipelineBatch cache key
@@ -73,6 +97,12 @@ export class Batch {
   reset(): this;
 }
 
+/**
+ * One connection, safe for concurrent calls (FIFO queue, coalesced
+ * writes). Obtain via connect()/Client.connect(); the constructor
+ * is private because a client without a socket has no valid state.
+ * Missing keys resolve to null; server errors reject as ServerError.
+ */
 export class Client {
   private constructor();
   readonly closed: boolean;
@@ -100,6 +130,7 @@ export class Client {
   decr(key: string, opts?: OpOptions): Promise<number>;
 }
 
+/** Pool dial options plus bounds. `dial` overrides how clients are created (tests, custom TLS). */
 export interface PoolOptions extends ConnectOptions {
   size?: number; // default 8
   prewarm?: boolean;
@@ -107,6 +138,11 @@ export interface PoolOptions extends ConnectOptions {
   dial?: () => Promise<Client>;
 }
 export interface AcquireOptions { signal?: AbortSignal; timeoutMs?: number; tryOnly?: boolean }
+/**
+ * Bounded pool, exclusive checkout. Broken clients are discarded on
+ * release and replaced lazily; the pool never retries an operation.
+ * Prefer do(fn) — it releases even when fn throws.
+ */
 export class Pool {
   constructor(opts?: PoolOptions);
   static create(opts?: PoolOptions): Promise<Pool>;
@@ -119,17 +155,24 @@ export class Pool {
   close(): Promise<void>;
 }
 
+/** One pub/sub delivery on a dedicated connection. */
 export interface PubSubMessage { channel: string; message: string }
 export interface Subscription extends AsyncIterable<PubSubMessage> {
   readonly closed: boolean;
   close(): Promise<void>;
 }
+/**
+ * Subscribe on a dedicated connection (pushes would desync a
+ * request/response client). Deliveries go to onMessage and/or the
+ * async iterator; close() ends both.
+ */
 export function subscribe(
   opts: ConnectOptions | string,
   channel: string,
   onMessage?: (message: string, channel: string) => void,
 ): Promise<Subscription>;
 
+/** Dial one client. Rejects with BeatError; no retry unless connectWithBackoff. */
 export function connect(opts?: ConnectOptions | string): Promise<Client>;
 export function connectWithBackoff(opts?: ConnectOptions | string, backoff?: Backoff): Promise<Client>;
 

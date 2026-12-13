@@ -60,6 +60,7 @@ pub fn nodeCpus(allocator: std.mem.Allocator, node: usize) ![]usize {
     return out.toOwnedSlice(allocator);
 }
 
+/// Allocator bound to one NUMA node (mbind); no-op effect on 1 node.
 pub const NumaAlloc = struct {
     ptr: [*]u8,
     len: usize,

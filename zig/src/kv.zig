@@ -352,6 +352,8 @@ pub const IdemRecord = struct {
     expires_ms: i64,
 };
 
+/// Sharded store. Mutations WAL-log before they are visible and
+/// replicate through the replicate callback (see module doc).
 pub const Store = struct {
     /// One key partition: own mutex, own maps. All operations on a
     /// key take exactly this shard's mutex.

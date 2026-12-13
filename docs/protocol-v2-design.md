@@ -1,5 +1,11 @@
 # BEAT binary protocol v2 — design (approval gate)
 
+> **Status (2026-12-13):** design record. The shipped spec is
+> [protocol-v2.md](protocol-v2.md); shipped SDKs are JS/TS + Python
+> only. Per-language sections naming other SDKs are targets for
+> their return wave (next PHP + Java, then Go + Ruby, then
+> C# + Erlang/Elixir), not shipped clients.
+
 Status: **DESIGN ONLY. No protocol code until Dominic approves this
 document.** Date: 2026-12-13. Baseline: lab `beat-erlang` main
 `94ea651`, v1 spec `docs/protocol.md`, SDK spec `docs/sdk.md`,
