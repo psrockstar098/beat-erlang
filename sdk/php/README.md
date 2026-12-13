@@ -92,3 +92,39 @@ Raw PHP (competent hand-written `stream_socket_client` + prebuilt
 lines + `fwrite`/`fgets`) vs SDK, same server, paired interleaved
 bursts: `php bench/bench.php`. Connection ramp (forked workers,
 raw vs SDK): `php bench/ramp.php`. Results: `bench/RESULTS.md`.
+
+## Protocol v2.2.1 (`Beat\V2`)
+
+Binary framing per the v2.2.1 spec (8-byte header, HELLO negotiation with
+directional limits, BATCH envelope, QUIET, PUSH with per-channel seq/epoch,
+extension TLVs for durability L0–L3 / deadline / idempotency, structured
+errors). Zero dependencies, streams only (no ext-sockets required). The v1
+client above is unchanged; `Beat\V2\connectAuto` falls back to it only with
+`allowV1Fallback: true` (never silently with an auth token).
+
+```php
+require 'src/BeatV2.php';
+use Beat\V2\{Client, Pool, Batch};
+
+$c = Client::connect(['addr' => '127.0.0.1:5555']);
+$c->set('greeting', 'hello');              // binary-safe, up to 1MiB
+$v = $c->get('greeting');                  // 'hello' | null
+$c->set('k', 'v', ['durability' => 3]);    // L3 WAL_FSYNCED ack
+$c->incrBy('visits', 1, ['idempotencyKey' => Beat\V2\idempotencyKey()]);
+$results = $c->batch((new Batch())->get('greeting')->incr('visits'));
+$sub = $c->subscribe('news');
+$msg = $sub->poll(5.0);                    // channel/seq/epoch/message/gap
+$pool = Pool::create(['addr' => '127.0.0.1:5555', 'size' => 8]);
+$pool->runConcurrent([$batchA, $batchB]);  // stream_select fan-out
+```
+
+Errors are `Beat\V2\BeatV2Error`/`ServerErrorV2` with `errorCode`,
+`codeName`, `executionState`, `maybeCommitted`, `retryable`, `details`.
+Mutations are never auto-retried; reconnect redials + HELLO + resubscribes
+only. BATCH is an envelope with one WAL barrier, **not** a transaction.
+AUTH is refused over plaintext unless `allowInsecureAuth` (loopback dev);
+mTLS via `tls: ['ca' => ..., 'cert' => ..., 'key' => ...]`.
+
+Tests: `php test/test-v2.php`. Real server:
+`BEAT_ADDR=127.0.0.1:5555 php test/real-v2.php`. Bench vs raw:
+`php bench/bench-v2.php` (see `bench/RESULTS-v2.md`).
