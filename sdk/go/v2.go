@@ -1941,14 +1941,36 @@ func (c *Client) execEncodedV2(cmds []Cmd, buf []byte, envelope bool, results []
 
 // readBatchReply reassembles BATCH_REPLY slots across MORE frames.
 func (c *Client) readBatchReply(cmds []Cmd, results []Result, arena *valArena, borrowed bool) ([]Result, error) {
-	nonQuiet := c.nonQuiet[:0]
-	for i, cmd := range cmds {
-		results[i] = Result{DurabilityAchieved: -1}
-		if !cmd.opts.Quiet {
-			nonQuiet = append(nonQuiet, i)
+	// Fast path: no quiet cmds -> slot index is the result index,
+	// no index list built. Slot fills overwrite results fully, so
+	// only quiet results need pre-zeroing.
+	anyQuiet := false
+	for _, cmd := range cmds {
+		if cmd.opts.Quiet {
+			anyQuiet = true
+			break
 		}
 	}
-	defer func() { c.nonQuiet = nonQuiet }()
+	var nonQuiet []int
+	nSlots := len(cmds)
+	if anyQuiet {
+		nonQuiet = c.nonQuiet[:0]
+		for i, cmd := range cmds {
+			if cmd.opts.Quiet {
+				results[i] = Result{DurabilityAchieved: -1}
+			} else {
+				nonQuiet = append(nonQuiet, i)
+			}
+		}
+		defer func() { c.nonQuiet = nonQuiet }()
+		nSlots = len(nonQuiet)
+	}
+	slotIndex := func(slot int) int {
+		if anyQuiet {
+			return nonQuiet[slot]
+		}
+		return slot
+	}
 	slot := 0
 	for {
 		f, err := c.readReplyV221()
@@ -1960,8 +1982,8 @@ func (c *Client) readBatchReply(cmds []Cmd, results []Result, arena *valArena, b
 		if f.typ == replyError {
 			// Envelope-level error: whole batch outcome per state.
 			e := decodeErrorFrame(f)
-			for _, i := range nonQuiet {
-				results[i].Err = e
+			for slot := 0; slot < nSlots; slot++ {
+				results[slotIndex(slot)] = Result{DurabilityAchieved: -1, Err: e}
 			}
 			return results, nil
 		}
@@ -1977,13 +1999,13 @@ func (c *Client) readBatchReply(cmds []Cmd, results []Result, arena *valArena, b
 		for len(body) > 0 {
 			// Fast slot scan: simple slot types inline; anything
 			// else falls through to full validation below.
-			if len(body) >= 8 && slot < len(nonQuiet) {
+			if len(body) >= 8 && slot < nSlots {
 				typ, flags := body[0], body[1]
 				bodyLen := int(binary.LittleEndian.Uint32(body[4:8]))
 				if flags&0xEB == 0 && typ <= replyNull &&
 					uint32(bodyLen) <= c.hello.MaxFrameBody && 8+bodyLen <= len(body) {
 					sb := body[8 : 8+bodyLen]
-					i := nonQuiet[slot]
+					i := slotIndex(slot)
 					r := &results[i]
 					*r = Result{DurabilityAchieved: envDur}
 					ok := true
@@ -2052,12 +2074,12 @@ func (c *Client) readBatchReply(cmds []Cmd, results []Result, arena *valArena, b
 				return results, err
 			}
 			body = body[total:]
-			if slot >= len(nonQuiet) {
+			if slot >= nSlots {
 				c.closed = true
 				arena.fixup(results)
 				return results, clientErr(KindProtocol, MaybeCommitted, "too many batch slots", ErrProtocol)
 			}
-			i := nonQuiet[slot]
+			i := slotIndex(slot)
 			slot++
 			if sf.typ == replyValue {
 				results[i] = Result{DurabilityAchieved: envDur, Found: true}
@@ -2087,7 +2109,7 @@ func (c *Client) readBatchReply(cmds []Cmd, results []Result, arena *valArena, b
 		}
 	}
 	arena.fixup(results)
-	if slot != len(nonQuiet) {
+	if slot != nSlots {
 		c.closed = true
 		return results, clientErr(KindProtocol, MaybeCommitted, "batch slot count mismatch", ErrProtocol)
 	}
