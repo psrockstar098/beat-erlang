@@ -1,7 +1,7 @@
 # BEAT Python SDK
 
 Zero-dependency Python ≥ 3.9 client, sync + asyncio, in lockstep with
-[`sdk/go`](../go) and [`sdk/js`](../js) (design:
+[`sdk/js`](../js) (design:
 [`docs/sdk.md`](../../docs/sdk.md), wire protocol:
 [`docs/protocol.md`](../../docs/protocol.md)).
 
