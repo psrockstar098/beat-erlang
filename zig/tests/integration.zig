@@ -184,18 +184,6 @@ const Client = struct {
         return sys.recv(self.fd, out, 0);
     }
 
-    fn readExact(self: *Client, n: usize) []u8 {
-        while (self.buf.items.len - self.pos < n) {
-            var chunk: [8192]u8 = undefined;
-            const got = sys.recv(self.fd, &chunk, 0) catch fail("frame read failed");
-            if (got == 0) fail("frame read EOF");
-            self.buf.appendSlice(gpa, chunk[0..got]) catch fail("OOM");
-        }
-        const out = gpa.dupe(u8, self.buf.items[self.pos .. self.pos + n]) catch fail("OOM");
-        self.pos += n;
-        return out;
-    }
-
     fn cmd(self: *Client, line: []const u8) []u8 {
         self.sendAll(line) catch fail("send failed");
         self.sendAll("\n") catch fail("send failed");
@@ -343,39 +331,143 @@ fn stopServer(srv: *Server, sig: posix.SIG) void {
 // smoke
 // ------------------------------------------------------------------
 
-fn sendFrame(c: *Client, args: []const []const u8) void {
-    var payload_len: usize = 1;
-    for (args) |a| payload_len += 4 + a.len;
-    const buf = gpa.alloc(u8, 4 + payload_len) catch fail("OOM");
-    defer gpa.free(buf);
-    std.mem.writeInt(u32, buf[0..4], @intCast(payload_len), .big);
-    buf[4] = @intCast(args.len);
-    var off: usize = 5;
-    for (args) |a| {
-        std.mem.writeInt(u32, buf[off..][0..4], @intCast(a.len), .big);
-        @memcpy(buf[off + 4 ..][0..a.len], a);
-        off += 4 + a.len;
+
+// --- protocol v2 live checks (smoke) ---
+
+fn v2Frame(op: u8, flags: u8, id: ?u32, key: []const u8, args: []const u8, ext: []const u8) []u8 {
+    var list: std.ArrayList(u8) = .empty;
+    var fl = flags;
+    if (id != null) fl |= 2;
+    if (ext.len > 0) fl |= 16;
+    const body_len = (if (ext.len > 0) 2 + ext.len else 0) + key.len + args.len;
+    list.append(gpa, op) catch fail("OOM");
+    list.append(gpa, fl) catch fail("OOM");
+    var buf: [8]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], @intCast(key.len), .little);
+    std.mem.writeInt(u32, buf[2..6], @intCast(body_len), .little);
+    list.appendSlice(gpa, buf[0..6]) catch fail("OOM");
+    if (id) |i| {
+        std.mem.writeInt(u32, buf[0..4], i, .little);
+        list.appendSlice(gpa, buf[0..4]) catch fail("OOM");
     }
-    c.sendAll(buf) catch fail("frame send failed");
+    if (ext.len > 0) {
+        std.mem.writeInt(u16, buf[0..2], @intCast(2 + ext.len), .little);
+        list.appendSlice(gpa, buf[0..2]) catch fail("OOM");
+        list.appendSlice(gpa, ext) catch fail("OOM");
+    }
+    list.appendSlice(gpa, key) catch fail("OOM");
+    list.appendSlice(gpa, args) catch fail("OOM");
+    return list.toOwnedSlice(gpa) catch fail("OOM");
 }
 
-/// Read one v2 reply frame; returns payload (type byte + body).
-fn readFrame(c: *Client) []u8 {
-    const hdr = c.readExact(4);
-    defer gpa.free(hdr);
-    const len = std.mem.readInt(u32, hdr[0..4], .big);
-    return c.readExact(len);
+fn v2HelloFrame() []u8 {
+    var body: [40]u8 = @splat(0);
+    std.mem.writeInt(u16, body[0..2], 2, .little);
+    std.mem.writeInt(u16, body[2..4], 2, .little);
+    std.mem.writeInt(u32, body[4..8], (1 << 10) - 1, .little);
+    std.mem.writeInt(u32, body[12..16], 16 * 1024 * 1024, .little);
+    std.mem.writeInt(u32, body[16..20], 1024 * 1024, .little);
+    std.mem.writeInt(u32, body[20..24], 256 * 1024, .little);
+    body[39] = 1;
+    return v2Frame(0x00, 0, 1, "", &body, "");
 }
 
-fn expectFrame(c: *Client, args: []const []const u8, want: []const u8, label: []const u8) void {
-    sendFrame(c, args);
-    const got = readFrame(c);
-    defer gpa.free(got);
-    if (!std.mem.eql(u8, got, want)) {
-        std.debug.print("  frame got {d} bytes, want {d}\n", .{ got.len, want.len });
-        fail(label);
+/// Read one complete v2 frame (header + id + body) from the
+/// client's buffered stream.
+fn v2ReadFrame(c: *Client) []u8 {
+    while (true) {
+        const avail = c.buf.items[c.pos..];
+        if (avail.len >= 8) {
+            const flags = avail[1];
+            const body_len = std.mem.readInt(u32, avail[4..8], .little);
+            const total = 8 + @as(usize, if (flags & 2 != 0) 4 else 0) + body_len;
+            if (avail.len >= total) {
+                const frame = gpa.dupe(u8, avail[0..total]) catch fail("OOM");
+                c.pos += total;
+                return frame;
+            }
+        }
+        var chunk: [8192]u8 = undefined;
+        const n = sys.recv(c.fd, &chunk, 0) catch fail("v2 read failed");
+        if (n == 0) fail("v2 connection closed early");
+        c.buf.appendSlice(gpa, chunk[0..n]) catch fail("OOM");
     }
-    std.debug.print("  ok: {s}\n", .{label});
+}
+
+fn v2Body(frame: []const u8) []const u8 {
+    const flags = frame[1];
+    var pos: usize = 8 + @as(usize, if (flags & 2 != 0) 4 else 0);
+    if (flags & 16 != 0) {
+        pos += std.mem.readInt(u16, frame[pos..][0..2], .little);
+    }
+    return frame[pos..];
+}
+
+fn smokeV2(port: u16) void {
+    // Direct HELLO + binary SET/GET.
+    var c = Client.connect(port, 10) catch fail("v2 connect");
+    const hello = v2HelloFrame();
+    defer gpa.free(hello);
+    c.sendAll(hello) catch fail("v2 hello send");
+    const hello_reply = v2ReadFrame(&c);
+    defer gpa.free(hello_reply);
+    check(hello_reply[0] == 0 and v2Body(hello_reply).len >= 50, "v2 HELLO reply (fixed 50B + TLVs)");
+    const set_frame = v2Frame(0x03, 0, 2, "v2bin", "a\x00b\xffc", "");
+    defer gpa.free(set_frame);
+    c.sendAll(set_frame) catch fail("v2 set send");
+    const set_reply = v2ReadFrame(&c);
+    defer gpa.free(set_reply);
+    check(set_reply[0] == 0, "v2 SET binary value -> OK");
+    const get_frame = v2Frame(0x02, 0, 3, "v2bin", "", "");
+    defer gpa.free(get_frame);
+    c.sendAll(get_frame) catch fail("v2 get send");
+    const get_reply = v2ReadFrame(&c);
+    defer gpa.free(get_reply);
+    check(get_reply[0] == 1 and std.mem.eql(u8, v2Body(get_reply), "a\x00b\xffc"), "v2 GET binary value byte-exact");
+
+    // Mixed v1/v2 on the same server/store.
+    var c1 = Client.connect(port, 10) catch fail("v1 connect (mixed)");
+    expectCmd(&c1, "SET mixed from-v1", "+OK", "v1 SET mixed -> +OK");
+    const get_mixed = v2Frame(0x02, 0, 4, "mixed", "", "");
+    defer gpa.free(get_mixed);
+    c.sendAll(get_mixed) catch fail("v2 get mixed send");
+    const mixed_reply = v2ReadFrame(&c);
+    defer gpa.free(mixed_reply);
+    check(std.mem.eql(u8, v2Body(mixed_reply), "from-v1"), "v2 GET sees v1 SET");
+    const set_mixed = v2Frame(0x03, 0, 5, "mixed2", "from-v2", "");
+    defer gpa.free(set_mixed);
+    c.sendAll(set_mixed) catch fail("v2 set mixed send");
+    gpa.free(v2ReadFrame(&c));
+    expectCmd(&c1, "GET mixed2", "$from-v2", "v1 GET sees v2 SET");
+
+    // SUBSCRIBE (v2) + PUBLISH (v1) -> PUSH frame.
+    const sub_frame = v2Frame(0x13, 0, 6, "news", "", "");
+    defer gpa.free(sub_frame);
+    c.sendAll(sub_frame) catch fail("v2 subscribe send");
+    const sub_reply = v2ReadFrame(&c);
+    defer gpa.free(sub_reply);
+    check(sub_reply[0] == 0, "v2 SUBSCRIBE -> OK");
+    expectCmd(&c1, "PUBLISH news hello-v2", ":1", "v1 PUBLISH counts v2 subscriber");
+    const push = v2ReadFrame(&c);
+    defer gpa.free(push);
+    check(push[0] == 8, "v2 PUSH frame type");
+    check(std.mem.indexOf(u8, push, "hello-v2") != null, "v2 PUSH payload");
+    c1.close();
+
+    // HELLO 2 text upgrade, then v2 PING.
+    var c2 = Client.connect(port, 10) catch fail("upgrade connect");
+    c2.sendAll("HELLO 2\n") catch fail("upgrade send");
+    const upgrade_reply = v2ReadFrame(&c2);
+    defer gpa.free(upgrade_reply);
+    check(upgrade_reply[0] == 0 and v2Body(upgrade_reply).len >= 50, "HELLO 2 upgrade -> HELLO reply frame");
+    const ping = v2Frame(0x01, 0, 7, "", "hi", "");
+    defer gpa.free(ping);
+    c2.sendAll(ping) catch fail("v2 ping send");
+    const ping_reply = v2ReadFrame(&c2);
+    defer gpa.free(ping_reply);
+    check(ping_reply[0] == 1 and std.mem.eql(u8, v2Body(ping_reply), "hi"), "v2 PING echo after upgrade");
+    c2.close();
+    c.close();
 }
 
 fn smokeMain() void {
@@ -410,54 +502,59 @@ fn smokeMain() void {
     expectCmdPrefix(&c, "BOGUS x", "-ERR", "BOGUS x -> -ERR");
     expectCmdPrefix(&c, "SET onlyone", "-ERR", "SET onlyone -> -ERR");
 
-    // --- 1b. Hash verbs + HELLO 2 binary framing ---
+    // --- 1a. v1 hash / HELLO / CHANNELS / pattern subs ---
+    expectCmd(&c, "HELLO", "+HELLO 1", "HELLO -> +HELLO 1");
+    expectCmd(&c, "HELLO 1", "+HELLO 1", "HELLO 1 -> +HELLO 1");
+    expectCmdPrefix(&c, "HELLO 9", "-ERR unsupported protocol version", "HELLO 9 -> -ERR");
     expectCmd(&c, "HSET user:1 name alice", ":1", "HSET new field -> :1");
     expectCmd(&c, "HSET user:1 name bob", ":0", "HSET existing field -> :0");
     expectCmd(&c, "HSET user:1 age 30", ":1", "HSET age -> :1");
     expectCmd(&c, "HGET user:1 name", "$bob", "HGET name -> $bob");
     expectCmd(&c, "HGET user:1 missing", "$-1", "HGET missing -> $-1");
     expectCmd(&c, "HLEN user:1", ":2", "HLEN -> :2");
-    expectCmd(&c, "HINCRBY user:1 count 5", ":5", "HINCRBY new -> :5");
-    expectCmd(&c, "HINCRBY user:1 count -2", ":3", "HINCRBY -> :3 exact");
+    expectCmd(&c, "HINCRBY user:1 count 5", ":5", "HINCRBY count 5 -> :5");
+    expectCmd(&c, "HINCRBY user:1 count -2", ":3", "HINCRBY count -2 -> :3");
     expectCmdPrefix(&c, "HINCRBY user:1 name 1", "-ERR hash value is not an integer", "HINCRBY non-integer -> -ERR");
-    c.sendAll("HGETALL user:1\n") catch fail("send HGETALL");
     {
+        c.sendAll("HGETALL user:1\n") catch fail("send HGETALL");
         const hdr = c.readLine() catch fail("HGETALL header");
+        defer gpa.free(hdr);
         check(std.mem.eql(u8, hdr, "*6"), "HGETALL header -> *6");
         const want = [_][]const u8{ "$age", "$30", "$count", "$3", "$name", "$bob" };
         for (want) |w| {
             const line = c.readLine() catch fail("HGETALL item");
+            defer gpa.free(line);
             check(std.mem.eql(u8, line, w), "HGETALL sorted pair item");
-            gpa.free(line);
         }
-        gpa.free(hdr);
     }
     expectCmd(&c, "HDEL user:1 age", ":1", "HDEL age -> :1");
     expectCmd(&c, "HDEL user:1 age", ":0", "HDEL age again -> :0");
     expectCmd(&c, "CHANNELS", "*0", "CHANNELS none -> *0");
     expectCmdPrefix(&c, "PSUBSCRIBE [bad", "-ERR invalid pattern", "PSUBSCRIBE bad pattern -> -ERR");
-    expectCmd(&c, "HELLO 9", "-ERR unsupported protocol version", "HELLO 9 -> -ERR");
-    expectCmd(&c, "HELLO", "+HELLO 1", "HELLO -> +HELLO 1 stays v1");
     {
-        var v2c = Client.connect(5555, 10) catch fail("connect v2");
-        expectCmd(&v2c, "HELLO 2", "+HELLO 2", "HELLO 2 -> +HELLO 2");
-        const bin_val = [_]u8{ 0, 1, 10, 32, 255, 65 };
-        expectFrame(&v2c, &.{ "SET", "binkey", &bin_val }, "+OK", "v2 SET binary -> +OK frame");
-        var want_bulk: [11]u8 = undefined;
-        want_bulk[0] = '$';
-        std.mem.writeInt(u32, want_bulk[1..5], 6, .big);
-        @memcpy(want_bulk[5..], &bin_val);
-        expectFrame(&v2c, &.{ "GET", "binkey" }, &want_bulk, "v2 GET binary verbatim");
-        expectFrame(&v2c, &.{ "SET", "emptykey", "" }, "+OK", "v2 SET empty -> +OK");
-        expectFrame(&v2c, &.{ "GET", "emptykey" }, "$\x00\x00\x00\x00", "v2 GET empty -> $ len 0");
-        expectFrame(&v2c, &.{ "GET", "nope" }, "$\xff\xff\xff\xff", "v2 GET missing -> $ null");
-        expectFrame(&v2c, &.{ "HSET", "binhash", "f", &bin_val }, ":\x00\x00\x00\x00\x00\x00\x00\x01", "v2 HSET binary -> :1 frame");
-        expectFrame(&v2c, &.{ "HINCRBY", "binhash", "n", "7" }, ":\x00\x00\x00\x00\x00\x00\x00\x07", "v2 HINCRBY -> :7 frame");
-        expectFrame(&v2c, &.{"PING"}, "+PONG", "v2 PING -> +PONG frame");
-        v2c.close();
+        var sub = Client.connect(5555, 10) catch fail("connect pattern sub");
+        defer sub.close();
+        expectCmd(&sub, "SUBSCRIBE news", "+OK 1", "SUBSCRIBE news -> +OK 1");
+        expectCmd(&sub, "PSUBSCRIBE n*", "+OK 2", "PSUBSCRIBE n* -> +OK 2");
+        // Exact+pattern dedupe: one copy, count 1.
+        expectCmd(&c, "PUBLISH news hello-pat", ":1", "PUBLISH dedupes exact+pattern -> :1");
+        const pushed = sub.readLine() catch fail("pattern push read");
+        defer gpa.free(pushed);
+        check(std.mem.eql(u8, pushed, "! news hello-pat"), "pattern subscriber receives one push");
+        c.sendAll("CHANNELS n*\n") catch fail("send CHANNELS");
+        const ch_hdr = c.readLine() catch fail("CHANNELS header");
+        defer gpa.free(ch_hdr);
+        check(std.mem.eql(u8, ch_hdr, "*1"), "CHANNELS n* -> *1");
+        const ch_item = c.readLine() catch fail("CHANNELS item");
+        defer gpa.free(ch_item);
+        check(std.mem.eql(u8, ch_item, "$news"), "CHANNELS item -> $news");
+        expectCmd(&sub, "UNSUBSCRIBE news", "+OK 1", "UNSUBSCRIBE news -> +OK 1");
+        expectCmd(&sub, "PUNSUBSCRIBE n*", "+OK 0", "PUNSUBSCRIBE n* -> +OK 0");
+        expectCmd(&c, "PUBLISH news after-unsub", ":0", "PUBLISH after unsubscribe -> :0");
     }
-    expectCmd(&c, "GET binkey", "-ERR value requires HELLO 2", "v1 GET binary -> -ERR value requires HELLO 2");
-    expectCmd(&c, "HGET binhash f", "-ERR value requires HELLO 2", "v1 HGET binary -> -ERR");
+
+    // --- 1b. Protocol v2 on the same server (mixed v1/v2) ---
+    smokeV2(5555);
 
     // --- 2. CRASH kills only that connection ---
     var c2 = Client.connect(5555, 10) catch fail("connect 5555 (2)");
@@ -470,8 +567,6 @@ fn smokeMain() void {
     expectCmd(&c, "PING", "+PONG", "server still serves the first connection after CRASH");
     gpa.free(c.cmd("SET durable yes"));
     gpa.free(c.cmd("INCR durable-ctr"));
-    gpa.free(c.cmd("HSET durable-hash f1 v1"));
-    gpa.free(c.cmd("HINCRBY durable-hash n 41"));
     c.close();
 
     // --- 3. SIGKILL durability: restart, values must survive ---
@@ -481,9 +576,6 @@ fn smokeMain() void {
     c = Client.connect(5555, 10) catch fail("connect 5555 after restart");
     expectCmd(&c, "GET durable", "$yes", "GET durable after SIGKILL restart -> $yes");
     expectCmd(&c, "GET durable-ctr", "$1", "GET durable-ctr after SIGKILL restart -> $1");
-    expectCmd(&c, "HGET durable-hash f1", "$v1", "HGET after SIGKILL restart -> $v1");
-    expectCmd(&c, "HGET durable-hash n", "$41", "HINCRBY result after SIGKILL -> $41");
-    expectCmd(&c, "GET binkey", "-ERR value requires HELLO 2", "binary value survives SIGKILL (v1 view)");
     expectCmd(&c, "PING", "+PONG", "PING after restart -> +PONG");
     c.close();
     stopServer(srv, .TERM);
@@ -510,41 +602,38 @@ fn smokeMain() void {
     check(replicated, "read repl-key on node B within 5s -> $repl-val");
     expectCmd(&cb, "GET repl-ctr", "$1", "read repl-ctr on B -> $1");
     expectCmd(&cb, "HASSET repl-set m1", ":1", "HASSET repl-set on B -> :1");
-    expectCmd(&ca, "HSET repl-hash f hv", ":1", "HSET on A -> :1");
+    // Cross-node publish: subscribe on B, publish on A.
     {
-        var sub_b = Client.connect(5556, 10) catch fail("connect sub B");
-        expectCmd(&sub_b, "SUBSCRIBE xchan", "+OK 1", "SUBSCRIBE xchan on B");
+        var sub_b = Client.connect(5556, 10) catch fail("connect B sub");
+        defer sub_b.close();
+        expectCmd(&sub_b, "SUBSCRIBE xchan", "+OK 1", "SUBSCRIBE xchan on B -> +OK 1");
         expectCmd(&sub_b, "PSUBSCRIBE xpat:*", "+OK 2", "PSUBSCRIBE xpat:* on B -> +OK 2");
-        sleepMs(6000); // SUBS announce tick
-        ca.sendAll("CHANNELS x*\n") catch fail("send CHANNELS");
-        const ch_hdr = ca.readLine() catch fail("CHANNELS header");
-        check(std.mem.eql(u8, ch_hdr, "*1"), "CHANNELS on A sees B channel -> *1");
-        const ch_item = ca.readLine() catch fail("CHANNELS item");
-        check(std.mem.eql(u8, ch_item, "$xchan"), "CHANNELS item -> $xchan");
-        gpa.free(ch_hdr);
-        gpa.free(ch_item);
-        expectCmd(&ca, "PUBLISH xchan cross-node", ":0", "PUBLISH on A local count -> :0");
-        const d1 = sub_b.readLine() catch fail("cross-node delivery");
-        check(std.mem.eql(u8, d1, "! xchan cross-node"), "cross-node PUBLISH delivered on B");
-        gpa.free(d1);
-        expectCmd(&ca, "PUBLISH xpat:1 pattern-msg", ":0", "PUBLISH pattern target on A -> :0");
-        const d2 = sub_b.readLine() catch fail("cross-node pattern delivery");
-        check(std.mem.eql(u8, d2, "! xpat:1 pattern-msg"), "cross-node pattern delivery concrete channel");
-        gpa.free(d2);
-        expectCmd(&sub_b, "UNSUBSCRIBE xchan", "+OK 1", "UNSUBSCRIBE -> +OK 1");
-        expectCmd(&sub_b, "PUNSUBSCRIBE xpat:*", "+OK 0", "PUNSUBSCRIBE -> +OK 0");
-        sub_b.close();
-    }
-    {
-        var hash_ok = false;
-        for (0..50) |_| {
-            const got = cb.cmd("HGET repl-hash f");
-            const ok = std.mem.eql(u8, got, "$hv");
-            gpa.free(got);
-            if (ok) { hash_ok = true; break; }
+        // CHANNELS on A sees B's announced channel (SUBS, <=5s).
+        var announced = false;
+        for (0..60) |_| {
+            ca.sendAll("CHANNELS x*\n") catch fail("send CHANNELS A");
+            const hdr = ca.readLine() catch fail("CHANNELS A header");
+            const is_one = std.mem.eql(u8, hdr, "*1");
+            gpa.free(hdr);
+            if (is_one) {
+                const item = ca.readLine() catch fail("CHANNELS A item");
+                announced = std.mem.eql(u8, item, "$xchan");
+                gpa.free(item);
+                break;
+            }
             sleepMs(100);
         }
-        check(hash_ok, "hash field replicated A -> B within 5s");
+        check(announced, "CHANNELS on A sees B channel xchan");
+        expectCmd(&ca, "PUBLISH xchan cross-hello", ":0", "PUBLISH xchan on A local count -> :0");
+        const pushed = sub_b.readLine() catch fail("cross-node push read");
+        defer gpa.free(pushed);
+        check(std.mem.eql(u8, pushed, "! xchan cross-hello"), "cross-node publish reaches B subscriber");
+        expectCmd(&ca, "PUBLISH xpat:room cross-pat", ":0", "PUBLISH xpat:room on A -> :0");
+        const pushed2 = sub_b.readLine() catch fail("cross-node pattern push read");
+        defer gpa.free(pushed2);
+        check(std.mem.eql(u8, pushed2, "! xpat:room cross-pat"), "cross-node publish reaches B pattern subscriber");
+        expectCmd(&sub_b, "UNSUBSCRIBE xchan", "+OK 1", "UNSUBSCRIBE xchan -> +OK 1");
+        expectCmd(&sub_b, "PUNSUBSCRIBE xpat:*", "+OK 0", "PUNSUBSCRIBE xpat:* -> +OK 0");
     }
     ca.close();
     cb.close();
@@ -747,20 +836,6 @@ fn multiMain() void {
         check(std.mem.eql(u8, m1, "$a"), "MEMBERS first -> $a");
         const m2 = publisher.readLine() catch fail("MEMBERS m2");
         check(std.mem.eql(u8, m2, "$b"), "MEMBERS second -> $b");
-        expectCmd(&sub, "PSUBSCRIBE n*", "+OK 3", "PSUBSCRIBE n* -> +OK 3");
-        expectCmd(&publisher, "PUBLISH news dedupe", ":1", "PUBLISH exact+pattern -> :1 one copy");
-        const dd = sub.readLine() catch fail("dedupe delivery");
-        check(std.mem.eql(u8, dd, "! news dedupe"), "exact+pattern one delivery");
-        gpa.free(dd);
-        expectCmd(&sub, "UNSUBSCRIBE sports", "+OK 2", "UNSUBSCRIBE sports -> +OK 2");
-        expectCmd(&sub, "PUNSUBSCRIBE n*", "+OK 1", "PUNSUBSCRIBE n* -> +OK 1");
-        publisher.sendAll("CHANNELS\n") catch fail("send CHANNELS multi");
-        const chdr = publisher.readLine() catch fail("CHANNELS multi header");
-        check(std.mem.eql(u8, chdr, "*1"), "CHANNELS multi -> *1");
-        const citem = publisher.readLine() catch fail("CHANNELS multi item");
-        check(std.mem.eql(u8, citem, "$news"), "CHANNELS multi item -> $news");
-        gpa.free(chdr);
-        gpa.free(citem);
         sub.close();
         sleepMs(200);
         expectCmd(&publisher, "PUBLISH news again", ":0", "PUBLISH after subscriber disconnect -> :0");

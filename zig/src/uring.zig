@@ -30,6 +30,7 @@ const sys = @import("sys.zig");
 const IoUring = linux.IoUring;
 const kv_mod = @import("kv.zig");
 const simd_mod = @import("simd.zig");
+const protocol_v2 = @import("protocol_v2.zig");
 
 const Store = kv_mod.Store;
 
@@ -49,6 +50,88 @@ const Conn = struct {
     close_after_send: bool = false,
     /// In this batch's pending-send list (dedupe + stale-entry guard).
     in_pending: bool = false,
+    /// Protocol v2 state (null until first v2 byte / HELLO 2).
+    mode: enum { undecided, v1, v2 } = .undecided,
+    v2_conn: ?*protocol_v2.Conn = null,
+    v2_ctx: ?*UringConnCtx = null,
+    gen: u64 = 0,
+};
+
+/// Sink-factory context for one v2 connection on this ring.
+const UringConnCtx = struct {
+    server: *UringServer,
+    fd: sys.fd_t,
+    gen: u64,
+
+    fn createSink(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror!protocol_v2.Sink {
+        const self: *UringConnCtx = @ptrCast(@alignCast(ctx));
+        const sub = try allocator.create(UringSubCtx);
+        sub.* = .{ .server = self.server, .fd = self.fd, .gen = self.gen };
+        return .{
+            .ctx = sub,
+            .deliver_fn = UringSubCtx.deliver,
+            .retain_fn = UringSubCtx.retain,
+            .release_fn = UringSubCtx.release,
+            .deactivate_fn = UringSubCtx.deactivate,
+        };
+    }
+};
+
+const UringSubCtx = struct {
+    server: *UringServer,
+    fd: sys.fd_t,
+    gen: u64,
+    refs: std.atomic.Value(u32) = .init(1),
+    queued_bytes: std.atomic.Value(usize) = .init(0),
+    active: std.atomic.Value(bool) = .init(true),
+
+    fn retain(ctx: *anyopaque) void {
+        const self: *UringSubCtx = @ptrCast(@alignCast(ctx));
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+    fn release(ctx: *anyopaque) void {
+        const self: *UringSubCtx = @ptrCast(@alignCast(ctx));
+        if (self.refs.fetchSub(1, .acq_rel) == 1)
+            self.server.allocator.destroy(self);
+    }
+    fn deactivate(ctx: *anyopaque) void {
+        const self: *UringSubCtx = @ptrCast(@alignCast(ctx));
+        self.active.store(false, .release);
+    }
+    fn deliver(ctx: *anyopaque, frame: []const u8) bool {
+        const self: *UringSubCtx = @ptrCast(@alignCast(ctx));
+        if (!self.active.load(.acquire)) return false;
+        if (self.queued_bytes.load(.monotonic) + frame.len >
+            protocol_v2.push_queue_bytes)
+        {
+            // Slow subscriber: disconnect (spec 8), once.
+            if (self.active.swap(false, .acq_rel)) {
+                const empty = self.server.allocator.alloc(u8, 0) catch return false;
+                retain(self);
+                self.server.enqueuePush(.{
+                    .fd = self.fd,
+                    .gen = self.gen,
+                    .bytes = empty,
+                    .sub = self,
+                    .close_conn = true,
+                });
+            }
+            return false;
+        }
+        const bytes = self.server.allocator.dupe(u8, frame) catch return false;
+        _ = self.queued_bytes.fetchAdd(frame.len, .monotonic);
+        retain(self);
+        self.server.enqueuePush(.{ .fd = self.fd, .gen = self.gen, .bytes = bytes, .sub = self });
+        return true;
+    }
+};
+
+const PushMsg = struct {
+    fd: sys.fd_t,
+    gen: u64,
+    bytes: []u8,
+    sub: *UringSubCtx,
+    close_conn: bool = false,
 };
 
 pub const UringServer = struct {
@@ -62,6 +145,15 @@ pub const UringServer = struct {
     /// batch's single WAL barrier. Retained across batches.
     pending_sends: std.ArrayList(*Conn) = .empty,
     worker_id: u32 = 0,
+    /// v2 push inbox (any thread -> this ring). Drained in
+    /// flushPendingSends so pushes append after queued replies
+    /// and never while a send SQE owns out_buf. A 2 ms timeout
+    /// SQE polls it while v2 connections exist (no eventfd
+    /// poll SQE in this ring yet).
+    push_mutex: sys.Mutex = .{},
+    push_inbox: std.ArrayList(PushMsg) = .empty,
+    v2_conn_count: usize = 0,
+    need_fsync: bool = false,
     timeout_pending: bool = false,
     timeout_ts: linux.kernel_timespec = .{ .sec = 0, .nsec = 2_000_000 },
     crashes: std.atomic.Value(u64) = .init(0),
@@ -113,9 +205,16 @@ pub const UringServer = struct {
     }
 
     pub fn deinit(self: *UringServer) void {
+        for (self.push_inbox.items) |msg| {
+            self.allocator.free(msg.bytes);
+            UringSubCtx.release(msg.sub);
+        }
+        self.push_inbox.deinit(self.allocator);
         var it = self.conns.valueIterator();
         while (it.next()) |conn| {
             sys.close(conn.*.fd);
+            if (conn.*.v2_conn) |v2| v2.deinit();
+            if (conn.*.v2_ctx) |ctx| self.allocator.destroy(ctx);
             conn.*.line_buf.deinit(self.allocator);
             conn.*.out_buf.deinit(self.allocator);
             self.allocator.destroy(conn.*);
@@ -175,6 +274,17 @@ pub const UringServer = struct {
     fn closeConn(self: *UringServer, fd: sys.fd_t) void {
         if (self.conns.fetchRemove(fd)) |kv| {
             const conn = kv.value;
+            if (conn.v2_conn) |v2| {
+                v2.deinit();
+                conn.v2_conn = null;
+                self.v2_conn_count -= 1;
+            }
+            if (conn.v2_ctx) |ctx| {
+                self.allocator.destroy(ctx);
+                conn.v2_ctx = null;
+            }
+            conn.mode = .undecided;
+            conn.gen += 1;
             sys.close(conn.fd);
             conn.fd = -1;
             conn.line_buf.clearRetainingCapacity();
@@ -198,7 +308,8 @@ pub const UringServer = struct {
     }
 
     fn maybeSubmitWalTimeout(self: *UringServer) void {
-        if (self.timeout_pending or !self.store.walHasUnsynced()) return;
+        if (self.timeout_pending) return;
+        if (!self.store.walHasUnsynced() and self.v2_conn_count == 0) return;
         _ = self.ring.timeout(
             userData(.timeout, 0),
             &self.timeout_ts,
@@ -208,12 +319,105 @@ pub const UringServer = struct {
         self.timeout_pending = true;
     }
 
+
+    fn enqueuePush(self: *UringServer, msg: PushMsg) void {
+        self.push_mutex.lock();
+        defer self.push_mutex.unlock();
+        self.push_inbox.append(self.allocator, msg) catch {
+            self.allocator.free(msg.bytes);
+            _ = msg.sub.queued_bytes.fetchSub(msg.bytes.len, .monotonic);
+            UringSubCtx.release(msg.sub);
+        };
+    }
+
+    /// Append queued pushes to connection out buffers (ring
+    /// thread, before the batch barrier/send submission).
+    /// Conns with a send in flight keep their pushes queued:
+    /// appending would dangle the kernel's out_buf pointer.
+    fn drainPushes(self: *UringServer) void {
+        var msgs: std.ArrayList(PushMsg) = .empty;
+        {
+            self.push_mutex.lock();
+            defer self.push_mutex.unlock();
+            if (self.push_inbox.items.len == 0) return;
+            std.mem.swap(std.ArrayList(PushMsg), &msgs, &self.push_inbox);
+        }
+        defer msgs.deinit(self.allocator);
+        var deferred: std.ArrayList(PushMsg) = .empty;
+        defer deferred.deinit(self.allocator);
+        for (msgs.items) |msg| {
+            if (msg.close_conn) {
+                if (self.conns.get(msg.fd)) |conn| {
+                    if (conn.gen == msg.gen) self.closeConn(msg.fd);
+                }
+                self.allocator.free(msg.bytes);
+                _ = msg.sub.queued_bytes.fetchSub(msg.bytes.len, .monotonic);
+                UringSubCtx.release(msg.sub);
+                continue;
+            }
+            const conn = self.conns.get(msg.fd);
+            const deliverable = msg.sub.active.load(.acquire) and
+                conn != null and conn.?.gen == msg.gen;
+            if (deliverable and conn.?.send_pending) {
+                deferred.append(self.allocator, msg) catch {
+                    self.allocator.free(msg.bytes);
+                    _ = msg.sub.queued_bytes.fetchSub(msg.bytes.len, .monotonic);
+                    UringSubCtx.release(msg.sub);
+                };
+                continue;
+            }
+            if (deliverable) {
+                conn.?.out_buf.appendSlice(self.allocator, msg.bytes) catch {
+                    self.closeConn(msg.fd);
+                };
+                if (self.conns.get(msg.fd)) |live| self.queuePendingSend(live);
+            }
+            self.allocator.free(msg.bytes);
+            _ = msg.sub.queued_bytes.fetchSub(msg.bytes.len, .monotonic);
+            UringSubCtx.release(msg.sub);
+        }
+        if (deferred.items.len > 0) {
+            self.push_mutex.lock();
+            defer self.push_mutex.unlock();
+            // Deferred (send in flight) go back ahead of newer
+            // arrivals to preserve per-channel order.
+            var merged: std.ArrayList(PushMsg) = .empty;
+            merged.appendSlice(self.allocator, deferred.items) catch {};
+            merged.appendSlice(self.allocator, self.push_inbox.items) catch {};
+            self.push_inbox.deinit(self.allocator);
+            self.push_inbox = merged;
+        }
+    }
+
+    fn ensureV2(self: *UringServer, conn: *Conn) bool {
+        if (conn.v2_conn != null) return true;
+        const ctx = self.allocator.create(UringConnCtx) catch return false;
+        ctx.* = .{ .server = self, .fd = conn.fd, .gen = conn.gen };
+        conn.v2_ctx = ctx;
+        conn.v2_conn = protocol_v2.Conn.init(
+            self.allocator,
+            protocol_v2.serverFor(self.store),
+            false,
+            .{ .ctx = ctx, .create_fn = UringConnCtx.createSink },
+        ) catch return false;
+        self.v2_conn_count += 1;
+        return true;
+    }
+
     /// Process received bytes: split into lines, execute, queue replies.
     /// At most 32 commands are executed per completion for fairness;
     /// buffered lines continue after the queued replies are sent.
     /// Returns false when the connection must die (CRASH).
     fn onRecvData(self: *UringServer, conn: *Conn, data: []const u8) bool {
         conn.line_buf.appendSlice(self.allocator, data) catch return false;
+        if (conn.mode == .undecided and conn.line_buf.items.len > 0) {
+            const b = conn.line_buf.items[0];
+            conn.mode = if ((b < 0x20 and b != '\r' and b != '\n') or b > 0x7e)
+                .v2
+            else
+                .v1;
+        }
+        if (conn.mode == .v2) return self.onRecvDataV2(conn);
         var commands: usize = 0;
         while (commands < 32) {
             const nl = simd_mod.indexOfNewline(conn.line_buf.items) orelse break;
@@ -224,6 +428,15 @@ pub const UringServer = struct {
                 break;
             }
             const line = conn.line_buf.items[0..nl];
+            if (std.mem.eql(u8, std.mem.trim(u8, line, " \r"), "HELLO 2")) {
+                if (!self.ensureV2(conn)) return false;
+                conn.v2_conn.?.helloTextUpgrade(&conn.out_buf) catch return false;
+                const rest_len = conn.line_buf.items.len - (nl + 1);
+                std.mem.copyForwards(u8, conn.line_buf.items[0..rest_len], conn.line_buf.items[nl + 1 ..]);
+                conn.line_buf.shrinkRetainingCapacity(rest_len);
+                conn.mode = .v2;
+                return self.onRecvDataV2(conn);
+            }
             const result = blk: {
                 break :blk self.store.executeInto(line, &conn.out_buf) catch |err| {
                     if (err == error.ActorCrashed) {
@@ -258,7 +471,38 @@ pub const UringServer = struct {
         return true;
     }
 
+    fn onRecvDataV2(self: *UringServer, conn: *Conn) bool {
+        if (!self.ensureV2(conn)) return false;
+        if (conn.line_buf.items.len > protocol_v2.max_frame_body + 12)
+            return false;
+        const result = conn.v2_conn.?.feedLimited(
+            conn.line_buf.items,
+            &conn.out_buf,
+            sys.milliNow(),
+            32,
+        ) catch return false;
+        if (result.required_durability >= 3) self.need_fsync = true;
+        if (result.consumed > 0) {
+            const rest_len = conn.line_buf.items.len - result.consumed;
+            std.mem.copyForwards(
+                u8,
+                conn.line_buf.items[0..rest_len],
+                conn.line_buf.items[result.consumed..],
+            );
+            conn.line_buf.shrinkRetainingCapacity(rest_len);
+        }
+        if (result.close_after_send) conn.close_after_send = true;
+        return true;
+    }
+
     fn hasBufferedLine(conn: *const Conn) bool {
+        if (conn.mode == .v2) {
+            if (conn.line_buf.items.len < 8) return false;
+            const body_len = std.mem.readInt(u32, conn.line_buf.items[4..8], .little);
+            const has_id = conn.line_buf.items[1] & protocol_v2.flag_has_id != 0;
+            return conn.line_buf.items.len >=
+                8 + @as(usize, if (has_id) 4 else 0) + body_len;
+        }
         return simd_mod.indexOfNewline(conn.line_buf.items) != null;
     }
 
@@ -275,8 +519,14 @@ pub const UringServer = struct {
     /// then queue every send SQE. The next loop iteration's single
     /// submit_and_wait enters the kernel once for all of them.
     fn flushPendingSends(self: *UringServer) void {
+        self.drainPushes();
         if (self.pending_sends.items.len == 0) return;
-        self.store.flushWalForReplies() catch {
+        const flush_result = if (self.need_fsync)
+            self.store.flushAndSyncWal()
+        else
+            self.store.flushWalForReplies();
+        self.need_fsync = false;
+        flush_result catch {
             // Durability barrier failed: no reply may go out.
             for (self.pending_sends.items) |conn| {
                 if (conn.in_pending) self.closeConn(conn.fd);

@@ -24,6 +24,7 @@ pub const dpdk = @import("dpdk.zig");
 pub const ebpf = @import("ebpf.zig");
 pub const gpu = @import("gpu.zig");
 pub const vm = @import("vm.zig");
+pub const protocol_v2 = @import("protocol_v2.zig");
 
 test {
     // Force the test runner to visit every module's tests.
@@ -50,4 +51,5 @@ test {
     _ = ebpf;
     _ = gpu;
     _ = vm;
+    _ = protocol_v2;
 }

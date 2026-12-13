@@ -186,6 +186,9 @@ pub fn build(b: *std.Build) void {
     test_mod.addImport("zwasm", zwasm_mod);
     test_mod.addAnonymousImport("vm_guest_v1", .{ .root_source_file = guest_bins[0] });
     test_mod.addAnonymousImport("vm_guest_v2", .{ .root_source_file = guest_bins[1] });
+    // Golden frame vectors live under tests/ for SDK lanes; the
+    // protocol_v2 conformance test embeds them from there.
+    test_mod.addAnonymousImport("protocol_v2_golden", .{ .root_source_file = b.path("tests/protocol_v2_golden.txt") });
     const unit_tests = b.addTest(.{
         .root_module = test_mod,
     });

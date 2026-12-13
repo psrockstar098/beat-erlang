@@ -3,16 +3,17 @@
 //! Format (all tokens are single, space-free, so the format is line based):
 //!   SNAP1
 //!   SHA256 <hex of the body that follows>
-//!   K <key> <value>            plain KV pair (v1 value)
-//!   KB <key> <b64url|~>        binary/large KV pair (HELLO 2)
-//!   H <key> <field> <value>    hash field (v1 value)
-//!   HB <key> <field> <b64url|~>  hash field, binary value
+//!   K <key> <value>            plain KV pair (value <=4096)
 //!   C <key> <pos>;<neg>        PN-Counter state (each half
 //!                              node:count,...; pre-PN snapshots
 //!                              have no ';' and load pos-only)
 //!   S <key> <member> <tag>     one OR-Set add tag
 //!   R <key> <member> <tag>     one OR-Set remove tombstone
 //!   E <key> <deadline_ms>      wall-clock expiry deadline
+//!   B <hex OPB payload>        protocol v2 binary entry (binary/
+//!                              large key/value/member, hash field,
+//!                              idempotency dedup record); applied
+//!                              via Store.applyPayload on load
 //! Expired keys are skipped on save (deadline in the past):
 //! recovery must not resurrect them. WAL replay after load
 //! still applies the EXPIREAT record either way.
@@ -46,6 +47,13 @@ const Store = kv_mod.Store;
 /// replay alone always reconstructs the state.
 pub const max_snapshot_bytes: usize = 1024 * 1024 * 1024;
 
+fn writeBinLine(allocator: std.mem.Allocator, w: *std.Io.Writer, payload: []u8) !void {
+    defer allocator.free(payload);
+    const hex = try allocator.alloc(u8, payload.len * 2);
+    defer allocator.free(hex);
+    try w.print("B {s}\n", .{simd.hexEncode(payload, hex)});
+}
+
 fn saveShard(shard: *Store.Shard, allocator: std.mem.Allocator, w: *std.Io.Writer) !void {
     const now = sys.wallMilliNow();
     const expired = struct {
@@ -57,46 +65,63 @@ fn saveShard(shard: *Store.Shard, allocator: std.mem.Allocator, w: *std.Io.Write
     var vit = shard.values.iterator();
     while (vit.next()) |e| {
         if (expired(shard, e.key_ptr.slice(), now)) continue;
+        const key = e.key_ptr.slice();
         const value = e.value_ptr.slice();
-        if (kv_mod.v1Representable(value)) {
-            try w.print("K {s} {s}\n", .{ e.key_ptr.slice(), value });
+        if (Store.textSafe(key) and Store.textSafe(value)) {
+            try w.print("K {s} {s}\n", .{ key, value });
         } else {
-            const encoded = try kv_mod.encodeBinaryValue(allocator, value);
-            defer allocator.free(encoded);
-            try w.print("KB {s} {s}\n", .{ e.key_ptr.slice(), encoded });
+            const deadline = Store.shardDeadline(shard, key) orelse 0;
+            try writeBinLine(allocator, w, try Store.binBuildSet(allocator, key, value, deadline));
         }
     }
     var cit = shard.counters.iterator();
     while (cit.next()) |e| {
         if (expired(shard, e.key_ptr.slice(), now)) continue;
-        const text = try e.value_ptr.serialize(allocator);
-        defer allocator.free(text);
-        try w.print("C {s} {s}\n", .{ e.key_ptr.slice(), text });
+        const key = e.key_ptr.slice();
+        if (Store.textSafe(key)) {
+            const text = try e.value_ptr.serialize(allocator);
+            defer allocator.free(text);
+            try w.print("C {s} {s}\n", .{ key, text });
+        } else {
+            // Absolute halves per node (max-merge on load).
+            const halves = [_]?*const @import("crdt.zig").GCounter{
+                &e.value_ptr.pos,
+                if (e.value_ptr.neg) |neg| neg else null,
+            };
+            for (halves) |maybe_half| {
+                const half = maybe_half orelse continue;
+                var idx: usize = 0;
+                while (half.entryAt(idx)) |entry| : (idx += 1) {
+                    const pos = e.value_ptr.pos.getEntry(entry.node);
+                    const neg = if (e.value_ptr.neg) |neg_half|
+                        neg_half.getEntry(entry.node)
+                    else
+                        0;
+                    try writeBinLine(allocator, w, try Store.binBuildIncrAbs(allocator, key, entry.node, pos, neg));
+                }
+            }
+        }
     }
     var sit = shard.sets.iterator();
     while (sit.next()) |e| {
         const key = e.key_ptr.slice();
         if (expired(shard, key, now)) continue;
         for (e.value_ptr.adds.items) |*pair| {
-            try w.print("S {s} {s} {s}\n", .{ key, pair.member.slice(), pair.tag.slice() });
+            if (Store.textSafe(key) and Store.textSafe(pair.member.slice()) and
+                Store.textSafe(pair.tag.slice()))
+            {
+                try w.print("S {s} {s} {s}\n", .{ key, pair.member.slice(), pair.tag.slice() });
+            } else {
+                try writeBinLine(allocator, w, try Store.binBuildAddSet(allocator, key, pair.member.slice(), pair.tag.slice(), -1));
+            }
         }
         for (e.value_ptr.removesItems()) |*pair| {
-            try w.print("R {s} {s} {s}\n", .{ key, pair.member.slice(), pair.tag.slice() });
-        }
-    }
-    var hit = shard.hashes.iterator();
-    while (hit.next()) |e| {
-        const key = e.key_ptr.slice();
-        if (expired(shard, key, now)) continue;
-        var fit = e.value_ptr.*.fields.iterator();
-        while (fit.next()) |f| {
-            const value = f.value_ptr.slice();
-            if (kv_mod.v1Representable(value)) {
-                try w.print("H {s} {s} {s}\n", .{ key, f.key_ptr.slice(), value });
+            if (Store.textSafe(key) and Store.textSafe(pair.member.slice()) and
+                Store.textSafe(pair.tag.slice()))
+            {
+                try w.print("R {s} {s} {s}\n", .{ key, pair.member.slice(), pair.tag.slice() });
             } else {
-                const encoded = try kv_mod.encodeBinaryValue(allocator, value);
-                defer allocator.free(encoded);
-                try w.print("HB {s} {s} {s}\n", .{ key, f.key_ptr.slice(), encoded });
+                try writeBinLine(allocator, w, try Store.binBuildRemSet(allocator, key, pair.member.slice(), pair.tag.slice()));
             }
         }
     }
@@ -105,7 +130,27 @@ fn saveShard(shard: *Store.Shard, allocator: std.mem.Allocator, w: *std.Io.Write
         if (e.value_ptr.* <= now) continue;
         // Orphan deadline (no namespace): nothing to expire.
         if (!Store.shardKeyExists(shard, e.key_ptr.slice())) continue;
-        try w.print("E {s} {d}\n", .{ e.key_ptr.slice(), e.value_ptr.* });
+        const key = e.key_ptr.slice();
+        if (Store.textSafe(key)) {
+            try w.print("E {s} {d}\n", .{ key, e.value_ptr.* });
+        } else {
+            try writeBinLine(allocator, w, try Store.binBuildExpireAt(allocator, key, e.value_ptr.*));
+        }
+    }
+    // Hash namespace (protocol v2): always binary lines.
+    var hit = shard.hashes.iterator();
+    while (hit.next()) |e| {
+        if (expired(shard, e.key_ptr.slice(), now)) continue;
+        var fit = e.value_ptr.map.iterator();
+        while (fit.next()) |field| {
+            try writeBinLine(allocator, w, try Store.binBuildHashSet(allocator, e.key_ptr.slice(), field.key_ptr.*, field.value_ptr.*));
+        }
+    }
+    // Idempotency dedup records (protocol v2), unexpired only.
+    var iit = shard.idem.iterator();
+    while (iit.next()) |e| {
+        if (e.value_ptr.expires_ms <= now) continue;
+        try writeBinLine(allocator, w, try Store.binBuildIdem(allocator, e.key_ptr.*, e.value_ptr.*));
     }
 }
 
@@ -226,23 +271,6 @@ fn loadWithCap(store: *Store, path: []const u8, cap: usize) !usize {
             // buffer held 576B.
             try store.putValueDirect(key, value);
             applied += 1;
-        } else if (std.mem.eql(u8, kind, "KB")) {
-            const encoded = it.next() orelse continue;
-            const value = kv_mod.decodeBinaryValue(allocator, encoded) orelse continue;
-            defer allocator.free(value);
-            try store.putValueDirect(key, value);
-            applied += 1;
-        } else if (std.mem.eql(u8, kind, "H") or std.mem.eql(u8, kind, "HB")) {
-            const field = it.next() orelse continue;
-            const raw = it.next() orelse continue;
-            if (kind.len == 2) {
-                const value = kv_mod.decodeBinaryValue(allocator, raw) orelse continue;
-                defer allocator.free(value);
-                try store.putHashDirect(key, field, value);
-            } else {
-                try store.putHashDirect(key, field, raw);
-            }
-            applied += 1;
         } else if (std.mem.eql(u8, kind, "C")) {
             const text = it.next() orelse continue;
             var counter_src = try @import("crdt.zig").PNCounter.deserialize(allocator, text);
@@ -260,6 +288,15 @@ fn loadWithCap(store: *Store, path: []const u8, cap: usize) !usize {
             } else {
                 try store.addSetDirect(key, member, tag);
             }
+            applied += 1;
+        } else if (std.mem.eql(u8, kind, "B")) {
+            // Hex OPB payload (protocol v2 binary entry).
+            if (key.len % 2 != 0) continue;
+            const payload = allocator.alloc(u8, key.len / 2) catch continue;
+            defer allocator.free(payload);
+            _ = std.fmt.hexToBytes(payload, key) catch continue;
+            if (!Store.validateBinPayload(payload)) continue;
+            store.applyPayload(payload) catch continue;
             applied += 1;
         } else if (std.mem.eql(u8, kind, "E")) {
             const text = it.next() orelse continue;
@@ -421,4 +458,68 @@ test "snapshot: size cap refuses save and rejects load by name" {
     try testing.expect(v == null);
     // Same file under the real cap loads fine.
     try testing.expectEqual(@as(usize, 1), try load(&store2, snap_path));
+}
+
+test "snapshot: binary value, hash and idempotency round-trip" {
+    const testing = std.testing;
+    if (!@import("build_options").have_tls) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const snap_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/snap.txt", .{tmp.sub_path});
+    defer alloc.free(snap_path);
+    {
+        var store = Store.init(alloc, "node-a", null, null);
+        defer store.deinit();
+        _ = try store.applyBin(
+            .{ .set = .{ .key = "bin\x00key", .value = "v\x00\xff\n" } },
+            null,
+        );
+        _ = try store.applyBin(
+            .{ .hset = .{ .key = "h", .field = "f\x00", .value = "hv" } },
+            null,
+        );
+        const idem_key: [16]u8 = @splat(0x11);
+        const fingerprint: [16]u8 = @splat(0x22);
+        const client_id: [16]u8 = @splat(0x33);
+        _ = try store.applyBin(
+            .{ .incrby = .{ .key = "ctr", .delta = 5 } },
+            .{
+                .principal = "auth",
+                .client_id = client_id,
+                .idem_key = idem_key,
+                .fingerprint = fingerprint,
+                .expires_ms = sys.wallMilliNow() + 60_000,
+            },
+        );
+        try save(&store, snap_path);
+    }
+    {
+        var store = Store.init(alloc, "node-a", null, null);
+        defer store.deinit();
+        _ = try load(&store, snap_path);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try testing.expect(try store.appendValueInto("bin\x00key", &out));
+        try testing.expectEqualStrings("v\x00\xff\n", out.items);
+        const hv = try store.hget("h", "f\x00", alloc);
+        defer if (hv) |v| alloc.free(v);
+        try testing.expectEqualStrings("hv", hv.?);
+        // Dedup record restored: same idempotent op replays.
+        const idem_key: [16]u8 = @splat(0x11);
+        const fingerprint: [16]u8 = @splat(0x22);
+        const client_id: [16]u8 = @splat(0x33);
+        const result = try store.applyBin(
+            .{ .incrby = .{ .key = "ctr", .delta = 5 } },
+            .{
+                .principal = "auth",
+                .client_id = client_id,
+                .idem_key = idem_key,
+                .fingerprint = fingerprint,
+                .expires_ms = sys.wallMilliNow() + 60_000,
+            },
+        );
+        try testing.expect(result.deduped);
+        try testing.expectEqual(@as(i64, 5), result.int);
+    }
 }

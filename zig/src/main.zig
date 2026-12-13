@@ -78,6 +78,7 @@ const dpdk_mod = @import("dpdk.zig");
 const ebpf_mod = @import("ebpf.zig");
 const gpu_mod = @import("gpu.zig");
 const vm_mod = @import("vm.zig");
+const protocol_v2 = @import("protocol_v2.zig");
 
 const Store = kv_mod.Store;
 
@@ -117,6 +118,10 @@ const Config = struct {
     /// presence/counter sidecars that prefer RSS/latency
     /// over durability. Gossip replication still works.
     no_wal: bool = false,
+    /// Allow protocol v2 AUTH tokens on plaintext connections.
+    /// Default off (spec: token forbidden on plaintext); the
+    /// token itself comes from BEAT_AUTH_TOKEN, never argv.
+    allow_insecure_auth: bool = false,
 };
 
 pub const max_workers = 16;
@@ -129,6 +134,7 @@ fn usage() void {
         \\               [--workers <n|auto>]  (1 = single-core, 0/auto = CPU count)
         \\               [--vm [--vm-admin] [--vm-actors <n>] [--vm-fuel <n>] [--vm-module <file.wasm>]]
         \\               [--lsm] [--no-wal]  (LSM mirror opt-in; --no-wal = ephemeral, no durability)
+        \\               [--allow-insecure-auth]  (v2 AUTH token from BEAT_AUTH_TOKEN env; plaintext AUTH only with this flag)
         \\
     , .{});
 }
@@ -180,6 +186,8 @@ fn parseArgs(allocator: std.mem.Allocator, args: *std.process.Args.Iterator) !Co
             cfg.lsm = true;
         } else if (std.mem.eql(u8, arg, "--no-wal")) {
             cfg.no_wal = true;
+        } else if (std.mem.eql(u8, arg, "--allow-insecure-auth")) {
+            cfg.allow_insecure_auth = true;
         } else if (std.mem.eql(u8, arg, "--vm")) {
             cfg.vm = true;
         } else if (std.mem.eql(u8, arg, "--vm-admin")) {
@@ -337,6 +345,24 @@ pub fn main(init: std.process.Init) !void {
 
     var store = try Store.initShards(allocator, cfg.node, if (wal) |*w| w else null, lsm_opened, shard_count);
     defer store.deinit();
+
+    // Protocol v2 server config (AUTH). Token from the
+    // environment only — never argv (visible in ps), never
+    // logged. Unset = no AUTH required (existing behavior).
+    {
+        const token: ?[]const u8 = if (std.c.getenv("BEAT_AUTH_TOKEN")) |raw|
+            std.mem.span(raw)
+        else
+            null;
+        _ = try protocol_v2.configure(&store, .{
+            .auth_token = if (token != null and token.?.len > 0) token else null,
+            .allow_insecure_auth = cfg.allow_insecure_auth,
+        });
+        if (token != null and token.?.len > 0)
+            std.debug.print("beat-zig: protocol v2 AUTH required (token from BEAT_AUTH_TOKEN{s})\n", .{
+                if (cfg.allow_insecure_auth) ", plaintext AUTH allowed by --allow-insecure-auth" else "",
+            });
+    }
 
     // Recovery order: snapshot, then LSM warm-up, then WAL replay
     // (WAL is newest, so it wins on conflicts).

@@ -12,6 +12,7 @@ const net = std.Io.net;
 const kv_mod = @import("kv.zig");
 const actor_mod = @import("actor.zig");
 const supervisor_mod = @import("supervisor.zig");
+const protocol_v2 = @import("protocol_v2.zig");
 
 const Store = kv_mod.Store;
 const Actor = actor_mod.Actor;
@@ -26,6 +27,18 @@ pub const ConnCtx = struct {
     writer: net.Stream.Writer,
     read_buf: []u8,
     write_buf: []u8,
+    session: ?*protocol_v2.ThreadedSession = null,
+
+    fn shutdownConn(ctx: *anyopaque) void {
+        const self: *ConnCtx = @ptrCast(@alignCast(ctx));
+        self.stream.shutdown(self.io, .both) catch {};
+    }
+    fn writeAll(ctx: *anyopaque, bytes: []const u8) bool {
+        const self: *ConnCtx = @ptrCast(@alignCast(ctx));
+        self.writer.interface.writeAll(bytes) catch return false;
+        self.writer.interface.flush() catch return false;
+        return true;
+    }
 };
 
 fn connHandler(actor: *Actor, msg: actor_mod.Message) anyerror!void {
@@ -41,46 +54,33 @@ fn connHandler(actor: *Actor, msg: actor_mod.Message) anyerror!void {
 /// propagates `error.ActorCrashed` for CRASH.
 fn connIdle(actor: *Actor) anyerror!void {
     const ctx: *ConnCtx = @ptrCast(@alignCast(actor.handler_ctx));
-    // NOTE: `takeDelimiterExclusive` is NOT used here on purpose: in Zig
-    // 0.17.1 it tosses only the content, leaving the '\n' in the stream,
-    // so the next call returns "" forever (verified live 2026-12-11: the
-    // server answered every command after the first with "-ERR empty
-    // command" in a flood). `takeDelimiterInclusive` consumes the
-    // delimiter correctly; the trailing '\n' (and a '\r' for CRLF
-    // clients) is stripped by hand.
-    const raw = ctx.reader.interface.takeDelimiterInclusive('\n') catch |err| switch (err) {
-        error.EndOfStream => return error.ConnectionClosed,
-        error.StreamTooLong => {
-            // Drain the over-long line, reply with an error, keep going.
-            var drain: [4096]u8 = undefined;
-            _ = ctx.reader.interface.readSliceAll(&drain) catch {};
-            const reply = "-ERR line too long\n";
-            ctx.writer.interface.writeAll(reply) catch return error.ConnectionClosed;
-            ctx.writer.interface.flush() catch return error.ConnectionClosed;
-            return error.ConnectionClosed;
-        },
-        else => return error.ConnectionClosed,
-    };
-    var line = raw[0 .. raw.len - 1]; // strip '\n'
-    if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
-    const reply = ctx.store.execute(line, ctx.allocator) catch |err| {
-        if (err == error.ActorCrashed) return error.ActorCrashed;
-        const err_reply = "-ERR internal error\n";
-        ctx.writer.interface.writeAll(err_reply) catch return error.ConnectionClosed;
-        ctx.writer.interface.flush() catch return error.ConnectionClosed;
-        return;
-    };
-    defer ctx.allocator.free(reply);
-    // QUIT: no reply (spec), just close. execute() returns an
-    // empty reply for it; every other reply is one line.
-    if (reply.len == 0) return error.ConnectionClosed;
-    ctx.writer.interface.writeAll(reply) catch return error.ConnectionClosed;
-    ctx.writer.interface.writeAll("\n") catch return error.ConnectionClosed;
-    ctx.writer.interface.flush() catch return error.ConnectionClosed;
+    if (ctx.session == null) {
+        ctx.session = protocol_v2.ThreadedSession.init(
+            ctx.allocator,
+            ctx.store,
+            false,
+            ctx,
+            ConnCtx.writeAll,
+        ) catch return error.ConnectionClosed;
+        ctx.session.?.close_ctx = ctx;
+        ctx.session.?.close_fn = ConnCtx.shutdownConn;
+    }
+    var chunk: [16384]u8 = undefined;
+    // readVec = one underlying read (readSliceShort would loop
+    // until the chunk fills, stalling small requests).
+    var vec = [_][]u8{&chunk};
+    const n = ctx.reader.interface.readVec(&vec) catch
+        return error.ConnectionClosed;
+    if (n == 0) return error.ConnectionClosed;
+    if (!ctx.session.?.feedBytes(chunk[0..n])) {
+        if (ctx.session.?.crashed) return error.ActorCrashed;
+        return error.ConnectionClosed;
+    }
 }
 
 fn connCleanup(actor: *Actor) void {
     const ctx: *ConnCtx = @ptrCast(@alignCast(actor.handler_ctx));
+    if (ctx.session) |session| session.deinit();
     ctx.stream.close(ctx.io);
     ctx.allocator.free(ctx.read_buf);
     ctx.allocator.free(ctx.write_buf);

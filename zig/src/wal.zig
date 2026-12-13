@@ -14,6 +14,11 @@
 //!   EXPIREAT <key> <deadline_ms> <checksum>    (wall-clock deadline)
 //!   PERSIST <key> <checksum>                   (expiry cleared;
 //!     accepted on replay, current producers clear via SET/DEL)
+//!   B2 <payload_len> <binary payload> <checksum>   (protocol v2
+//!     OPB payload, kv.zig: length-prefixed so keys/values/members
+//!     may contain any bytes incl. spaces and newlines; SETB and
+//!     friends live inside the payload. Checksum covers
+//!     "B2 <payload_len> <binary payload>".)
 //! The record format is unchanged from the single-file WAL; only
 //! the file layout changed (below), so old and new records are
 //! byte-identical and interchangeable.
@@ -263,6 +268,14 @@ const Stripe = struct {
         @memcpy(dest[1..17], &sum);
         dest[17] = '\n';
         self.pending.items.len = start + record_len;
+        self.noteAppendedLocked();
+    }
+
+    /// Buffer one already-framed record (binary B2 form) verbatim.
+    fn appendRaw(self: *Stripe, allocator: std.mem.Allocator, record: []const u8) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.pending.appendSlice(allocator, record);
         self.noteAppendedLocked();
     }
 
@@ -709,6 +722,44 @@ pub const Wal = struct {
         try self.appendAddSetStripe(0, key, member, tag);
     }
 
+    /// Largest binary (OPB) payload a B2 record may carry: a 1 MiB
+    /// value plus key/member/idempotency overhead, with headroom
+    /// for a DELSET tombstone list. Replay rejects larger lengths
+    /// as a corrupt tail instead of allocating for them.
+    pub const max_binary_payload: usize = 32 * 1024 * 1024;
+
+    /// Buffer one binary OPB payload as a length-prefixed B2
+    /// record on `stripe`: `B2 <len> <payload> <checksum>\n`.
+    /// The payload may contain any bytes; replay frames it by
+    /// length, never by scanning for a newline inside it.
+    pub fn appendBinaryStripe(self: *Wal, stripe: usize, payload: []const u8) !void {
+        std.debug.assert(stripe < stripe_count);
+        std.debug.assert(payload.len <= max_binary_payload);
+        var header_buf: [24]u8 = undefined;
+        const header = std.fmt.bufPrint(&header_buf, "B2 {d} ", .{payload.len}) catch unreachable;
+        const record_len = header.len + payload.len + 18; // ' ' + 16 hex + '\n'
+        const record = try self.allocator.alloc(u8, record_len);
+        defer self.allocator.free(record);
+        @memcpy(record[0..header.len], header);
+        @memcpy(record[header.len..][0..payload.len], payload);
+        const sum = checksumHex(record[0 .. header.len + payload.len]);
+        record[header.len + payload.len] = ' ';
+        @memcpy(record[header.len + payload.len + 1 ..][0..16], &sum);
+        record[record_len - 1] = '\n';
+        try self.stripes[stripe].appendRaw(self.allocator, record);
+    }
+
+    /// Records appended but not yet written to the kernel, all
+    /// stripes. Protocol v2 admission control reads this to shed
+    /// writes (OVERLOADED) instead of queueing without bound.
+    pub fn pendingRecords(self: *const Wal) usize {
+        var total: usize = 0;
+        for (&self.stripes) |*stripe| {
+            total += stripe.pending_records.load(.monotonic);
+        }
+        return total;
+    }
+
     /// Durability barrier: write every stripe's buffered
     /// records to the kernel. After this returns, a SIGKILL of
     /// this process cannot lose any record appended before the
@@ -924,70 +975,140 @@ pub const Wal = struct {
         };
         defer file.close();
 
-        const chunk_len = 1024 * 1024;
-        const buf = try allocator.alloc(u8, chunk_len);
-        defer allocator.free(buf);
-        var filled: usize = 0; // valid bytes in buf (partial tail at front)
-        var base_offset: u64 = 0; // file offset of buf[0]
+        // Streaming buffer: text records frame by newline, B2
+        // binary records frame by their length prefix (payload
+        // may contain newlines), so the buffer grows to the
+        // largest single record (capped) and compacts as records
+        // are consumed. Whole-file size is never capped.
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(allocator);
+        var base_offset: u64 = 0; // file offset of buf.items[0]
         var valid_len: u64 = 0; // offset just past the last valid record
         var applied: usize = 0;
         var truncated_tail = false;
         var eof = false;
         var ends_with_newline = true; // empty file needs no repair
+        var chunk: [256 * 1024]u8 = undefined;
 
         while (!truncated_tail) {
-            // Process every complete line currently buffered.
+            // Consume every complete record currently buffered.
             var start: usize = 0;
-            while (std.mem.indexOfScalarPos(u8, buf[0..filled], start, '\n')) |nl| {
-                const line = buf[start..nl];
-                const line_start = start;
-                start = nl + 1;
-                if (line.len == 0) {
+            while (start < buf.items.len) {
+                const rest = buf.items[start..];
+                if (rest.len == 1 and rest[0] == '\n') {
+                    start += 1;
                     valid_len = base_offset + start;
                     continue;
                 }
-                if (!try applyLine(line, apply, ctx)) {
+                if (isBinaryPrefix(rest)) {
+                    // B2 <len> <payload> <checksum16>\n
+                    if (rest.len < 4) {
+                        if (eof) {
+                            truncated_tail = true;
+                            valid_len = base_offset + start;
+                        }
+                        break;
+                    }
+                    const header_end = std.mem.indexOfScalarPos(u8, rest, 3, ' ') orelse {
+                        if (rest.len > 24) {
+                            truncated_tail = true;
+                            valid_len = base_offset + start;
+                        }
+                        break; // need more bytes (or corrupt, above)
+                    };
+                    const payload_len = std.fmt.parseInt(usize, rest[3..header_end], 10) catch {
+                        truncated_tail = true;
+                        valid_len = base_offset + start;
+                        break;
+                    };
+                    if (payload_len > max_binary_payload) {
+                        truncated_tail = true;
+                        valid_len = base_offset + start;
+                        break;
+                    }
+                    const body_end = header_end + 1 + payload_len; // payload end
+                    const record_len = body_end + 18; // ' ' + 16 hex + '\n'
+                    if (rest.len < record_len) {
+                        // Torn exactly at the final newline: the
+                        // record is whole, repair restores '\n'.
+                        if (eof and rest.len == record_len - 1 and
+                            rest[body_end] == ' ' and
+                            std.mem.eql(u8, &checksumHex(rest[0..body_end]), rest[body_end + 1 ..]))
+                        {
+                            try apply(ctx, rest[header_end + 1 .. body_end]);
+                            applied += 1;
+                            start += rest.len;
+                            valid_len = base_offset + start;
+                        } else if (eof) {
+                            truncated_tail = true;
+                            valid_len = base_offset + start;
+                        }
+                        break; // need more bytes
+                    }
+                    if (rest[body_end] != ' ' or rest[record_len - 1] != '\n' or
+                        !std.mem.eql(u8, &checksumHex(rest[0..body_end]), rest[body_end + 1 .. record_len - 1]))
+                    {
+                        truncated_tail = true;
+                        valid_len = base_offset + start;
+                        break;
+                    }
+                    try apply(ctx, rest[header_end + 1 .. body_end]);
+                    applied += 1;
+                    start += record_len;
+                    valid_len = base_offset + start;
+                    continue;
+                }
+                // Text record: one line.
+                const nl = std.mem.indexOfScalar(u8, rest, '\n') orelse {
+                    if (eof) {
+                        // Final line without a trailing newline.
+                        if (rest.len > 0) {
+                            if (try applyLine(rest, apply, ctx)) {
+                                applied += 1;
+                                start += rest.len;
+                                valid_len = base_offset + start;
+                            } else {
+                                truncated_tail = true;
+                                valid_len = base_offset + start;
+                            }
+                        }
+                    } else if (rest.len > 1024 * 1024) {
+                        // 1 MiB with no newline and no B2 header:
+                        // corrupt tail, do not loop or grow.
+                        truncated_tail = true;
+                        valid_len = base_offset + start;
+                    }
+                    break;
+                };
+                if (nl == 0) {
+                    start += 1;
+                    valid_len = base_offset + start;
+                    continue;
+                }
+                if (!try applyLine(rest[0..nl], apply, ctx)) {
                     truncated_tail = true;
-                    valid_len = base_offset + line_start;
+                    valid_len = base_offset + start;
                     break;
                 }
                 applied += 1;
+                start += nl + 1;
                 valid_len = base_offset + start;
             }
             if (truncated_tail) break;
-            // Shift the partial tail to the front.
-            const tail = buf[start..filled];
-            std.mem.copyForwards(u8, buf[0..tail.len], tail);
-            filled = tail.len;
-            base_offset += start;
-            if (eof) {
-                // Final line without a trailing newline: same
-                // treatment as the old whole-file split.
-                if (filled > 0) {
-                    if (try applyLine(buf[0..filled], apply, ctx)) {
-                        applied += 1;
-                        valid_len = base_offset + filled;
-                    } else {
-                        truncated_tail = true;
-                        valid_len = base_offset;
-                    }
-                }
-                break;
+            // Compact the unconsumed tail to the front.
+            if (start > 0) {
+                const tail = buf.items[start..];
+                std.mem.copyForwards(u8, buf.items[0..tail.len], tail);
+                buf.shrinkRetainingCapacity(tail.len);
+                base_offset += start;
             }
-            if (filled == buf.len) {
-                // 1 MiB with no newline: corrupt tail, do not
-                // loop. The corrupt line starts at the buffer
-                // front.
-                truncated_tail = true;
-                valid_len = base_offset;
-                break;
-            }
-            const n = try std.posix.read(file.fd, buf[filled..]);
+            if (eof) break;
+            const n = try std.posix.read(file.fd, &chunk);
             if (n == 0) {
                 eof = true;
             } else {
-                ends_with_newline = buf[filled + n - 1] == '\n';
-                filled += n;
+                ends_with_newline = chunk[n - 1] == '\n';
+                try buf.appendSlice(allocator, chunk[0..n]);
             }
         }
         return .{
@@ -997,6 +1118,17 @@ pub const Wal = struct {
             .ends_with_newline = ends_with_newline,
             .exists = true,
         };
+    }
+
+    /// True when `rest` begins a B2 binary record. A short tail
+    /// that is still a prefix of "B2 " counts, so a record split
+    /// across reads is never misread as a text line; the caller
+    /// waits for more bytes. (A text payload cannot start with
+    /// "B2 " — no text verb matches — so this is unambiguous.)
+    fn isBinaryPrefix(rest: []const u8) bool {
+        const magic = "B2 ";
+        const n = @min(rest.len, magic.len);
+        return std.mem.eql(u8, rest[0..n], magic[0..n]);
     }
 
     /// Verify and apply one line. Returns false on a corrupt line.
@@ -1412,4 +1544,36 @@ test "wal: scalar checksum matches simd.hashBytes, formatI64 round-trips" {
         const hash = @as(u64, shard) << 56;
         try testing.expectEqual(shard >> 6, stripeForHash(hash));
     }
+}
+
+test "wal: binary B2 records replay byte-exact beside text records" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/wal.log", .{tmp.sub_path});
+    defer alloc.free(path);
+
+    const bin1 = "\x01\x00\xff key with spaces\nand\nnewlines\x00\xfe";
+    const big = try alloc.alloc(u8, 300_000);
+    defer alloc.free(big);
+    for (big, 0..) |*b, i| b.* = @truncate(i * 31 + 7);
+    {
+        var wal = try Wal.open(alloc, path);
+        defer wal.close();
+        try wal.appendSetStripe(1, "tk", "tv");
+        try wal.appendBinaryStripe(1, bin1);
+        try wal.appendBinaryStripe(1, big);
+        try wal.appendDelStripe(1, "tk");
+        try wal.flushForReplies();
+        try testing.expectEqual(@as(usize, 0), wal.pendingRecords());
+    }
+    var ctx = SeenCtx{};
+    defer ctx.deinit();
+    const res = try Wal.replay(alloc, path, SeenCtx.apply, &ctx);
+    try testing.expectEqual(@as(usize, 4), res.applied);
+    try testing.expect(!res.truncated_tail);
+    try testing.expectEqualStrings("SET tk tv", ctx.seen.items[0]);
+    try testing.expectEqualSlices(u8, bin1, ctx.seen.items[1]);
+    try testing.expectEqualSlices(u8, big, ctx.seen.items[2]);
+    try testing.expectEqualStrings("DEL tk", ctx.seen.items[3]);
 }

@@ -385,6 +385,33 @@ pub const Mutex = struct {
     }
 };
 
+/// Futex condition variable paired with Mutex (same reason
+/// Mutex exists: no std.Thread.Condition in 0.17). Generation
+/// counter: wait() snapshots it under the mutex, unlocks, and
+/// futex-waits on the snapshot — a signal in between changes
+/// the value and the WAIT returns immediately, so no wakeup
+/// is lost.
+pub const Condition = struct {
+    seq: std.atomic.Value(u32) = .init(0),
+
+    pub fn wait(self: *Condition, mutex: *Mutex) void {
+        const snapshot = self.seq.load(.seq_cst);
+        mutex.unlock();
+        _ = linux.futex_4arg(@ptrCast(&self.seq), .{ .cmd = .WAIT, .private = true }, snapshot, null);
+        mutex.lock();
+    }
+
+    pub fn signal(self: *Condition) void {
+        _ = self.seq.fetchAdd(1, .seq_cst);
+        _ = linux.futex_3arg(@ptrCast(&self.seq), .{ .cmd = .WAKE, .private = true }, 1);
+    }
+
+    pub fn broadcast(self: *Condition) void {
+        _ = self.seq.fetchAdd(1, .seq_cst);
+        _ = linux.futex_3arg(@ptrCast(&self.seq), .{ .cmd = .WAKE, .private = true }, std.math.maxInt(u32));
+    }
+};
+
 /// Read a whole small file (sysfs, /proc) into an owned buffer.
 pub fn readFile(allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) ![]u8 {
     const fd = try posix.openat(posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY }, 0);

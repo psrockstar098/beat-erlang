@@ -296,6 +296,24 @@ pub const Broker = struct {
         return queued;
     }
 
+    /// Channel names with at least one subscriber, duped.
+    /// Caller frees every name and the slice. (Protocol v2
+    /// CHANNELS merges these with v2 subscription channels.)
+    pub fn channelNames(self: *Broker, allocator: std.mem.Allocator) ![][]u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var out: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (out.items) |name| allocator.free(name);
+            out.deinit(allocator);
+        }
+        var it = self.channels.keyIterator();
+        while (it.next()) |key| {
+            try out.append(allocator, try allocator.dupe(u8, key.*));
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
     pub fn subscriberCount(self: *Broker, channel: []const u8) usize {
         self.mutex.lock();
         defer self.mutex.unlock();

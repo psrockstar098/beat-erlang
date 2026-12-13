@@ -16,6 +16,7 @@ const posix = std.posix;
 const sys = @import("sys.zig");
 const build_options = @import("build_options");
 const kv_mod = @import("kv.zig");
+const protocol_v2 = @import("protocol_v2.zig");
 
 pub const available: bool = build_options.have_tls;
 
@@ -181,42 +182,50 @@ pub const TlsServer = struct {
             return;
         }
         setSocketTimeouts(fd, recv_timeout_s);
-        var line_buf: std.ArrayList(u8) = .empty;
-        defer line_buf.deinit(self.allocator);
-        var chunk: [4096]u8 = undefined;
+        // v1 line protocol and v2 binary protocol (incl.
+        // `HELLO 2` upgrade and AUTH over TLS) share the
+        // threaded session; writes loop on partial SSL_write.
+        const WriteCtx = struct {
+            ssl: *c.SSL,
+            fn writeAll(raw_ctx: *anyopaque, bytes: []const u8) bool {
+                const wctx: *@This() = @ptrCast(@alignCast(raw_ctx));
+                var sent: usize = 0;
+                while (sent < bytes.len) {
+                    const n = c.SSL_write(
+                        wctx.ssl,
+                        bytes[sent..].ptr,
+                        @intCast(bytes.len - sent),
+                    );
+                    if (n <= 0) return false;
+                    sent += @intCast(n);
+                }
+                return true;
+            }
+        };
+        var write_ctx = WriteCtx{ .ssl = ssl };
+        const ShutdownCtx = struct {
+            fd: sys.fd_t,
+            fn shutdown(raw_ctx: *anyopaque) void {
+                const sctx: *@This() = @ptrCast(@alignCast(raw_ctx));
+                _ = sys.shutdown(sctx.fd, .rdwr) catch {};
+            }
+        };
+        var shutdown_ctx = ShutdownCtx{ .fd = fd };
+        const session = protocol_v2.ThreadedSession.init(
+            self.allocator,
+            self.store,
+            true,
+            &write_ctx,
+            WriteCtx.writeAll,
+        ) catch return;
+        session.close_ctx = &shutdown_ctx;
+        session.close_fn = ShutdownCtx.shutdown;
+        defer session.deinit();
+        var chunk: [16384]u8 = undefined;
         while (true) {
             const n = c.SSL_read(ssl, &chunk, @intCast(chunk.len));
             if (n <= 0) return;
-            line_buf.appendSlice(self.allocator, chunk[0..@intCast(n)]) catch return;
-            // Overlong line (complete or still growing): close.
-            // Checked against the first line only, so pipelined
-            // batches of short lines are unaffected; the buffer
-            // can overshoot the cap by at most one chunk.
-            if (std.mem.indexOfScalar(u8, line_buf.items, '\n')) |nl| {
-                if (nl > max_line_len) return;
-            } else if (line_buf.items.len > max_line_len) return;
-            while (std.mem.indexOfScalar(u8, line_buf.items, '\n')) |nl| {
-                if (nl > max_line_len) return;
-                const line = line_buf.items[0..nl];
-                const owned = self.allocator.dupe(u8, line) catch return;
-                const rest = line_buf.items[nl + 1 ..];
-                std.mem.copyForwards(u8, line_buf.items[0..rest.len], rest);
-                line_buf.shrinkRetainingCapacity(rest.len);
-
-                const reply = self.store.execute(owned, self.allocator) catch |err| {
-                    self.allocator.free(owned);
-                    if (err == error.ActorCrashed) {
-                        std.debug.print("tls: connection actor crashed; server continues\n", .{});
-                    }
-                    return;
-                };
-                self.allocator.free(owned);
-                defer self.allocator.free(reply);
-                // QUIT: empty reply, close without writing.
-                if (reply.len == 0) return;
-                _ = c.SSL_write(ssl, reply.ptr, @intCast(reply.len));
-                _ = c.SSL_write(ssl, "\n", 1);
-            }
+            if (!session.feedBytes(chunk[0..@intCast(n)])) return;
         }
     }
 };
