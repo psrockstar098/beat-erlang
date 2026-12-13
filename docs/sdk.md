@@ -24,8 +24,9 @@ TCP, line-delimited, one-line replies. Default port 5555.
 | `HASSET <key> <member>` | `:1` / `:0` |
 | `QUIT` | `+OK`, then server closes |
 
-Errors: `-ERR <message>`. Tokens (key/value/member): printable ASCII
-`0x21..0x7e`, no spaces, max 256 bytes. Max line 8192 bytes
+Errors: `-ERR <message>`. Tokens (key/channel/member): printable
+ASCII `0x21..0x7e`, no spaces, max 256 bytes; SET values and
+PUBLISH messages max 4096 bytes. Max line 8192 bytes
 (`-ERR line too long`, connection closed). Counters read via `GET` as
 decimal. No auth in protocol; mTLS is a server option and both SDKs
 support it as clients (see Patterns).
@@ -420,3 +421,39 @@ concurrent clients use `Options{NoFastPath: true}` (netpoller) or
 bound concurrency with the pool — that is exactly the documented
 trade-off. Absolute ops/s are load-depressed; re-measure on a quiet
 box before quoting them.
+
+## C SDK: protocol parity + raw-C benchmark (2026-12-13)
+
+The C SDK now covers the full command set except SUBSCRIBE:
+`incrby/decr/delset/card/members/expire/ttl/publish` join
+ping/get/set/del/incr/addset/hasset, all as pipeline kinds except
+MEMBERS (callback API; multi-line reply). SUBSCRIBE stays out:
+async `! chan msg` deliveries would interleave with replies on a
+blocking client, so it needs a dedicated connection. The 4096-byte
+value cap is honored end to end (the old C client rejected values
+over 256 bytes and failed GETs of larger values);
+`beat_result.value` is 4097 bytes with `value_len`, and `beat_cmd`
+gained a `num` field for INCRBY/DECR/EXPIRE — source-compatible,
+ABI-breaking for prebuilt objects.
+
+Hot path, mirroring the Go fast path: blocking fd +
+`SO_RCVTIMEO`/`SO_SNDTIMEO` for plain TCP (one send + one recv per
+op; TLS keeps nonblocking + poll), prepared-line cache per command
+kind and for the last pipeline, replies parsed in place from a
+1 KiB read buffer (heap spill only for long lines), single-op
+paths parse only the field they return. Per-client footprint
+~3.0 KB/conn measured at 50k held (was ~9 KB with the old inline
+buffer).
+
+Benchmark vs competent raw C (prebuilt lines, buffered reader,
+`-ERR` check only; SDK also validates + parses typed results),
+paired interleaved bursts, three runs: SDK matches raw within
+noise on most of 13 workloads (p50 39–44 µs both sides), wins
+several, loses get-miss and pipeline-10 by small margins in all
+three runs. Ramp 100→50,000 connections, both sides held every
+level; above 3,000 the dev VM's 4096 fd hard cap forces
+multi-process sharding on both sides (SO_REUSEPORT servers), and
+`sdk/c/bench/ci-ramp.sh` runs the true single-server 50k ramp on
+CI. Raw epoll wins ramp ops/s (one outstanding op per connection
+vs the SDK's thread-bounded concurrency); SDK p50/p99 stay far
+lower. Full tables: `sdk/c/bench/RESULTS.md`.

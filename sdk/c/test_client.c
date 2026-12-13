@@ -7,12 +7,21 @@
 static int failures = 0;
 #define CHECK(cond, msg) do { if (!(cond)) { printf("FAIL %s\n", msg); failures++; } } while (0)
 
+static int member_seen = 0;
+static char member_last[257];
+static int member_cb(void *ctx, const char *member) {
+    (void)ctx;
+    member_seen++;
+    snprintf(member_last, sizeof(member_last), "%s", member);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     int port = argc > 1 ? atoi(argv[1]) : 5555;
     beat_client *c = NULL;
     CHECK(beat_connect("127.0.0.1", port, 5000, &c) == BEAT_OK, "connect");
     if (!c) return 1;
-    char buf[257]; int found = -1, existed = -1, present = -1; int64_t total = 0;
+    char buf[4097]; int found = -1, existed = -1, present = -1; int64_t total = 0;
 
     CHECK(beat_ping(c) == BEAT_OK, "ping");
     CHECK(beat_get(c, "sdk-missing", buf, sizeof(buf), &found) == BEAT_OK && found == 0, "get missing");
@@ -33,10 +42,10 @@ int main(int argc, char **argv) {
 
     /* Pipeline: FIFO order + per-command results. */
     beat_cmd cmds[] = {
-        { BEAT_CMD_SET, "sdk-p", "one" },
-        { BEAT_CMD_INCR, "sdk-counter", NULL },
-        { BEAT_CMD_GET, "sdk-p", NULL },
-        { BEAT_CMD_PING, NULL, NULL },
+        beat_cmd_set("sdk-p", "one"),
+        beat_cmd_incr("sdk-counter"),
+        beat_cmd_get("sdk-p"),
+        beat_cmd_ping(),
     };
     beat_result res[4]; size_t done = 0;
     CHECK(beat_pipeline(c, cmds, 4, res, &done) == BEAT_OK && done == 4, "pipeline done");
@@ -48,6 +57,74 @@ int main(int argc, char **argv) {
     beat_cmd cmds2[] = { beat_cmd_set("sdk-p", "three"), beat_cmd_get("sdk-p") };
     CHECK(beat_pipeline(c, cmds2, 2, res, &done) == BEAT_OK && done == 2 &&
           strcmp(res[1].value, "three") == 0, "cmd constructors + results reuse");
+
+
+    /* 4096-byte values (docs/protocol.md): set/get/pipeline round
+     * trip, 4097 rejected locally, small get buffer is PROTOCOL. */
+    {
+        static char big[4097], big2[4098];
+        memset(big, 'v', 4096); big[4096] = '\0';
+        memset(big2, 'v', 4097); big2[4097] = '\0';
+        CHECK(beat_set(c, "sdk-big", big) == BEAT_OK, "set 4096 value");
+        CHECK(beat_get(c, "sdk-big", buf, sizeof(buf), &found) == BEAT_OK &&
+              found == 1 && strcmp(buf, big) == 0, "get 4096 value");
+        char small[64];
+        CHECK(beat_get(c, "sdk-big", small, sizeof(small), &found) ==
+              BEAT_ERR_PROTOCOL, "get small buf protocol");
+        CHECK(beat_ping(c) == BEAT_OK, "connection usable after small buf");
+        CHECK(beat_set(c, "sdk-big", big2) == BEAT_ERR_INVALID_TOKEN,
+              "set 4097 invalid local");
+        beat_cmd bc[] = { beat_cmd_set("sdk-big2", big), beat_cmd_get("sdk-big2") };
+        static beat_result bres[2];
+        CHECK(beat_pipeline(c, bc, 2, bres, &done) == BEAT_OK && done == 2 &&
+              bres[1].value_len == 4096 && strcmp(bres[1].value, big) == 0,
+              "pipeline 4096 value");
+        /* Prepared-line cache must not serve stale args. */
+        CHECK(beat_set(c, "sdk-cache", "first") == BEAT_OK, "cache set 1");
+        CHECK(beat_set(c, "sdk-cache", "second") == BEAT_OK, "cache set 2");
+        CHECK(beat_get(c, "sdk-cache", buf, sizeof(buf), &found) == BEAT_OK &&
+              strcmp(buf, "second") == 0, "cache not stale");
+    }
+
+    /* Protocol parity commands. */
+    {
+        int64_t n = 0, secs = 0;
+        int flag = -1;
+        CHECK(beat_del(c, "sdk-num", &flag) == BEAT_OK, "num reset");
+        CHECK(beat_incrby(c, "sdk-num", 10, &n) == BEAT_OK && n == 10, "incrby");
+        CHECK(beat_incrby(c, "sdk-num", -3, &n) == BEAT_OK && n == 7, "incrby neg");
+        CHECK(beat_decr(c, "sdk-num", 2, &n) == BEAT_OK && n == 5, "decr");
+        CHECK(beat_decr(c, "sdk-num", -1, &n) == BEAT_ERR_INVALID_TOKEN,
+              "decr negative local");
+        CHECK(beat_del(c, "sdk-members", &flag) == BEAT_OK, "members reset");
+        beat_addset(c, "sdk-members", "b");
+        beat_addset(c, "sdk-members", "a");
+        CHECK(beat_card(c, "sdk-members", &n) == BEAT_OK && n == 2, "card");
+        member_seen = 0;
+        CHECK(beat_members(c, "sdk-members", member_cb, NULL, &n) == BEAT_OK &&
+              n == 2 && member_seen == 2 && strcmp(member_last, "b") == 0,
+              "members sorted callback");
+        CHECK(beat_delset(c, "sdk-members", "a", &flag) == BEAT_OK && flag == 1,
+              "delset present");
+        CHECK(beat_delset(c, "sdk-members", "a", &flag) == BEAT_OK && flag == 0,
+              "delset absent");
+        CHECK(beat_expire(c, "sdk-members", 60, &flag) == BEAT_OK && flag == 1,
+              "expire exists");
+        CHECK(beat_ttl(c, "sdk-members", &secs) == BEAT_OK && secs > 0 && secs <= 60,
+              "ttl counting");
+        CHECK(beat_ttl(c, "sdk-no-such-key", &secs) == BEAT_OK && secs == -2,
+              "ttl missing -2");
+        CHECK(beat_expire(c, "sdk-members", -1, &flag) == BEAT_ERR_INVALID_TOKEN,
+              "expire negative local");
+        CHECK(beat_publish(c, "sdk-chan", "hello", &n) == BEAT_OK && n == 0,
+              "publish no subscribers");
+        beat_cmd pc[] = { beat_cmd_incrby("sdk-num", 5), beat_cmd_card("sdk-members"),
+                          beat_cmd_ttl("sdk-members"), beat_cmd_publish("sdk-chan", "x") };
+        static beat_result pres[4];
+        CHECK(beat_pipeline(c, pc, 4, pres, &done) == BEAT_OK && done == 4 &&
+              pres[0].total == 10 && pres[1].total == 1,
+              "pipeline parity commands");
+    }
 
     /* Error taxonomy. */
     CHECK(strcmp(beat_status_str(BEAT_ERR_POOL_EXHAUSTED), "pool_exhausted") == 0,

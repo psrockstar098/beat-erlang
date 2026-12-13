@@ -1,15 +1,19 @@
-/* beat-erlang C client SDK. Protocol + patterns: docs/sdk.md.
- * One connection per client; a client is not thread-safe (one per
- * thread, or check clients out of a beat_pool). No hidden retries:
- * a failed write may or may not have applied. Reconnect is explicit
- * and opt-in (beat_reconnect / beat_connect_retry) and retries only
- * dialing, never an operation.
+/* beat-erlang C client SDK. Protocol + patterns: docs/sdk.md and
+ * docs/protocol.md. One connection per client; a client is not
+ * thread-safe (one per thread, or check clients out of a beat_pool).
+ * No hidden retries: a failed write may or may not have applied.
+ * Reconnect is explicit and opt-in (beat_reconnect /
+ * beat_connect_retry) and retries only dialing, never an operation.
  *
  * Plain TCP build has no dependencies:
  *   cc -O2 your.c beat_client.c
  * mTLS (beat_connect_tls / beat_tls_options) needs OpenSSL:
  *   cc -O2 -DBEAT_WITH_TLS your.c beat_client.c -lssl -lcrypto -lpthread
- * Pooling (beat_pool) needs -lpthread. */
+ * Pooling (beat_pool) needs -lpthread.
+ *
+ * Tokens: keys/channels/members are printable ASCII 0x21..0x7e,
+ * 1..256 bytes; SET values and PUBLISH messages 1..4096 bytes.
+ * The client validates locally and sends nothing on a bad token. */
 #ifndef BEAT_CLIENT_H
 #define BEAT_CLIENT_H
 
@@ -27,7 +31,7 @@ typedef struct beat_pool beat_pool;
  * table). Values are append-only; existing values never change. */
 typedef enum {
     BEAT_OK = 0,
-    BEAT_ERR_INVALID_TOKEN, /* key/value/member not printable ASCII 0x21..0x7e, 1..256 bytes */
+    BEAT_ERR_INVALID_TOKEN, /* key/value/member not printable ASCII, or over its byte cap */
     BEAT_ERR_SERVER,        /* server replied -ERR; see beat_last_error() */
     BEAT_ERR_IO,            /* connect/send/recv failure; connection is dead */
     BEAT_ERR_TIMEOUT,
@@ -98,30 +102,66 @@ void beat_set_timeout(beat_client *c, int timeout_ms);
 
 beat_status beat_ping(beat_client *c);
 /* On BEAT_OK: *found=1 and value copied to buf (NUL-terminated), or
- * *found=0 when missing. buf must hold 257 bytes. */
+ * *found=0 when missing. buf must hold 4097 bytes for a max-size
+ * value; a smaller buf that cannot hold the value returns
+ * BEAT_ERR_PROTOCOL (the reply was consumed; connection stays open). */
 beat_status beat_get(beat_client *c, const char *key, char *buf, size_t buf_len, int *found);
 beat_status beat_set(beat_client *c, const char *key, const char *value);
 beat_status beat_del(beat_client *c, const char *key, int *existed);
 beat_status beat_incr(beat_client *c, const char *key, int64_t *total);
+beat_status beat_incrby(beat_client *c, const char *key, int64_t delta, int64_t *total);
+/* DECR: delta is a non-negative magnitude (0..2^63-1); a negative
+ * delta is rejected locally with BEAT_ERR_INVALID_TOKEN. */
+beat_status beat_decr(beat_client *c, const char *key, int64_t delta, int64_t *total);
 beat_status beat_addset(beat_client *c, const char *key, const char *member);
 beat_status beat_hasset(beat_client *c, const char *key, const char *member, int *present);
+beat_status beat_delset(beat_client *c, const char *key, const char *member, int *removed);
+beat_status beat_card(beat_client *c, const char *key, int64_t *count);
+/* MEMBERS: cb is called once per member (sorted bytewise), with a
+ * NUL-terminated member valid only during the call. *count (may be
+ * NULL) receives the member count. Returning nonzero from cb stops
+ * delivery but the remaining replies are still drained, so the
+ * connection stays in sync; beat_members then returns BEAT_OK. */
+typedef int (*beat_member_cb)(void *ctx, const char *member);
+beat_status beat_members(beat_client *c, const char *key,
+                         beat_member_cb cb, void *ctx, int64_t *count);
+/* EXPIRE: seconds 0..2147483647 (0 deletes immediately). *existed is
+ * 1 iff the key existed. Out-of-range seconds: BEAT_ERR_INVALID_TOKEN. */
+beat_status beat_expire(beat_client *c, const char *key, int64_t seconds, int *existed);
+/* TTL: *seconds is -2 (no key), -1 (no expiry), or seconds remaining. */
+beat_status beat_ttl(beat_client *c, const char *key, int64_t *seconds);
+/* PUBLISH: *queued (may be NULL) is the number of local subscribers
+ * the message was queued to. There is no SUBSCRIBE in this SDK: a
+ * subscribed connection receives async "! chan msg" lines that would
+ * interleave with replies, so subscribing needs a dedicated
+ * connection managed by the caller. */
+beat_status beat_publish(beat_client *c, const char *channel, const char *message,
+                         int64_t *queued);
 
 /* Pipelining: send N commands in one write, read N replies in order.
  * Results storage is caller-owned (the C twin of Go PipelineInto):
  * reuse one beat_result array across batches to avoid allocation.
- * Invalid token anywhere => nothing is sent. */
+ * Invalid token anywhere => nothing is sent. MEMBERS and SUBSCRIBE
+ * are not pipeline commands (multi-line / async replies). */
 typedef enum { BEAT_CMD_PING, BEAT_CMD_GET, BEAT_CMD_SET, BEAT_CMD_DEL,
-               BEAT_CMD_INCR, BEAT_CMD_ADDSET, BEAT_CMD_HASSET } beat_cmd_kind;
+               BEAT_CMD_INCR, BEAT_CMD_ADDSET, BEAT_CMD_HASSET,
+               BEAT_CMD_DELSET, BEAT_CMD_CARD, BEAT_CMD_EXPIRE,
+               BEAT_CMD_TTL, BEAT_CMD_INCRBY, BEAT_CMD_DECR,
+               BEAT_CMD_PUBLISH } beat_cmd_kind;
 typedef struct {
     beat_cmd_kind kind;
-    const char *key;    /* NULL for PING */
-    const char *value;  /* SET value / ADDSET+HASSET member, else NULL */
+    const char *key;    /* key/channel; NULL for PING */
+    const char *value;  /* SET value / ADDSET+HASSET+DELSET member /
+                           PUBLISH message, else NULL */
+    int64_t num;        /* INCRBY/DECR delta, EXPIRE seconds, else 0 */
 } beat_cmd;
 typedef struct {
     beat_status status; /* per-command outcome */
-    int found;          /* GET/DEL/HASSET */
-    int64_t total;      /* INCR */
-    char value[257];    /* GET value when found */
+    int found;          /* GET/DEL/HASSET/DELSET/EXPIRE */
+    int64_t total;      /* INCR/INCRBY/DECR total, CARD count, TTL
+                           seconds, PUBLISH queued count */
+    size_t value_len;   /* GET value length when found */
+    char value[4097];   /* GET value when found, NUL-terminated */
 } beat_result;
 /* Returns BEAT_OK when every reply was read (check per-command status),
  * or an IO/timeout status with results[0..*completed) filled. */
@@ -132,25 +172,46 @@ beat_status beat_pipeline(beat_client *c, const beat_cmd *cmds, size_t n,
  * Batch builder): beat_cmd cmds[] = { beat_cmd_set("k","v"),
  * beat_cmd_get("k") }; */
 static inline beat_cmd beat_cmd_ping(void) {
-    beat_cmd c = { BEAT_CMD_PING, NULL, NULL }; return c;
+    beat_cmd c = { BEAT_CMD_PING, NULL, NULL, 0 }; return c;
 }
 static inline beat_cmd beat_cmd_get(const char *key) {
-    beat_cmd c = { BEAT_CMD_GET, key, NULL }; return c;
+    beat_cmd c = { BEAT_CMD_GET, key, NULL, 0 }; return c;
 }
 static inline beat_cmd beat_cmd_set(const char *key, const char *value) {
-    beat_cmd c = { BEAT_CMD_SET, key, value }; return c;
+    beat_cmd c = { BEAT_CMD_SET, key, value, 0 }; return c;
 }
 static inline beat_cmd beat_cmd_del(const char *key) {
-    beat_cmd c = { BEAT_CMD_DEL, key, NULL }; return c;
+    beat_cmd c = { BEAT_CMD_DEL, key, NULL, 0 }; return c;
 }
 static inline beat_cmd beat_cmd_incr(const char *key) {
-    beat_cmd c = { BEAT_CMD_INCR, key, NULL }; return c;
+    beat_cmd c = { BEAT_CMD_INCR, key, NULL, 0 }; return c;
+}
+static inline beat_cmd beat_cmd_incrby(const char *key, int64_t delta) {
+    beat_cmd c = { BEAT_CMD_INCRBY, key, NULL, delta }; return c;
+}
+static inline beat_cmd beat_cmd_decr(const char *key, int64_t delta) {
+    beat_cmd c = { BEAT_CMD_DECR, key, NULL, delta }; return c;
 }
 static inline beat_cmd beat_cmd_addset(const char *key, const char *member) {
-    beat_cmd c = { BEAT_CMD_ADDSET, key, member }; return c;
+    beat_cmd c = { BEAT_CMD_ADDSET, key, member, 0 }; return c;
 }
 static inline beat_cmd beat_cmd_hasset(const char *key, const char *member) {
-    beat_cmd c = { BEAT_CMD_HASSET, key, member }; return c;
+    beat_cmd c = { BEAT_CMD_HASSET, key, member, 0 }; return c;
+}
+static inline beat_cmd beat_cmd_delset(const char *key, const char *member) {
+    beat_cmd c = { BEAT_CMD_DELSET, key, member, 0 }; return c;
+}
+static inline beat_cmd beat_cmd_card(const char *key) {
+    beat_cmd c = { BEAT_CMD_CARD, key, NULL, 0 }; return c;
+}
+static inline beat_cmd beat_cmd_expire(const char *key, int64_t seconds) {
+    beat_cmd c = { BEAT_CMD_EXPIRE, key, NULL, seconds }; return c;
+}
+static inline beat_cmd beat_cmd_ttl(const char *key) {
+    beat_cmd c = { BEAT_CMD_TTL, key, NULL, 0 }; return c;
+}
+static inline beat_cmd beat_cmd_publish(const char *channel, const char *message) {
+    beat_cmd c = { BEAT_CMD_PUBLISH, channel, message, 0 }; return c;
 }
 
 /* Connection pool: bounded, thread-safe checkout for concurrent

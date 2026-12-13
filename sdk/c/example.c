@@ -15,7 +15,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     beat_set(c, "greeting", "hello");
-    char buf[257]; int found = 0;
+    char buf[4097]; int found = 0;
     beat_get(c, "greeting", buf, sizeof(buf), &found);
     printf("greeting = %s\n", found ? buf : "(missing)");
 
