@@ -581,16 +581,21 @@ pub fn main(init: std.process.Init) !void {
                     c.awaiting = 1;
                     hello_mode = "text HELLO 2";
                     trySend(ep, c);
-                } else if (cfg.workload == .pubsub and !c.is_pub) {
+                } else {
+                    // v1: held means accepted, not just handshake in
+                    // the listen backlog (backlog conns hold no server
+                    // fd and inflated held past the 4096 fd cap).
+                    // Require a PONG (or SUBSCRIBE ack) first.
                     c.state = .subscribing;
                     c.out.clearRetainingCapacity();
-                    c.out.appendSlice(alloc, "SUBSCRIBE benchchan\n") catch {};
+                    if (cfg.workload == .pubsub and !c.is_pub) {
+                        c.out.appendSlice(alloc, "SUBSCRIBE benchchan\n") catch {};
+                    } else {
+                        c.out.appendSlice(alloc, "PING\n") catch {};
+                    }
                     c.out_sent = 0;
                     c.awaiting = 1;
                     trySend(ep, c);
-                } else {
-                    c.state = .active;
-                    ready += 1;
                 }
                 continue;
             }

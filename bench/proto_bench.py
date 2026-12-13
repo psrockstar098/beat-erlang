@@ -38,8 +38,16 @@ ROOT = os.path.dirname(HERE)
 WORKER = os.path.join(HERE, "proto-worker")
 WORKER_SRC = os.path.join(HERE, "proto_worker.zig")
 
-SUDO_OK = subprocess.run(["sudo", "-n", "true"],
-                         capture_output=True).returncode == 0
+def _prlimit_works():
+    # sudo existing is not enough: on the dev VM prlimit raise is
+    # EPERM despite root (no-new-privs), hard cap stays 4096.
+    r = subprocess.run(["sudo", "-n", "prlimit", "--nofile=262144:262144",
+                        "bash", "-c", "ulimit -n"],
+                       capture_output=True, text=True)
+    return r.returncode == 0 and r.stdout.strip() == "262144"
+
+
+SUDO_OK = _prlimit_works()
 FD_LIMIT = 262144 if SUDO_OK else None
 
 
@@ -79,8 +87,15 @@ def proc_stat(pid):
 
 class Server:
     def __init__(self, bin_path, port, workers="auto"):
+        self.bin_path = bin_path
+        self.workers_arg = workers
+        self.restarts = getattr(self, "restarts", 0)
         self.port = port
-        self.data_dir = tempfile.mkdtemp(prefix="beat-proto-bench-")
+        # Not /tmp: 512MB tmpfs fills with WAL and kills the server
+        # (NoSpaceLeft) mid-matrix; workspace disk has room.
+        base = os.path.join(HERE, "results")
+        os.makedirs(base, exist_ok=True)
+        self.data_dir = tempfile.mkdtemp(prefix=".proto-data-", dir=base)
         cmd = wrap([bin_path, "--port", str(port),
                     "--data-dir", self.data_dir, "--workers", workers])
         self.log = open(os.path.join(self.data_dir, "server.log"), "wb")
@@ -92,13 +107,19 @@ class Server:
         self._thread = threading.Thread(target=self._sample, daemon=True)
 
     def find_pid(self, bin_path):
-        # prlimit/sudo wrap: find the real server pid by cmdline.
+        # prlimit/sudo wrap: find real server pid by our data-dir
+        # in cmdline (other beat-zig processes may exist on the box).
         for _ in range(50):
-            out = subprocess.run(["pgrep", "-f", os.path.basename(bin_path)],
-                                 capture_output=True, text=True).stdout.split()
-            pids = [int(p) for p in out if int(p) != os.getpid()]
-            if pids:
-                return max(pids)
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/cmdline", "rb") as f:
+                        cmd = f.read().decode(errors="replace")
+                except OSError:
+                    continue
+                if self.data_dir in cmd and "beat-zig" in cmd:
+                    return int(pid)
             time.sleep(0.1)
         return self.proc.pid
 
@@ -127,6 +148,16 @@ class Server:
                 "server_peak_rss_mb": round(self.peak_rss_mb, 1),
                 "server_rss_mb": round(rss, 1) if rss else None}
 
+    def alive(self):
+        return self.proc.poll() is None
+
+    def log_tail(self, n=2000):
+        try:
+            with open(os.path.join(self.data_dir, "server.log"), "rb") as f:
+                return f.read()[-n:].decode(errors="replace")
+        except OSError:
+            return ""
+
     def wait_ready(self, timeout=15):
         end = time.time() + timeout
         while time.time() < end:
@@ -141,17 +172,14 @@ class Server:
 
     def stop(self):
         self._stop.set()
-        subprocess.run(["sudo", "-n", "pkill", "-9", "-f", "beat-zig"],
+        subprocess.run(["kill", "-9", str(self.pid)], capture_output=True)
+        subprocess.run(["sudo", "-n", "kill", "-9", str(self.pid)],
                        capture_output=True)
         try:
             self.proc.wait(timeout=5)
         except Exception:
             self.proc.kill()
-        if SUDO_OK:
-            subprocess.run(["sudo", "-n", "rm", "-rf", self.data_dir],
-                           capture_output=True)
-        else:
-            shutil.rmtree(self.data_dir, ignore_errors=True)
+        shutil.rmtree(self.data_dir, ignore_errors=True)
 
 
 def probe(port):
@@ -203,13 +231,20 @@ def run_cell(port, server, proto, workload, conns, pipeline=1,
     global cell_counter
     cell_counter += 1
     if workers is None:
-        workers = max(1, min(8, math.ceil(conns / 4000)))
+        workers = max(1, min(16, math.ceil(conns / 4000)))
     if workload == "seq":
         workers, conns = 1, 1
     per = [conns // workers + (1 if i < conns % workers else 0)
            for i in range(workers)]
-    src_base = 1 + (cell_counter * 24) % 180
+    src_base = 1 + (cell_counter * 53) % 150
     procs = []
+    if server and not server.alive():
+        print(f"SERVER DIED before {proto} {workload}; log tail:\n"
+              f"{server.log_tail()}\nrestarting fresh server", flush=True)
+        server.stop()
+        server.__init__(server.bin_path, server.port, server.workers_arg)
+        server.wait_ready()
+        server.restarts = getattr(server, "restarts", 0) + 1
     if server:
         server.start_sampling()
     t0 = time.time()
@@ -224,9 +259,10 @@ def run_cell(port, server, proto, workload, conns, pipeline=1,
                     "--value-size", str(value_size),
                     "--keyspace", str(keyspace),
                     "--port", str(port),
-                    "--src-base", str(src_base + w * 3),
+                    "--src-base", str(src_base + w * 2),
                     "--pubs", str(max(1, pubs // workers)),
-                    "--seed", str(w + 1)])
+                    "--seed", str(w + 1),
+                    "--connect-timeout-ms", str(25000 if conns <= 10000 else 180000)])
         procs.append(subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                       stderr=subprocess.PIPE, text=True))
     results = []
@@ -330,7 +366,7 @@ def fmt_cell(c):
             f"p99 {c['p99_us']}us, p99.9 {c['p999_us']}us, max {c['max_us']}us, "
             f"held {c['held']}/{c['conns_target']}, errors {c['errors']}, "
             f"connect errors {c['connect_errors']}, "
-            f"server CPU {c.get('server_cpu_pct_one_core')}% of one core, "
+            f"server CPU {round(c['server_cpu_pct_one_core']) if c.get('server_cpu_pct_one_core') is not None else None}% of one core, "
             f"client CPU {c['client_cpu_pct_one_core']}% of one core, "
             f"server peak RSS {c.get('server_peak_rss_mb')} MB"
             + (f", push {c['push_per_s']:,}/s" if c["push_per_s"] else ""))
@@ -347,7 +383,7 @@ def main():
     ap.add_argument("--protos", default="v1,v2,raw1,raw2")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--duration-ms", type=int, default=3000)
-    ap.add_argument("--levels", default="1000,5000,10000,20000,30000,50000")
+    ap.add_argument("--levels", default="50000,100000,150000,200000")
     ap.add_argument("--ramp-duration-ms", type=int, default=3000)
     ap.add_argument("--idle-ms", type=int, default=2000)
     ap.add_argument("--out", default="")

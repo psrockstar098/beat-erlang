@@ -138,7 +138,7 @@ if [[ "$MAIN_RC" == "124" || "$MAIN_RC" == "137" ]]; then
   exit 0
 fi
 
-# Protocol bench (v1 line vs v2 binary vs raw, matrix + 1k..50k
+# Protocol bench (v1 line vs v2 binary vs raw, matrix + 50k..200k
 # idle+active ramp) on the same server build this job just built.
 # The workflow file cannot be edited (gh token lacks workflow
 # scope), so it rides this script like the ramp substitution
@@ -152,9 +152,9 @@ PROTO_ELAPSED=$((SECONDS-START))
 if [[ "$PROTO_ELAPSED" -lt 1300 ]]; then
   echo "== protocol bench v1/v2/raw (elapsed ${PROTO_ELAPSED}s) ==" >&2
   cleanup_orphans
-  timeout --signal=TERM --kill-after=30 700 \
+  timeout --signal=TERM --kill-after=30 900 \
     python3 "$HERE/proto_bench.py" all --reps 1 --duration-ms 2000 \
-      --levels 1000,5000,10000,20000,30000,50000 \
+      --levels 50000,100000,150000,200000 \
       --ramp-duration-ms 3000 --idle-ms 2000 \
       --zig "$(command -v zig)" \
       --out "$HERE/results/proto-ci.json" \
