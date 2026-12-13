@@ -165,17 +165,25 @@ fast_borrow(Pool) ->
 
 direct_wait(Pid, Fast) ->
     Ref = make_ref(),
-    Mon = erlang:monitor(process, Pid),
+    %% Pool monitor cached in the pdict: monitor/demonitor per
+    %% contended op measurably costs; one monitor per borrower
+    %% process per pool is enough to fail fast on pool death.
+    Mon = case get({beat_v2_pool_mon, Pid}) of
+              undefined ->
+                  M = erlang:monitor(process, Pid),
+                  put({beat_v2_pool_mon, Pid}, M),
+                  M;
+              M -> M
+          end,
     Pid ! {direct_take, self(), Ref},
     receive
         {Ref, {ok, Client, Detached}} ->
-            erlang:demonitor(Mon, [flush]),
             beat_v2:attach(Client, Detached),
             {ok, Client, Fast};
         {Ref, {error, _} = Err} ->
-            erlang:demonitor(Mon, [flush]),
             Err;
         {'DOWN', Mon, process, Pid, _} ->
+            erase({beat_v2_pool_mon, Pid}),
             {error, {io, closed}}
     end.
 
