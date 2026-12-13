@@ -31,6 +31,9 @@
 %%                                         legacy G-Counter maps
 %%                                         normalise on read)
 %%   {orset, Key}   -> {Adds, Removes}    (ADDSET, beat_crdt)
+%%   {hash, Key}    -> #{Field => Value}  (HSET family; values
+%%                                         may be binary/large
+%%                                         via HELLO 2)
 %% Expiry deadlines live in a second table (beat_kv_expires):
 %%   Key -> DeadlineMs (wall clock, so WAL/snapshot deadlines
 %%   stay meaningful across restarts). Expiration is lazy: an
@@ -48,6 +51,9 @@
 %%   {addset, Key, Member, Tag}
 %%   {orset, Key, MergedAdds, MergedRemoves} (DELSET + remote merge)
 %%   {expire, Key, DeadlineMs}
+%%   {hset, Key, Field, Value}            (absolute field value;
+%%                                         HINCRBY logs its result)
+%%   {hdel, Key, Field}
 -module(beat_kv).
 -behaviour(gen_server).
 -compile({no_auto_import, [get/1]}).
@@ -55,8 +61,10 @@
 -export([start_link/1, get/1, set/2, del/1, incr/1, incrby/2, decr/2,
          addset/2, hasset/2, delset/2, card/1, members/1,
          expire/2, ttl/1,
+         hset/3, hget/2, hdel/2, hgetall/1, hlen/1, hincrby/3,
          apply_remote/1, snapshot/0, dump/0, get_node_id/0, node_id/1,
-         valid_op/1, valid_token/1, valid_value/1, valid_node_id/1]).
+         valid_op/1, valid_token/1, valid_value/1, valid_node_id/1,
+         valid_binary_value/1, v1_representable/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -define(TABLE, beat_kv_store).
@@ -64,6 +72,8 @@
 %% SET values / PUBLISH messages: printable ASCII, 1-4096 bytes
 %% (keys/channels/members stay 1-256). See docs/protocol.md.
 -define(MAX_VALUE_BYTES, 4096).
+%% HELLO 2 values/messages: arbitrary bytes, 0..1 MiB.
+-define(MAX_BINARY_VALUE_BYTES, 1048576).
 -define(SNAPSHOT_INTERVAL_MS, 60000).
 -define(DEFAULT_SHARDS, 32).
 
@@ -138,7 +148,43 @@ expired(Key) ->
 
 exists_any(Key) ->
     lists:any(fun(Type) -> ets:member(?TABLE, {Type, Key}) end,
-              [kv, counter, orset]).
+              [kv, counter, orset, hash]).
+
+%% Hash reads: direct ETS like GET. hgetall returns flat
+%% [{Field, Value}] sorted by field; hlen 0 when absent.
+hget(Key, Field) ->
+    case expired(Key) of
+        true -> not_found;
+        false ->
+            case ets:lookup(?TABLE, {hash, Key}) of
+                [{_, Map}] ->
+                    case maps:find(Field, Map) of
+                        {ok, Value} -> {ok, Value};
+                        error -> not_found
+                    end;
+                [] -> not_found
+            end
+    end.
+
+hgetall(Key) ->
+    case expired(Key) of
+        true -> [];
+        false ->
+            case ets:lookup(?TABLE, {hash, Key}) of
+                [{_, Map}] -> lists:sort(maps:to_list(Map));
+                [] -> []
+            end
+    end.
+
+hlen(Key) ->
+    case expired(Key) of
+        true -> 0;
+        false ->
+            case ets:lookup(?TABLE, {hash, Key}) of
+                [{_, Map}] -> map_size(Map);
+                [] -> 0
+            end
+    end.
 
 %% Mutations: routed to the key's writer shard. Infinity timeout:
 %% queueing is the backpressure (bounded by in-flight commands),
@@ -158,6 +204,14 @@ delset(Key, Member) -> shard_call(Key, {delset, Key, Member}).
 %% 1 if the key exists and the deadline was set (0 seconds =
 %% delete immediately), else 0.
 expire(Key, Seconds) -> shard_call(Key, {expire, Key, Seconds}).
+%% 1 if the field is new, 0 if it existed.
+hset(Key, Field, Value) -> shard_call(Key, {hset, Key, Field, Value}).
+%% 1 if the field was present and removed, else 0.
+hdel(Key, Field) -> shard_call(Key, {hdel, Key, Field}).
+%% Exact new value; {error, not_integer | overflow} changes
+%% nothing.
+hincrby(Key, Field, Delta) ->
+    shard_call(Key, {hincrby, Key, Field, Delta}).
 
 %% Apply an op received from a peer: WAL-log it, but do NOT
 %% re-broadcast (gossip is a full mesh from the origin).
@@ -187,7 +241,12 @@ apply_remote(Op) ->
 -define(MAX_ORSET_TAGS, 16384).
 
 valid_op({set, Key, Value}) ->
-    valid_token(Key) andalso valid_value(Value);
+    valid_token(Key) andalso valid_binary_value(Value);
+valid_op({hset, Key, Field, Value}) ->
+    valid_token(Key) andalso valid_token(Field)
+        andalso valid_binary_value(Value);
+valid_op({hdel, Key, Field}) ->
+    valid_token(Key) andalso valid_token(Field);
 valid_op({del, Key}) ->
     valid_token(Key);
 valid_op({counter, Key, Map}) ->
@@ -214,6 +273,16 @@ valid_value(V) when is_binary(V), byte_size(V) >= 1,
     valid_bytes(V);
 valid_value(_V) ->
     false.
+
+%% HELLO 2 value: arbitrary bytes, 0..1 MiB (empty legal).
+valid_binary_value(V) when is_binary(V),
+                           byte_size(V) =< ?MAX_BINARY_VALUE_BYTES ->
+    true;
+valid_binary_value(_V) ->
+    false.
+
+%% Can a v1 line carry this value? (printable, 1-4096)
+v1_representable(V) -> valid_value(V).
 
 %% Node ids are "node-<hex>" locally; accept any printable token.
 valid_node_id(Id) -> valid_token(Id).
@@ -379,30 +448,35 @@ do_snapshot(S) ->
         %% One pass over ETS, not three tab2list scans. Expired
         %% keys are dropped here (lazy expiration's cleanup point:
         %% the WAL rotation below then forgets them for good).
-        {Kv, Counters, OrSets} =
-            ets:foldl(fun({{kv, K}, V}, {A, B, C}) ->
+        {Kv, Counters, OrSets, Hashes} =
+            ets:foldl(fun({{kv, K}, V}, {A, B, C, D}) ->
                               case expired(K) of
-                                  true -> {A, B, C};
-                                  false -> {[{K, V} | A], B, C}
+                                  true -> {A, B, C, D};
+                                  false -> {[{K, V} | A], B, C, D}
                               end;
-                         ({{counter, K}, M}, {A, B, C}) ->
+                         ({{counter, K}, M}, {A, B, C, D}) ->
                               case expired(K) of
-                                  true -> {A, B, C};
-                                  false -> {A, [{K, M} | B], C}
+                                  true -> {A, B, C, D};
+                                  false -> {A, [{K, M} | B], C, D}
                               end;
-                         ({{orset, K}, St}, {A, B, C}) ->
+                         ({{orset, K}, St}, {A, B, C, D}) ->
                               case expired(K) of
-                                  true -> {A, B, C};
-                                  false -> {A, B, [{K, St} | C]}
+                                  true -> {A, B, C, D};
+                                  false -> {A, B, [{K, St} | C], D}
+                              end;
+                         ({{hash, K}, M}, {A, B, C, D}) ->
+                              case expired(K) of
+                                  true -> {A, B, C, D};
+                                  false -> {A, B, C, [{K, M} | D]}
                               end
-                      end, {[], [], []}, ?TABLE),
+                      end, {[], [], [], []}, ?TABLE),
         Now = erlang:system_time(millisecond),
         Expires = ets:foldl(fun({K, D}, Acc) when D > Now ->
                                     [{K, D} | Acc];
                                (_Past, Acc) -> Acc
                             end, [], ?EXP_TABLE),
         Term = #{kv => Kv, counters => Counters, orsets => OrSets,
-                 expires => Expires},
+                 expires => Expires, hashes => Hashes},
         Tmp = S#state.snap_file ++ ".tmp",
         {ok, Fd} = file:open(Tmp, [write, raw, binary]),
         ok = file:write(Fd, term_to_binary(Term)),
@@ -439,6 +513,15 @@ build_dump() ->
                             case expired(K) of
                                 true -> Acc;
                                 false -> [{orset, K, A, R} | Acc]
+                            end;
+                       ({{hash, K}, M}, Acc) ->
+                            case expired(K) of
+                                true -> Acc;
+                                false ->
+                                    maps:fold(
+                                      fun(F, V, A2) ->
+                                              [{hset, K, F, V} | A2]
+                                      end, Acc, M)
                             end
                     end, [], ?TABLE),
     %% Future deadlines travel too, so a peer holding the key
@@ -461,7 +544,24 @@ apply_replay({set, Key, Value}) ->
 apply_replay({del, Key}) ->
     ets:delete(?EXP_TABLE, Key),
     lists:foreach(fun(Type) -> ets:delete(?TABLE, {Type, Key}) end,
-                  [kv, counter, orset]);
+                  [kv, counter, orset, hash]);
+apply_replay({hset, Key, Field, Value}) ->
+    Map = case ets:lookup(?TABLE, {hash, Key}) of
+              [{_, M}] -> M;
+              [] -> #{}
+          end,
+    ets:insert(?TABLE, {{hash, Key}, maps:put(Field, Value, Map)});
+apply_replay({hdel, Key, Field}) ->
+    case ets:lookup(?TABLE, {hash, Key}) of
+        [{_, M}] ->
+            case maps:remove(Field, M) of
+                Empty when map_size(Empty) =:= 0 ->
+                    ets:delete(?TABLE, {hash, Key});
+                Rest ->
+                    ets:insert(?TABLE, {{hash, Key}, Rest})
+            end;
+        [] -> ok
+    end;
 apply_replay({incr, Key, NodeId, Delta}) ->
     {New, _Total} = beat_crdt:pncounter_add(lookup_counter(Key),
                                             NodeId, Delta),
@@ -502,17 +602,19 @@ load_snapshot(SnapFile) ->
             %% exists in this loaded module.
             case (catch binary_to_term(Bin, [safe])) of
                 #{kv := Kv, counters := Counters, orsets := OrSets} = Snap
-                  when map_size(Snap) =:= 3 orelse map_size(Snap) =:= 4 ->
+                  when map_size(Snap) >= 3, map_size(Snap) =< 5 ->
                     %% 3-key snapshots predate expiry; 4-key carry
-                    %% expires. Anything else is not ours.
+                    %% expires; 5-key carry hashes. Anything else
+                    %% is not ours.
                     Expires = maps:get(expires, Snap, []),
-                    case (map_size(Snap) =:= 3 orelse
-                          maps:is_key(expires, Snap)) andalso
-                         valid_snapshot(Kv, Counters, OrSets, Expires) of
+                    Hashes = maps:get(hashes, Snap, []),
+                    case valid_snapshot(Kv, Counters, OrSets, Expires,
+                                        Hashes) of
                         true ->
                             lists:foreach(fun({K, V}) -> ets:insert(?TABLE, {{kv, K}, V}) end, Kv),
                             lists:foreach(fun({K, M}) -> ets:insert(?TABLE, {{counter, K}, beat_crdt:pncounter_normalize(M)}) end, Counters),
                             lists:foreach(fun({K, S}) -> ets:insert(?TABLE, {{orset, K}, S}) end, OrSets),
+                            lists:foreach(fun({K, M}) -> ets:insert(?TABLE, {{hash, K}, M}) end, Hashes),
                             lists:foreach(fun({K, D}) -> ets:insert(?EXP_TABLE, {K, D}) end, Expires),
                             ok;
                         false ->
@@ -525,10 +627,20 @@ load_snapshot(SnapFile) ->
         {error, Reason} -> error({snapshot_load_failed, Reason})
     end.
 
-valid_snapshot(Kv, Counters, OrSets, Expires) ->
-    valid_entries(Kv, fun({K, V}) -> valid_token(K) andalso valid_value(V);
+valid_snapshot(Kv, Counters, OrSets, Expires, Hashes) ->
+    valid_entries(Kv, fun({K, V}) -> valid_token(K) andalso valid_binary_value(V);
                          (_) -> false
                       end)
+        andalso valid_entries(Hashes,
+                              fun({K, M}) when is_map(M) ->
+                                      valid_token(K) andalso
+                                      maps:fold(
+                                        fun(F, V, Acc) ->
+                                                Acc andalso valid_token(F)
+                                                    andalso valid_binary_value(V)
+                                        end, true, M);
+                                 (_) -> false
+                              end)
         andalso valid_entries(Counters,
                               fun({K, {P, N}}) ->
                                       valid_token(K) andalso
@@ -675,16 +787,18 @@ valid_op_test() ->
     ?assert(valid_op({orset, <<"s">>,
                       #{<<"m">> => [{<<"node-1">>, {100, 2}}]},
                       #{{<<"node-1">>, {100, 2}} => true}})),
-    %% Values now allow up to 4096 bytes; 4097 is rejected.
+    %% Values allow binary up to 1 MiB (HELLO 2); over is rejected.
     ?assert(valid_op({set, <<"k">>, binary:copy(<<"x">>, 4096)})),
-    ?assertNot(valid_op({set, <<"k">>, binary:copy(<<"x">>, 4097)})),
+    ?assert(valid_op({set, <<"k">>, <<0, 1, 255>>})),
+    ?assert(valid_op({set, <<"k">>, <<>>})),
+    ?assertNot(valid_op({set, <<"k">>,
+                         binary:copy(<<"x">>, 1048577)})),
     ?assert(valid_op({pncounter, <<"c">>, #{<<"n">> => 3},
                       #{<<"n">> => 1}})),
     ?assertNot(valid_op({pncounter, <<"c">>, #{<<"n">> => -1}, #{}})),
     ?assert(valid_op({expire, <<"k">>, 1893456000000})),
     ?assertNot(valid_op({expire, <<"k">>, -1})),
     ?assertNot(valid_op({set, <<>>, <<"v">>})),
-    ?assertNot(valid_op({set, <<"k">>, <<0>>})),
     ?assertNot(valid_op({counter, <<"c">>, #{<<"n">> => -1}})),
     ?assertNot(valid_op({counter, <<"c">>, #{<<"n">> => 9223372036854775808}})),
     ?assertNot(valid_op({counter, <<"c">>, #{<<"n">> => 1.5}})),

@@ -421,6 +421,7 @@ pub fn main(init: std.process.Init) !void {
         }
         if (gossip) |g| {
             store.setReplicator(gossip_mod.replicateCallback, g);
+            store.setPublisher(gossip_mod.publishCallback, g);
             std.debug.print("beat-zig: gossip on UDP {d} with {d} peer(s)\n", .{ g.gossip_port, cfg.peers.len });
         }
     }

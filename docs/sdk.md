@@ -22,13 +22,26 @@ TCP, line-delimited, one-line replies. Default port 5555.
 | `INCR <key>` | `:<total>` |
 | `ADDSET <key> <member>` | `+OK` |
 | `HASSET <key> <member>` | `:1` / `:0` |
+| `DELSET`/`CARD`/`MEMBERS` | `:1`/`:0`, `:n`, `*n` + `$member` lines |
+| `INCRBY`/`DECR` | `:<total>` (exact) |
+| `EXPIRE`/`TTL` | `:1`/`:0`, `:seconds`/`:-1`/`:-2` |
+| `HSET`/`HGET`/`HDEL` | `:1` new / `:0`, `$value`/`$-1`, `:1`/`:0` |
+| `HGETALL`/`HLEN`/`HINCRBY` | `*2n` flat pairs, `:n`, `:<exact total>` |
+| `PUBLISH` | `:n` local receivers (cross-node at-most-once) |
+| `SUBSCRIBE`/`PSUBSCRIBE`/`UNSUBSCRIBE`/`PUNSUBSCRIBE` | `+OK <total subs>` |
+| `CHANNELS [pattern]` | `*n` + `$channel` lines, sorted |
+| `HELLO 2` | `+HELLO 2`, then binary framing (docs/protocol.md) |
 | `QUIT` | `+OK`, then server closes |
 
-Errors: `-ERR <message>`. Tokens (key/value/member): printable ASCII
-`0x21..0x7e`, no spaces, max 256 bytes. Max line 8192 bytes
+Errors: `-ERR <message>`. Tokens (key/member/channel/field/pattern):
+printable ASCII `0x21..0x7e`, no spaces, max 256 bytes. v1 values and
+messages: printable, 1-4096 bytes. Max line 8192 bytes
 (`-ERR line too long`, connection closed). Counters read via `GET` as
-decimal. No auth in protocol; mTLS is a server option and both SDKs
-support it as clients (see Patterns).
+decimal. `HELLO 2` framing lifts values/messages to 0-1048576
+arbitrary bytes (empty legal); v1 reads of binary values reply
+`-ERR value requires HELLO 2`. SDK opt-in: JS/Go `protocol: 2` /
+`Options.Protocol = 2`, C `beat_hello2()`. No auth in protocol;
+mTLS is a server option and the SDKs support it as clients.
 
 ## API shape (every language)
 
@@ -41,6 +54,9 @@ del(key)          -> bool (existed)
 incr(key)         -> int64 total
 addset(key, member) -> ok
 hasset(key, member) -> bool
+delset/card/members, incrby/decr, expire/ttl, publish
+hset/hget/hdel/hgetall/hlen/hincrby, channels(pattern?)
+subscribe(channel|pattern) -> delivery stream (dedicated conn)
 pipeline(cmds)    -> per-command results, in order
 close()
 
@@ -448,3 +464,24 @@ connection counts fan out over processes (FPM workers / forks —
 the ramp harness does this). Integration tests against the real
 server incl. mTLS: `sdk/php/test/test.php`. Raw-vs-SDK bench and
 connection ramp: `sdk/php/bench/` (`RESULTS.md`).
+## SDK parity + auto-select (2026-12-13)
+
+All three SDKs (C/Go/JS) cover the full verb set: hash
+(HSET/HGET/HDEL/HGETALL/HLEN/HINCRBY), MEMBERS, EXPIRE/TTL,
+PUBLISH, SUBSCRIBE/PSUBSCRIBE/UNSUBSCRIBE/PUNSUBSCRIBE,
+CHANNELS, and HELLO 2 binary values (JS/Go `protocol: 2` /
+`Options.Protocol = 2`, C `beat_hello2()`; C subscribe is the
+blocking `beat_subscribe` callback loop, Go `beat.Subscribe`
+returns a delivery channel, JS `subscribe(..., {pattern})`).
+
+Go default path auto-selects: at most 64 blocking-fd fast-path
+clients per process; further clients use net.Conn + netpoller
+automatically. Few-connection workloads keep the fast path,
+many-connection ramps no longer pay an OS thread per client,
+and no flag is needed either way (`NoFastPath` /
+`ForceFastPath` remain as explicit overrides). Subscriptions
+always use the netpoller.
+
+JS pipeline uses one pending entry per batch (results filled
+in place), removing the per-command entry/closure/settle
+overhead that lost pipeline-100 to raw.

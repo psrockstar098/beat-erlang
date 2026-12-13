@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
@@ -29,9 +30,17 @@ struct beat_client {
     int fd;
     int timeout_ms;
     int closed;
-    char rbuf[8192 + 512];
+    int v2;      /* HELLO 2 negotiated on this connection */
+    int want_v2; /* renegotiate after beat_reconnect */
+    char *rbuf;  /* heap, 2048 initially, grows to 8704 on demand */
+    size_t rcap;
     size_t rlen; /* bytes buffered, may hold partial/next reply */
     size_t roff; /* start of unconsumed bytes in rbuf */
+    int blocking; /* plain TCP: O_NONBLOCK cleared, sockopt timeouts */
+    /* Prepared-line cache: last single command formatted. */
+    beat_cmd_kind cache_kind;
+    char *cache_key, *cache_value, *cache_line;
+    size_t cache_line_len;
     char *wbuf;  /* reused pipeline write buffer */
     size_t wcap;
     char last_error[256];
@@ -134,6 +143,27 @@ static int valid_token(const char *t) {
     return 1;
 }
 
+/* v1 values/messages: printable 1..4096 (keys/members stay 256). */
+static int valid_value(const char *t) {
+    if (!t) return 0;
+    size_t n = strlen(t);
+    if (n == 0 || n > 4096) return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ch = (unsigned char)t[i];
+        if (ch < 0x21 || ch > 0x7e) return 0;
+    }
+    return 1;
+}
+
+static void apply_timeouts(beat_client *c) {
+    if (!c->blocking || c->fd < 0) return;
+    struct timeval tv;
+    tv.tv_sec = c->timeout_ms / 1000;
+    tv.tv_usec = (c->timeout_ms % 1000) * 1000;
+    setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(c->fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
 /* Close fd/SSL without QUIT. Idempotent. */
 static void close_transport(beat_client *c) {
 #ifdef BEAT_WITH_TLS
@@ -212,6 +242,7 @@ static beat_status io_write(beat_client *c, const char *buf, size_t len,
         if (n > 0) { *sent = (size_t)n; return BEAT_OK; }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (c->blocking) return fail_timeout(c); /* SO_SNDTIMEO */
             beat_status s = wait_ready(c, POLLOUT, deadline);
             if (s == BEAT_ERR_TIMEOUT) return fail_timeout(c);
             if (s != BEAT_OK) return fail_io(c);
@@ -248,6 +279,7 @@ static beat_status io_read(beat_client *c, char *buf, size_t len,
         if (n == 0) return fail_io(c); /* server closed */
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (c->blocking) return fail_timeout(c); /* SO_RCVTIMEO */
             beat_status s = wait_ready(c, POLLIN, deadline);
             if (s == BEAT_ERR_TIMEOUT) return fail_timeout(c);
             if (s != BEAT_OK) return fail_io(c);
@@ -288,10 +320,18 @@ static beat_status read_line(beat_client *c, char *out, size_t out_len, int64_t 
             c->rlen -= c->roff;
             c->roff = 0;
         }
-        if (c->rlen == sizeof(c->rbuf)) return BEAT_ERR_PROTOCOL;
+        if (c->rlen == c->rcap) {
+            if (c->rcap >= 8192 + 512) return BEAT_ERR_PROTOCOL;
+            size_t ncap = c->rcap * 2;
+            if (ncap > 8192 + 512) ncap = 8192 + 512;
+            char *nb = realloc(c->rbuf, ncap);
+            if (!nb) return BEAT_ERR_NOMEM;
+            c->rbuf = nb;
+            c->rcap = ncap;
+        }
         size_t got = 0;
         beat_status s = io_read(c, c->rbuf + c->rlen,
-                                sizeof(c->rbuf) - c->rlen, deadline, &got);
+                                c->rcap - c->rlen, deadline, &got);
         if (s != BEAT_OK) return s;
         c->rlen += got;
     }
@@ -316,22 +356,30 @@ static beat_status parse_reply(beat_client *c, const char *line, beat_cmd_kind k
         break;
     case BEAT_CMD_GET:
         if (strcmp(line, "$-1") == 0) { res->found = 0; break; }
-        if (line[0] != '$' || strlen(line + 1) > 256) goto proto;
+        if (line[0] != '$' || strlen(line + 1) > 4096) goto proto;
         res->found = 1;
         strcpy(res->value, line + 1);
         break;
     case BEAT_CMD_DEL:
     case BEAT_CMD_HASSET:
+    case BEAT_CMD_DELSET:
+    case BEAT_CMD_EXPIRE:
         if (strcmp(line, ":1") == 0) res->found = 1;
         else if (strcmp(line, ":0") == 0) res->found = 0;
         else goto proto;
         break;
+    case BEAT_CMD_CARD:
+    case BEAT_CMD_TTL:
+    case BEAT_CMD_INCRBY:
+    case BEAT_CMD_DECR:
+    case BEAT_CMD_PUBLISH:
     case BEAT_CMD_INCR: {
         if (line[0] != ':') goto proto;
         char *end = NULL;
         long long v = strtoll(line + 1, &end, 10);
         if (!end || *end != '\0') goto proto;
         res->total = (int64_t)v;
+        res->found = v != 0;
         break;
     }
     }
@@ -360,11 +408,20 @@ static int format_cmd(const beat_cmd *cmd, char *buf, size_t buf_len) {
     case BEAT_CMD_GET: verb = "GET "; break;
     case BEAT_CMD_DEL: verb = "DEL "; break;
     case BEAT_CMD_INCR: verb = "INCR "; break;
-    case BEAT_CMD_SET: verb = "SET "; two = 1; break;
+    case BEAT_CMD_CARD: verb = "CARD "; break;
+    case BEAT_CMD_TTL: verb = "TTL "; break;
+    case BEAT_CMD_SET: verb = "SET "; two = 2; break;
     case BEAT_CMD_ADDSET: verb = "ADDSET "; two = 1; break;
     case BEAT_CMD_HASSET: verb = "HASSET "; two = 1; break;
+    case BEAT_CMD_DELSET: verb = "DELSET "; two = 1; break;
+    case BEAT_CMD_EXPIRE: verb = "EXPIRE "; two = 1; break;
+    case BEAT_CMD_INCRBY: verb = "INCRBY "; two = 1; break;
+    case BEAT_CMD_DECR: verb = "DECR "; two = 1; break;
+    case BEAT_CMD_PUBLISH: verb = "PUBLISH "; two = 2; break;
     }
-    if (!valid_token(cmd->key) || (two && !valid_token(cmd->value))) return -1;
+    if (!valid_token(cmd->key)) return -1;
+    if (two == 1 && !valid_token(cmd->value)) return -1;
+    if (two == 2 && !valid_value(cmd->value)) return -1;
     if (append_str(buf, buf_len, &len, verb) ||
         append_str(buf, buf_len, &len, cmd->key)) return -1;
     if (two && (append_str(buf, buf_len, &len, " ") ||
@@ -373,29 +430,81 @@ static int format_cmd(const beat_cmd *cmd, char *buf, size_t buf_len) {
     return (int)len;
 }
 
+static beat_status pipeline_v2(beat_client *c, const beat_cmd *cmds,
+                               size_t n, beat_result *results,
+                               size_t *completed);
+
 beat_status beat_pipeline(beat_client *c, const beat_cmd *cmds, size_t n,
                           beat_result *results, size_t *completed) {
     if (completed) *completed = 0;
     if (!c || c->closed) return BEAT_ERR_CLOSED;
     if (n == 0) return BEAT_OK;
+    if (c->v2) return pipeline_v2(c, cmds, n, results, completed);
     /* Build the whole pipeline first: invalid token => nothing sent. */
-    size_t cap = n * 560 + 64, len = 0;
-    if (cap > c->wcap) {
-        char *nb = realloc(c->wbuf, cap);
-        if (!nb) return BEAT_ERR_NOMEM;
-        c->wbuf = nb;
-        c->wcap = cap;
+    size_t len = 0;
+    /* Prepared-line cache: repeated single command skips
+     * format+validate (already validated when cached). */
+    if (n == 1 && c->cache_line && c->cache_kind == cmds[0].kind &&
+        ((c->cache_key == NULL && cmds[0].key == NULL) ||
+         (c->cache_key && cmds[0].key &&
+          strcmp(c->cache_key, cmds[0].key) == 0)) &&
+        ((c->cache_value == NULL && cmds[0].value == NULL) ||
+         (c->cache_value && cmds[0].value &&
+          strcmp(c->cache_value, cmds[0].value) == 0))) {
+        if (c->cache_line_len > c->wcap) {
+            char *nb = realloc(c->wbuf, c->cache_line_len);
+            if (!nb) return BEAT_ERR_NOMEM;
+            c->wbuf = nb;
+            c->wcap = c->cache_line_len;
+        }
+        memcpy(c->wbuf, c->cache_line, c->cache_line_len);
+        len = c->cache_line_len;
+        goto send_pipeline;
     }
-    char *buf = c->wbuf;
-    for (size_t i = 0; i < n; i++) {
-        int w = format_cmd(&cmds[i], buf + len, cap - len);
-        if (w < 0) return BEAT_ERR_INVALID_TOKEN;
-        len += (size_t)w;
+    {
+        size_t cap = n * 64 + 64;
+        if (cap > c->wcap) {
+            char *nb = realloc(c->wbuf, cap);
+            if (!nb) return BEAT_ERR_NOMEM;
+            c->wbuf = nb;
+            c->wcap = cap;
+        }
+        for (size_t i = 0; i < n; i++) {
+            for (;;) {
+                int w = format_cmd(&cmds[i], c->wbuf + len, c->wcap - len);
+                if (w >= 0) { len += (size_t)w; break; }
+                /* Overflow vs invalid: a legal command fits in
+                 * 8192; grow once past that, then it is invalid. */
+                if (c->wcap - len >= 8192 + 512)
+                    return BEAT_ERR_INVALID_TOKEN;
+                size_t ncap = c->wcap * 2 + 8192;
+                char *nb = realloc(c->wbuf, ncap);
+                if (!nb) return BEAT_ERR_NOMEM;
+                c->wbuf = nb;
+                c->wcap = ncap;
+            }
+        }
+        if (n == 1) {
+            free(c->cache_key);
+            free(c->cache_value);
+            free(c->cache_line);
+            c->cache_kind = cmds[0].kind;
+            c->cache_key = dup_str(cmds[0].key);
+            c->cache_value = dup_str(cmds[0].value);
+            c->cache_line = malloc(len);
+            if (c->cache_line) {
+                memcpy(c->cache_line, c->wbuf, len);
+                c->cache_line_len = len;
+            } else {
+                c->cache_line_len = 0;
+            }
+        }
     }
+send_pipeline:;
     int64_t deadline = deadline_of(c);
-    beat_status s = send_all(c, buf, len, deadline);
+    beat_status s = send_all(c, c->wbuf, len, deadline);
     if (s != BEAT_OK) return s;
-    char line[1024];
+    char line[8192 + 512];
     for (size_t i = 0; i < n; i++) {
         s = read_line(c, line, sizeof(line), deadline);
         if (s != BEAT_OK) return s; /* results[0..*completed) valid */
@@ -517,15 +626,28 @@ static beat_status dial_into(beat_client *c) {
     c->rlen = 0;
     c->roff = 0;
     c->closed = 0;
+    if (!c->has_tls) {
+        /* Blocking fd: 2 syscalls/op (send+recv), timeouts via
+         * sockopts. Nonblocking+poll cost 4 syscalls/op. */
+        int flags = fcntl(c->fd, F_GETFL, 0);
+        if (flags >= 0) fcntl(c->fd, F_SETFL, flags & ~O_NONBLOCK);
+        c->blocking = 1;
+        apply_timeouts(c);
+    } else {
+        c->blocking = 0;
+    }
     if (c->has_tls) {
 #ifdef BEAT_WITH_TLS
-        return tls_handshake(c, deadline);
+        status = tls_handshake(c, deadline);
+        if (status != BEAT_OK) return status;
 #else
         c->closed = 1;
         close_transport(c);
         return BEAT_ERR_TLS; /* built without BEAT_WITH_TLS */
 #endif
     }
+    c->v2 = 0;
+    if (c->want_v2) return beat_hello2(c);
     return BEAT_OK;
 }
 
@@ -548,6 +670,9 @@ static beat_status client_alloc(const char *host, int port, int timeout_ms,
     if (!c) return BEAT_ERR_NOMEM;
     c->fd = -1;
     c->closed = 1;
+    c->rcap = 2048;
+    c->rbuf = malloc(c->rcap);
+    if (!c->rbuf) { free(c); return BEAT_ERR_NOMEM; }
     c->timeout_ms = timeout_ms;
     c->port = port;
     c->host = dup_str(host);
@@ -605,11 +730,21 @@ beat_status beat_reconnect(beat_client *c, const beat_backoff *backoff) {
 void beat_close(beat_client *c) {
     if (!c) return;
     if (!c->closed && c->fd >= 0) {
-        send_all(c, "QUIT\n", 5, deadline_of(c));
-        char line[64];
-        read_line(c, line, sizeof(line), deadline_of(c)); /* +OK, best effort */
+        if (c->v2) {
+            static const char quit_frame[] =
+                {0, 0, 0, 10, 1, 0, 0, 0, 4, 'Q', 'U', 'I', 'T'};
+            send_all(c, quit_frame, sizeof(quit_frame), deadline_of(c));
+        } else {
+            send_all(c, "QUIT\n", 5, deadline_of(c));
+            char line[64];
+            read_line(c, line, sizeof(line), deadline_of(c));
+        }
     }
     close_transport(c);
+    free(c->rbuf);
+    free(c->cache_key);
+    free(c->cache_value);
+    free(c->cache_line);
     free(c->wbuf);
     free(c->host);
     free(c->tls_ca);
@@ -622,7 +757,9 @@ void beat_close(beat_client *c) {
 const char *beat_last_error(beat_client *c) { return c ? c->last_error : ""; }
 int beat_is_closed(beat_client *c) { return !c || c->closed; }
 void beat_set_timeout(beat_client *c, int timeout_ms) {
-    if (c) c->timeout_ms = timeout_ms;
+    if (!c) return;
+    c->timeout_ms = timeout_ms;
+    apply_timeouts(c);
 }
 
 beat_status beat_ping(beat_client *c) {
@@ -662,6 +799,736 @@ beat_status beat_hasset(beat_client *c, const char *key, const char *member, int
     beat_status s = one(c, beat_cmd_hasset(key, member), &r);
     if (s == BEAT_OK) *present = r.found;
     return s;
+}
+
+
+/* ---------- HELLO 2 framing + hash/pubsub verbs ---------- */
+
+static int valid_value_len(const char *v, size_t n) {
+    if (n == 0 || n > 4096) return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ch = (unsigned char)v[i];
+        if (ch < 0x21 || ch > 0x7e) return 0;
+    }
+    return 1;
+}
+
+static beat_status read_exact(beat_client *c, char *out, size_t len,
+                              int64_t deadline) {
+    size_t off = 0;
+    while (off < len) {
+        if (c->roff < c->rlen) {
+            size_t avail = c->rlen - c->roff;
+            size_t take = avail < len - off ? avail : len - off;
+            memcpy(out + off, c->rbuf + c->roff, take);
+            c->roff += take;
+            off += take;
+            if (c->roff == c->rlen) { c->roff = 0; c->rlen = 0; }
+            continue;
+        }
+        size_t got = 0;
+        beat_status s = io_read(c, out + off, len - off, deadline, &got);
+        if (s != BEAT_OK) return s;
+        off += got;
+    }
+    return BEAT_OK;
+}
+
+typedef struct {
+    char type;
+    int64_t total;
+    char *bulk;
+    size_t bulk_len;
+    int found;
+    char **items;
+    size_t *item_lens;
+    size_t n_items;
+} frame_reply;
+
+static void frame_reply_free(frame_reply *r) {
+    free(r->bulk);
+    for (size_t i = 0; i < r->n_items; i++) free(r->items[i]);
+    free(r->items);
+    free(r->item_lens);
+    memset(r, 0, sizeof(*r));
+}
+
+static uint32_t get_u32be(const unsigned char *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static beat_status read_frame_reply(beat_client *c, frame_reply *r,
+                                    int64_t deadline) {
+    memset(r, 0, sizeof(*r));
+    unsigned char hdr[4];
+    beat_status s = read_exact(c, (char *)hdr, 4, deadline);
+    if (s != BEAT_OK) return s;
+    uint32_t payload_len = get_u32be(hdr);
+    if (payload_len == 0 || payload_len > 268435456u)
+        return BEAT_ERR_PROTOCOL;
+    char *payload = malloc(payload_len);
+    if (!payload) return BEAT_ERR_NOMEM;
+    s = read_exact(c, payload, payload_len, deadline);
+    if (s != BEAT_OK) { free(payload); return s; }
+    r->type = payload[0];
+    const unsigned char *body = (const unsigned char *)payload + 1;
+    size_t body_len = payload_len - 1;
+    beat_status out = BEAT_OK;
+    switch (r->type) {
+    case '+':
+        r->bulk = malloc(body_len + 1);
+        if (!r->bulk) { out = BEAT_ERR_NOMEM; break; }
+        memcpy(r->bulk, body, body_len);
+        r->bulk[body_len] = '\0';
+        r->bulk_len = body_len;
+        r->found = 1;
+        break;
+    case '-': {
+        const char *msg = (const char *)body;
+        size_t msg_len = body_len;
+        if (msg_len >= 4 && memcmp(msg, "ERR ", 4) == 0) {
+            msg += 4; msg_len -= 4;
+        }
+        if (msg_len >= sizeof(c->last_error))
+            msg_len = sizeof(c->last_error) - 1;
+        memcpy(c->last_error, msg, msg_len);
+        c->last_error[msg_len] = '\0';
+        out = BEAT_ERR_SERVER;
+        break;
+    }
+    case ':': {
+        if (body_len != 8) { out = BEAT_ERR_PROTOCOL; break; }
+        uint64_t v = 0;
+        for (int i = 0; i < 8; i++) v = (v << 8) | body[i];
+        r->total = (int64_t)v;
+        r->found = r->total != 0;
+        break;
+    }
+    case '$': {
+        if (body_len < 4) { out = BEAT_ERR_PROTOCOL; break; }
+        uint32_t n = get_u32be(body);
+        if (n == 0xFFFFFFFFu) { r->found = 0; break; }
+        if (body_len != 4 + (size_t)n) { out = BEAT_ERR_PROTOCOL; break; }
+        r->bulk = malloc((size_t)n + 1);
+        if (!r->bulk) { out = BEAT_ERR_NOMEM; break; }
+        memcpy(r->bulk, body + 4, n);
+        r->bulk[n] = '\0';
+        r->bulk_len = n;
+        r->found = 1;
+        break;
+    }
+    case '*': {
+        if (body_len < 4) { out = BEAT_ERR_PROTOCOL; break; }
+        uint32_t n = get_u32be(body);
+        if (n > 16777216u) { out = BEAT_ERR_PROTOCOL; break; }
+        r->items = calloc(n ? n : 1, sizeof(char *));
+        r->item_lens = calloc(n ? n : 1, sizeof(size_t));
+        if (!r->items || !r->item_lens) { out = BEAT_ERR_NOMEM; break; }
+        size_t off = 4;
+        for (uint32_t i = 0; i < n; i++) {
+            if (off + 4 > body_len) { out = BEAT_ERR_PROTOCOL; break; }
+            uint32_t ln = get_u32be(body + off);
+            off += 4;
+            if (off + ln > body_len) { out = BEAT_ERR_PROTOCOL; break; }
+            r->items[i] = malloc((size_t)ln + 1);
+            if (!r->items[i]) { out = BEAT_ERR_NOMEM; break; }
+            memcpy(r->items[i], body + off, ln);
+            r->items[i][ln] = '\0';
+            r->item_lens[i] = ln;
+            r->n_items = i + 1;
+            off += ln;
+        }
+        if (out == BEAT_OK && off != body_len) out = BEAT_ERR_PROTOCOL;
+        break;
+    }
+    case '!': {
+        if (body_len < 8) { out = BEAT_ERR_PROTOCOL; break; }
+        uint32_t clen = get_u32be(body);
+        if (4 + (size_t)clen + 4 > body_len) { out = BEAT_ERR_PROTOCOL; break; }
+        uint32_t mlen = get_u32be(body + 4 + clen);
+        if (4 + (size_t)clen + 4 + mlen != body_len) {
+            out = BEAT_ERR_PROTOCOL;
+            break;
+        }
+        r->bulk = malloc((size_t)clen + 1);
+        r->items = calloc(1, sizeof(char *));
+        r->item_lens = calloc(1, sizeof(size_t));
+        if (!r->bulk || !r->items || !r->item_lens) {
+            out = BEAT_ERR_NOMEM;
+            break;
+        }
+        memcpy(r->bulk, body + 4, clen);
+        r->bulk[clen] = '\0';
+        r->bulk_len = clen;
+        r->items[0] = malloc((size_t)mlen + 1);
+        if (!r->items[0]) { out = BEAT_ERR_NOMEM; break; }
+        memcpy(r->items[0], body + 4 + clen + 4, mlen);
+        r->items[0][mlen] = '\0';
+        r->item_lens[0] = mlen;
+        r->n_items = 1;
+        r->found = 1;
+        break;
+    }
+    default:
+        out = BEAT_ERR_PROTOCOL;
+        break;
+    }
+    free(payload);
+    if (out != BEAT_OK && out != BEAT_ERR_SERVER) frame_reply_free(r);
+    return out;
+}
+
+/* Execute one command from arg slices. value_idx may be binary
+ * in v2 (printable 1..4096 in v1), or -1. */
+static beat_status exec_args(beat_client *c, const char *const *args,
+                             const size_t *lens, size_t argc,
+                             int value_idx, frame_reply *r) {
+    if (!c || c->closed) return BEAT_ERR_CLOSED;
+    for (size_t i = 0; i < argc; i++) {
+        if ((int)i == value_idx) {
+            if (c->v2) {
+                if (lens[i] > 1048576) return BEAT_ERR_INVALID_TOKEN;
+            } else if (!valid_value_len(args[i], lens[i])) {
+                return BEAT_ERR_INVALID_TOKEN;
+            }
+        } else {
+            if (lens[i] == 0 || lens[i] > 256)
+                return BEAT_ERR_INVALID_TOKEN;
+            for (size_t j = 0; j < lens[i]; j++) {
+                unsigned char ch = (unsigned char)args[i][j];
+                if (ch < 0x21 || ch > 0x7e)
+                    return BEAT_ERR_INVALID_TOKEN;
+            }
+        }
+    }
+    int64_t deadline = deadline_of(c);
+    if (c->v2) {
+        size_t payload_len = 1;
+        for (size_t i = 0; i < argc; i++) payload_len += 4 + lens[i];
+        char *buf = malloc(4 + payload_len);
+        if (!buf) return BEAT_ERR_NOMEM;
+        buf[0] = (char)(payload_len >> 24);
+        buf[1] = (char)(payload_len >> 16);
+        buf[2] = (char)(payload_len >> 8);
+        buf[3] = (char)payload_len;
+        buf[4] = (char)argc;
+        size_t off = 5;
+        for (size_t i = 0; i < argc; i++) {
+            buf[off] = (char)(lens[i] >> 24);
+            buf[off + 1] = (char)(lens[i] >> 16);
+            buf[off + 2] = (char)(lens[i] >> 8);
+            buf[off + 3] = (char)lens[i];
+            memcpy(buf + off + 4, args[i], lens[i]);
+            off += 4 + lens[i];
+        }
+        beat_status s = send_all(c, buf, 4 + payload_len, deadline);
+        free(buf);
+        if (s != BEAT_OK) return s;
+        return read_frame_reply(c, r, deadline);
+    }
+    size_t cap = 64;
+    for (size_t i = 0; i < argc; i++) cap += lens[i] + 1;
+    char *buf = malloc(cap);
+    if (!buf) return BEAT_ERR_NOMEM;
+    size_t len = 0;
+    for (size_t i = 0; i < argc; i++) {
+        if (i) buf[len++] = ' ';
+        memcpy(buf + len, args[i], lens[i]);
+        len += lens[i];
+    }
+    buf[len++] = '\n';
+    beat_status s = send_all(c, buf, len, deadline);
+    free(buf);
+    if (s != BEAT_OK) return s;
+    char *line = malloc(8192 + 512);
+    if (!line) return BEAT_ERR_NOMEM;
+    s = read_line(c, line, 8192 + 512, deadline);
+    if (s != BEAT_OK) { free(line); return s; }
+    memset(r, 0, sizeof(*r));
+    if (line[0] == '*') {
+        char *end = NULL;
+        long n = strtol(line + 1, &end, 10);
+        if (!end || *end != '\0' || n < 0 || n > 16777216) {
+            free(line);
+            return BEAT_ERR_PROTOCOL;
+        }
+        r->type = '*';
+        r->items = calloc(n ? (size_t)n : 1, sizeof(char *));
+        r->item_lens = calloc(n ? (size_t)n : 1, sizeof(size_t));
+        if (!r->items || !r->item_lens) {
+            free(line);
+            frame_reply_free(r);
+            return BEAT_ERR_NOMEM;
+        }
+        for (long i = 0; i < n; i++) {
+            s = read_line(c, line, 8192 + 512, deadline);
+            if (s != BEAT_OK || line[0] != '$') {
+                free(line);
+                frame_reply_free(r);
+                return s != BEAT_OK ? s : BEAT_ERR_PROTOCOL;
+            }
+            r->items[i] = dup_str(line + 1);
+            if (!r->items[i]) {
+                free(line);
+                frame_reply_free(r);
+                return BEAT_ERR_NOMEM;
+            }
+            r->item_lens[i] = strlen(line + 1);
+            r->n_items = (size_t)i + 1;
+        }
+        free(line);
+        return BEAT_OK;
+    }
+    r->type = line[0];
+    if (line[0] == '-') {
+        snprintf(c->last_error, sizeof(c->last_error), "%.255s",
+                 strncmp(line, "-ERR ", 5) == 0 ? line + 5 : line + 1);
+        free(line);
+        return BEAT_ERR_SERVER;
+    }
+    if (line[0] == ':') {
+        char *end = NULL;
+        long long v = strtoll(line + 1, &end, 10);
+        if (!end || *end != '\0') { free(line); return BEAT_ERR_PROTOCOL; }
+        r->total = (int64_t)v;
+        r->found = v != 0;
+    } else if (line[0] == '$') {
+        if (strcmp(line, "$-1") == 0) {
+            r->found = 0;
+        } else {
+            r->bulk = dup_str(line + 1);
+            if (!r->bulk) { free(line); return BEAT_ERR_NOMEM; }
+            r->bulk_len = strlen(line + 1);
+            r->found = 1;
+        }
+    } else if (line[0] == '+') {
+        r->bulk = dup_str(line + 1);
+        if (!r->bulk) { free(line); return BEAT_ERR_NOMEM; }
+        r->bulk_len = strlen(line + 1);
+        r->found = 1;
+    } else {
+        free(line);
+        return BEAT_ERR_PROTOCOL;
+    }
+    free(line);
+    return BEAT_OK;
+}
+
+beat_status beat_hello2(beat_client *c) {
+    if (!c || c->closed) return BEAT_ERR_CLOSED;
+    if (c->v2) return BEAT_OK;
+    int64_t deadline = deadline_of(c);
+    beat_status s = send_all(c, "HELLO 2\n", 8, deadline);
+    if (s != BEAT_OK) return s;
+    char line[256];
+    s = read_line(c, line, sizeof(line), deadline);
+    if (s != BEAT_OK) return s;
+    if (strcmp(line, "+HELLO 2") != 0) {
+        if (line[0] == '-')
+            snprintf(c->last_error, sizeof(c->last_error), "%.255s",
+                     strncmp(line, "-ERR ", 5) == 0 ? line + 5 : line + 1);
+        return line[0] == '-' ? BEAT_ERR_SERVER : BEAT_ERR_PROTOCOL;
+    }
+    c->v2 = 1;
+    c->want_v2 = 1;
+    return BEAT_OK;
+}
+
+beat_status beat_set_bytes(beat_client *c, const char *key,
+                           const void *value, size_t value_len) {
+    const char *args[] = { "SET", key, (const char *)value };
+    size_t lens[] = { 3, key ? strlen(key) : 0, value_len };
+    frame_reply r;
+    beat_status s = exec_args(c, args, lens, 3, 2, &r);
+    frame_reply_free(&r);
+    return s;
+}
+
+beat_status beat_get_bytes(beat_client *c, const char *key, void *buf,
+                           size_t buf_cap, size_t *value_len, int *found) {
+    const char *args[] = { "GET", key };
+    size_t lens[] = { 3, key ? strlen(key) : 0 };
+    frame_reply r;
+    beat_status s = exec_args(c, args, lens, 2, -1, &r);
+    if (s != BEAT_OK) { frame_reply_free(&r); return s; }
+    *found = r.found;
+    *value_len = r.found ? r.bulk_len : 0;
+    if (r.found) {
+        if (buf_cap < r.bulk_len) {
+            frame_reply_free(&r);
+            return BEAT_ERR_PROTOCOL;
+        }
+        memcpy(buf, r.bulk, r.bulk_len);
+    }
+    frame_reply_free(&r);
+    return BEAT_OK;
+}
+
+beat_status beat_publish(beat_client *c, const char *channel,
+                         const void *message, size_t message_len,
+                         int64_t *receivers) {
+    const char *args[] = { "PUBLISH", channel, (const char *)message };
+    size_t lens[] = { 7, channel ? strlen(channel) : 0, message_len };
+    frame_reply r;
+    beat_status s = exec_args(c, args, lens, 3, 2, &r);
+    if (s == BEAT_OK && receivers) *receivers = r.total;
+    frame_reply_free(&r);
+    return s;
+}
+
+beat_status beat_hset(beat_client *c, const char *key, const char *field,
+                      const void *value, size_t value_len, int *is_new) {
+    const char *args[] = { "HSET", key, field, (const char *)value };
+    size_t lens[] = { 4, key ? strlen(key) : 0,
+                      field ? strlen(field) : 0, value_len };
+    frame_reply r;
+    beat_status s = exec_args(c, args, lens, 4, 3, &r);
+    if (s == BEAT_OK && is_new) *is_new = r.found;
+    frame_reply_free(&r);
+    return s;
+}
+
+beat_status beat_hget(beat_client *c, const char *key, const char *field,
+                      void *buf, size_t buf_cap, size_t *value_len,
+                      int *found) {
+    const char *args[] = { "HGET", key, field };
+    size_t lens[] = { 4, key ? strlen(key) : 0,
+                      field ? strlen(field) : 0 };
+    frame_reply r;
+    beat_status s = exec_args(c, args, lens, 3, -1, &r);
+    if (s != BEAT_OK) { frame_reply_free(&r); return s; }
+    *found = r.found;
+    *value_len = r.found ? r.bulk_len : 0;
+    if (r.found) {
+        if (buf_cap < r.bulk_len) {
+            frame_reply_free(&r);
+            return BEAT_ERR_PROTOCOL;
+        }
+        memcpy(buf, r.bulk, r.bulk_len);
+    }
+    frame_reply_free(&r);
+    return BEAT_OK;
+}
+
+beat_status beat_hdel(beat_client *c, const char *key, const char *field,
+                      int *removed) {
+    const char *args[] = { "HDEL", key, field };
+    size_t lens[] = { 4, key ? strlen(key) : 0,
+                      field ? strlen(field) : 0 };
+    frame_reply r;
+    beat_status s = exec_args(c, args, lens, 3, -1, &r);
+    if (s == BEAT_OK && removed) *removed = r.found;
+    frame_reply_free(&r);
+    return s;
+}
+
+beat_status beat_hlen(beat_client *c, const char *key, int64_t *count) {
+    const char *args[] = { "HLEN", key };
+    size_t lens[] = { 4, key ? strlen(key) : 0 };
+    frame_reply r;
+    beat_status s = exec_args(c, args, lens, 2, -1, &r);
+    if (s == BEAT_OK && count) *count = r.total;
+    frame_reply_free(&r);
+    return s;
+}
+
+beat_status beat_hincrby(beat_client *c, const char *key,
+                         const char *field, int64_t delta, int64_t *total) {
+    char delta_str[32];
+    snprintf(delta_str, sizeof(delta_str), "%lld", (long long)delta);
+    const char *args[] = { "HINCRBY", key, field, delta_str };
+    size_t lens[] = { 7, key ? strlen(key) : 0,
+                      field ? strlen(field) : 0, strlen(delta_str) };
+    frame_reply r;
+    beat_status s = exec_args(c, args, lens, 4, -1, &r);
+    if (s == BEAT_OK && total) *total = r.total;
+    frame_reply_free(&r);
+    return s;
+}
+
+beat_status beat_hgetall(beat_client *c, const char *key,
+                         beat_hash_cb cb, void *ctx, size_t *pairs) {
+    const char *args[] = { "HGETALL", key };
+    size_t lens[] = { 7, key ? strlen(key) : 0 };
+    frame_reply r;
+    beat_status s = exec_args(c, args, lens, 2, -1, &r);
+    if (s != BEAT_OK) { frame_reply_free(&r); return s; }
+    if (pairs) *pairs = r.n_items / 2;
+    if (cb) {
+        for (size_t i = 0; i + 1 < r.n_items; i += 2)
+            cb(ctx, r.items[i], r.item_lens[i],
+               r.items[i + 1], r.item_lens[i + 1]);
+    }
+    frame_reply_free(&r);
+    return BEAT_OK;
+}
+
+beat_status beat_channels(beat_client *c, const char *pattern,
+                          beat_channel_cb cb, void *ctx, size_t *count) {
+    const char *args[] = { "CHANNELS", pattern };
+    size_t lens[] = { 8, pattern ? strlen(pattern) : 0 };
+    frame_reply r;
+    beat_status s = exec_args(c, args, lens, pattern ? 2 : 1, -1, &r);
+    if (s != BEAT_OK) { frame_reply_free(&r); return s; }
+    if (count) *count = r.n_items;
+    if (cb) {
+        for (size_t i = 0; i < r.n_items; i++)
+            cb(ctx, r.items[i], r.item_lens[i]);
+    }
+    frame_reply_free(&r);
+    return BEAT_OK;
+}
+
+
+/* v2 pipeline: same beat_cmd kinds, framed wire. */
+static beat_status pipeline_v2(beat_client *c, const beat_cmd *cmds,
+                               size_t n, beat_result *results,
+                               size_t *completed) {
+    size_t cap = n * 600 + 64, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) return BEAT_ERR_NOMEM;
+    for (size_t i = 0; i < n; i++) {
+        const char *verb;
+        const char *a1 = cmds[i].key;
+        const char *a2 = NULL;
+        switch (cmds[i].kind) {
+        case BEAT_CMD_PING: verb = "PING"; a1 = NULL; break;
+        case BEAT_CMD_GET: verb = "GET"; break;
+        case BEAT_CMD_DEL: verb = "DEL"; break;
+        case BEAT_CMD_INCR: verb = "INCR"; break;
+        case BEAT_CMD_SET: verb = "SET"; a2 = cmds[i].value; break;
+        case BEAT_CMD_ADDSET: verb = "ADDSET"; a2 = cmds[i].value; break;
+        case BEAT_CMD_HASSET: verb = "HASSET"; a2 = cmds[i].value; break;
+        case BEAT_CMD_DELSET: verb = "DELSET"; a2 = cmds[i].value; break;
+        case BEAT_CMD_CARD: verb = "CARD"; break;
+        case BEAT_CMD_TTL: verb = "TTL"; break;
+        case BEAT_CMD_EXPIRE: verb = "EXPIRE"; a2 = cmds[i].value; break;
+        case BEAT_CMD_INCRBY: verb = "INCRBY"; a2 = cmds[i].value; break;
+        case BEAT_CMD_DECR: verb = "DECR"; a2 = cmds[i].value; break;
+        case BEAT_CMD_PUBLISH: verb = "PUBLISH"; a2 = cmds[i].value; break;
+        default: free(buf); return BEAT_ERR_INVALID_TOKEN;
+        }
+        if ((a1 && !valid_token(a1)) ||
+            (a2 && !valid_token(a2) &&
+             !((cmds[i].kind == BEAT_CMD_SET ||
+                cmds[i].kind == BEAT_CMD_PUBLISH) && valid_value(a2)))) {
+            free(buf);
+            return BEAT_ERR_INVALID_TOKEN;
+        }
+        const char *args[3] = { verb, a1, a2 };
+        size_t argc = a2 ? 3 : (a1 ? 2 : 1);
+        size_t payload = 1;
+        for (size_t j = 0; j < argc; j++) payload += 4 + strlen(args[j]);
+        if (len + 4 + payload > cap) {
+            cap = (len + 4 + payload) * 2;
+            char *nb = realloc(buf, cap);
+            if (!nb) { free(buf); return BEAT_ERR_NOMEM; }
+            buf = nb;
+        }
+        buf[len] = (char)(payload >> 24);
+        buf[len + 1] = (char)(payload >> 16);
+        buf[len + 2] = (char)(payload >> 8);
+        buf[len + 3] = (char)payload;
+        buf[len + 4] = (char)argc;
+        size_t off = len + 5;
+        for (size_t j = 0; j < argc; j++) {
+            size_t alen = strlen(args[j]);
+            buf[off] = (char)(alen >> 24);
+            buf[off + 1] = (char)(alen >> 16);
+            buf[off + 2] = (char)(alen >> 8);
+            buf[off + 3] = (char)alen;
+            memcpy(buf + off + 4, args[j], alen);
+            off += 4 + alen;
+        }
+        len = off;
+    }
+    int64_t deadline = deadline_of(c);
+    beat_status s = send_all(c, buf, len, deadline);
+    free(buf);
+    if (s != BEAT_OK) return s;
+    for (size_t i = 0; i < n; i++) {
+        frame_reply r;
+        s = read_frame_reply(c, &r, deadline);
+        memset(&results[i], 0, sizeof(results[i]));
+        if (s == BEAT_ERR_SERVER) {
+            results[i].status = BEAT_ERR_SERVER;
+        } else if (s != BEAT_OK) {
+            frame_reply_free(&r);
+            return s;
+        } else if (r.type == '$') {
+            results[i].found = r.found;
+            if (r.found && r.bulk_len > 4096) {
+                results[i].status = BEAT_ERR_PROTOCOL;
+            } else {
+                if (r.found) memcpy(results[i].value, r.bulk, r.bulk_len + 1);
+                results[i].status = BEAT_OK;
+            }
+        } else if (r.type == ':') {
+            results[i].total = r.total;
+            results[i].found = r.found;
+            results[i].status = BEAT_OK;
+        } else if (r.type == '+') {
+            results[i].status = BEAT_OK;
+        } else {
+            results[i].status = BEAT_ERR_PROTOCOL;
+        }
+        frame_reply_free(&r);
+        if (completed) *completed = i + 1;
+    }
+    return BEAT_OK;
+}
+
+
+/* Blocking subscribe on a dedicated connection: sends
+ * SUBSCRIBE/PSUBSCRIBE, then delivers each message to cb until
+ * the connection timeout fires with no delivery (returns
+ * BEAT_ERR_TIMEOUT), the server closes, or cb returns nonzero
+ * (returns BEAT_OK after best-effort unsubscribe). The
+ * connection must not be used for other commands meanwhile. */
+beat_status beat_subscribe(beat_client *c, const char *channel,
+                           int pattern, beat_message_cb cb, void *ctx) {
+    if (!c || c->closed) return BEAT_ERR_CLOSED;
+    if (!valid_token(channel)) return BEAT_ERR_INVALID_TOKEN;
+    const char *verb = pattern ? "PSUBSCRIBE" : "SUBSCRIBE";
+    const char *args[] = { verb, channel };
+    size_t lens[] = { strlen(verb), strlen(channel) };
+    frame_reply r;
+    beat_status s = exec_args(c, args, lens, 2, -1, &r);
+    frame_reply_free(&r);
+    if (s != BEAT_OK) return s;
+    for (;;) {
+        int64_t deadline = deadline_of(c);
+        if (c->v2) {
+            frame_reply d;
+            s = read_frame_reply(c, &d, deadline);
+            if (s != BEAT_OK) { frame_reply_free(&d); return s; }
+            if (d.type == '!') {
+                int stop = cb ? cb(ctx, d.bulk, d.bulk_len,
+                                   d.items[0], d.item_lens[0]) : 0;
+                frame_reply_free(&d);
+                if (stop) break;
+            } else {
+                frame_reply_free(&d); /* stray ack */
+            }
+            continue;
+        }
+        char *line = malloc(8192 + 512);
+        if (!line) return BEAT_ERR_NOMEM;
+        s = read_line(c, line, 8192 + 512, deadline);
+        if (s != BEAT_OK) { free(line); return s; }
+        if (line[0] == '!' && line[1] == ' ') {
+            char *rest = line + 2;
+            char *sp = strchr(rest, ' ');
+            if (!sp) { free(line); return BEAT_ERR_PROTOCOL; }
+            *sp = '\0';
+            int stop = cb ? cb(ctx, rest, strlen(rest),
+                               sp + 1, strlen(sp + 1)) : 0;
+            free(line);
+            if (stop) break;
+        } else if (line[0] == '-') {
+            snprintf(c->last_error, sizeof(c->last_error), "%.255s",
+                     strncmp(line, "-ERR ", 5) == 0 ? line + 5 : line + 1);
+            free(line);
+            return BEAT_ERR_SERVER;
+        } else {
+            free(line); /* +OK ack lines */
+        }
+    }
+    const char *uverb = pattern ? "PUNSUBSCRIBE" : "UNSUBSCRIBE";
+    const char *uargs[] = { uverb, channel };
+    size_t ulens[] = { strlen(uverb), strlen(channel) };
+    frame_reply ur;
+    exec_args(c, uargs, ulens, 2, -1, &ur);
+    frame_reply_free(&ur);
+    return BEAT_OK;
+}
+
+
+beat_status beat_delset(beat_client *c, const char *key,
+                        const char *member, int *removed) {
+    const char *args[] = { "DELSET", key, member };
+    size_t lens[] = { 6, key ? strlen(key) : 0,
+                      member ? strlen(member) : 0 };
+    frame_reply r;
+    beat_status s = exec_args(c, args, lens, 3, -1, &r);
+    if (s == BEAT_OK && removed) *removed = r.found;
+    frame_reply_free(&r);
+    return s;
+}
+
+beat_status beat_card(beat_client *c, const char *key, int64_t *count) {
+    const char *args[] = { "CARD", key };
+    size_t lens[] = { 4, key ? strlen(key) : 0 };
+    frame_reply r;
+    beat_status s = exec_args(c, args, lens, 2, -1, &r);
+    if (s == BEAT_OK && count) *count = r.total;
+    frame_reply_free(&r);
+    return s;
+}
+
+beat_status beat_members(beat_client *c, const char *key,
+                         beat_member_cb cb, void *ctx, size_t *count) {
+    const char *args[] = { "MEMBERS", key };
+    size_t lens[] = { 7, key ? strlen(key) : 0 };
+    frame_reply r;
+    beat_status s = exec_args(c, args, lens, 2, -1, &r);
+    if (s != BEAT_OK) { frame_reply_free(&r); return s; }
+    if (count) *count = r.n_items;
+    if (cb) {
+        for (size_t i = 0; i < r.n_items; i++)
+            cb(ctx, r.items[i], r.item_lens[i]);
+    }
+    frame_reply_free(&r);
+    return BEAT_OK;
+}
+
+beat_status beat_expire(beat_client *c, const char *key,
+                        int64_t seconds, int *existed) {
+    char sec_str[32];
+    snprintf(sec_str, sizeof(sec_str), "%lld", (long long)seconds);
+    const char *args[] = { "EXPIRE", key, sec_str };
+    size_t lens[] = { 6, key ? strlen(key) : 0, strlen(sec_str) };
+    frame_reply r;
+    beat_status s = exec_args(c, args, lens, 3, -1, &r);
+    if (s == BEAT_OK && existed) *existed = r.found;
+    frame_reply_free(&r);
+    return s;
+}
+
+beat_status beat_ttl(beat_client *c, const char *key, int64_t *seconds) {
+    const char *args[] = { "TTL", key };
+    size_t lens[] = { 3, key ? strlen(key) : 0 };
+    frame_reply r;
+    beat_status s = exec_args(c, args, lens, 2, -1, &r);
+    if (s == BEAT_OK && seconds) *seconds = r.total;
+    frame_reply_free(&r);
+    return s;
+}
+
+static beat_status incrby_common(beat_client *c, const char *verb,
+                                 const char *key, int64_t delta,
+                                 int64_t *total) {
+    char delta_str[32];
+    snprintf(delta_str, sizeof(delta_str), "%lld", (long long)delta);
+    const char *args[] = { verb, key, delta_str };
+    size_t lens[] = { strlen(verb), key ? strlen(key) : 0,
+                      strlen(delta_str) };
+    frame_reply r;
+    beat_status s = exec_args(c, args, lens, 3, -1, &r);
+    if (s == BEAT_OK && total) *total = r.total;
+    frame_reply_free(&r);
+    return s;
+}
+
+beat_status beat_incrby(beat_client *c, const char *key,
+                        int64_t delta, int64_t *total) {
+    return incrby_common(c, "INCRBY", key, delta, total);
+}
+
+beat_status beat_decr(beat_client *c, const char *key,
+                      int64_t delta, int64_t *total) {
+    return incrby_common(c, "DECR", key, delta, total);
 }
 
 /* ---------- connection pool ---------- */

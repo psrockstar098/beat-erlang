@@ -19,9 +19,13 @@
 // prebuilt lines): the SDK is faster on most workloads and leaner
 // per connection (see docs/sdk.md). Trade-off: a goroutine blocked
 // waiting for a reply holds an OS thread, so thousands of mostly
-// idle clients cost more threads than the netpoller path; pass
-// Options{NoFastPath: true} for that shape. Non-Linux platforms use
-// the net.Conn path automatically.
+// idle clients cost more threads than the netpoller path, so the
+// SDK auto-selects: at most maxFastClients (64) blocking-fd
+// clients per process; further clients use net.Conn + netpoller
+// automatically, which wins at many-connection scale without any
+// flag. Options{NoFastPath: true} forces netpoller,
+// Options{ForceFastPath: true} forces blocking-fd past the cap.
+// Non-Linux platforms use the net.Conn path automatically.
 //
 // Other hot-path choices: commands are appended into a reused write
 // buffer and sent in one write; the last single command line is
@@ -36,12 +40,43 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
 	"os"
+	"strconv"
+	"sync/atomic"
 	"time"
 )
+
+// maxFastClients caps blocking-fd clients per process. Each one
+// can hold an OS thread while waiting for a reply; past a few
+// hundred, thread churn loses to the netpoller (measured
+// many-conn ramp). Auto-select keeps the default winning at
+// every scale with no flag.
+const maxFastClients = 64
+
+var fastClientCount atomic.Int64
+
+// claimFastSlot reserves a fast-path slot; false = use netpoller.
+func claimFastSlot(force bool) bool {
+	if force {
+		fastClientCount.Add(1)
+		return true
+	}
+	for {
+		n := fastClientCount.Load()
+		if n >= maxFastClients {
+			return false
+		}
+		if fastClientCount.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+}
+
+func releaseFastSlot() { fastClientCount.Add(-1) }
 
 // Typed errors. Server -ERR replies come back as *ServerError.
 var (
@@ -63,6 +98,15 @@ type Options struct {
 	// NoFastPath disables the Linux blocking-fd fast path and uses
 	// net.Conn + netpoller (better for thousands of idle clients).
 	NoFastPath bool
+	// ForceFastPath (alias FastPath) keeps the blocking-fd fast
+	// path even past the process-wide auto-select cap (64 fast
+	// clients). Default
+	// auto-select already wins both few-conn (fast path) and
+	// many-conn (netpoller) shapes; force only if measured.
+	ForceFastPath bool
+	// FastPath is an alias for ForceFastPath: opt into the
+	// blocking-fd path past the auto-select cap.
+	FastPath bool
 	// BusyPollMicros is the SO_BUSY_POLL budget on the fast path
 	// (0 = off, the default; >0 = busy-poll that many microseconds
 	// for the reply, trading CPU for latency on idle machines).
@@ -74,6 +118,11 @@ type Options struct {
 	// connections use the net.Conn path (no blocking-fd fast
 	// path: the fd would carry ciphertext, not protocol lines).
 	TLS *tls.Config
+	// Protocol 2 negotiates HELLO 2 binary framing after
+	// dialing: values/messages may be arbitrary bytes up to
+	// 1 MiB (SetBytes/HSetBytes/PublishBytes), GET/HGET
+	// return them verbatim. 0/1 = v1 line protocol.
+	Protocol int
 }
 
 type Client struct {
@@ -86,14 +135,17 @@ type Client struct {
 	lineBuf []byte // only for replies longer than rbuf
 
 	timeout    time.Duration
-	deadlineAt time.Time // net.Conn path only
+	deadlineAt  time.Time // net.Conn path only
+	deadlineOps uint32    // refreshDeadline amortization counter
 	closed     bool
+	fastSlot   bool    // holds a fastClientCount slot
+	v2         bool    // HELLO 2 negotiated
 	addr       string  // for Reconnect
 	opts       Options // for Reconnect
 
 	// Prepared-line cache: last command built per kind, reused when
 	// the same kind+key+value repeats (already validated).
-	cache [7]struct {
+	cache [kindCount]struct {
 		key, value string
 		line       []byte
 		valid      bool
@@ -159,7 +211,7 @@ func ConnectContext(ctx context.Context, addr string, opts Options) (*Client, er
 		addr:    addr,
 		opts:    opts,
 	}
-	if opts.TLS == nil && !opts.NoFastPath {
+	if opts.TLS == nil && !opts.NoFastPath && claimFastSlot(opts.ForceFastPath || opts.FastPath) {
 		if fd, ok := fastFd(conn, opts.Timeout, opts.BusyPollMicros); ok {
 			// fastFd dup'd the socket and switched it to blocking
 			// mode; the original net.Conn shares the file status
@@ -167,7 +219,31 @@ func ConnectContext(ctx context.Context, addr string, opts Options) (*Client, er
 			_ = conn.Close()
 			c.conn = nil
 			c.fd = fd
+			c.fastSlot = true
+		} else {
+			releaseFastSlot()
 		}
+	}
+	if opts.Protocol == 2 {
+		// HELLO 2 handshake in v1 framing, then framed.
+		c.refreshDeadline()
+		if err := c.writeAll([]byte("HELLO 2\n")); err != nil {
+			_ = c.closeTransport()
+			return nil, wrapIO(err)
+		}
+		line, err := c.readLine()
+		if err != nil {
+			_ = c.closeTransport()
+			return nil, wrapIO(err)
+		}
+		if string(line) != "+HELLO 2" {
+			_ = c.closeTransport()
+			if res := parseReply(kindPing, line); res.Err != nil {
+				return nil, res.Err
+			}
+			return nil, ErrProtocol
+		}
+		c.v2 = true
 	}
 	return c, nil
 }
@@ -179,8 +255,13 @@ func (c *Client) Close() error {
 	if !c.closed {
 		c.closed = true
 		c.refreshDeadline()
-		_ = c.writeAll([]byte("QUIT\n"))
-		_, _ = c.readLine()
+		if c.v2 {
+			// Framed QUIT, no reply.
+			_ = c.writeAll([]byte{0, 0, 0, 10, 1, 0, 0, 0, 4, 'Q', 'U', 'I', 'T'})
+		} else {
+			_ = c.writeAll([]byte("QUIT\n"))
+			_, _ = c.readLine()
+		}
 	}
 	return c.closeTransport()
 }
@@ -192,6 +273,10 @@ func (c *Client) IsClosed() bool { return c.closed }
 
 // closeTransport releases the fd/conn without QUIT. Idempotent.
 func (c *Client) closeTransport() error {
+	if c.fastSlot {
+		c.fastSlot = false
+		releaseFastSlot()
+	}
 	if c.fd >= 0 {
 		fd := c.fd
 		c.fd = -1
@@ -222,6 +307,13 @@ func (c *Client) interrupt() {
 func (c *Client) refreshDeadline() {
 	if c.fd >= 0 || c.timeout <= 0 {
 		return // fast path: SO_RCVTIMEO/SO_SNDTIMEO set at connect
+	}
+	// Amortize time.Now(): the deadline only needs refreshing
+	// every timeout/2, so checking the clock every 64 ops is
+	// plenty for timeouts >= 100ms (hot netpoller path).
+	c.deadlineOps++
+	if c.timeout >= 100*time.Millisecond && c.deadlineOps&63 != 0 {
+		return
 	}
 	now := time.Now()
 	if now.Sub(c.deadlineAt) < c.timeout/2 {
@@ -273,13 +365,33 @@ const (
 	kindIncr
 	kindAddSet
 	kindHasSet
+	kindDelSet
+	kindCard
+	kindMembers
+	kindExpire
+	kindTTL
+	kindIncrBy
+	kindDecr
+	kindPublish
+	kindHSet
+	kindHGet
+	kindHDel
+	kindHGetAll
+	kindHLen
+	kindHIncrBy
+	kindChannels
+	kindCount
 )
 
 // Cmd is one pipelined command. Build with Ping/Get/Set/Del/Incr/AddSet/HasSet.
 type Cmd struct {
-	kind  cmdKind
-	key   string
-	value string
+	kind   cmdKind
+	key    string
+	value  string
+	field  string // hash field / channels pattern
+	num    int64  // expire seconds / incrby+hincrby delta
+	raw    string // binary value (hasRaw), HELLO 2 only
+	hasRaw bool
 }
 
 func Ping() Cmd                     { return Cmd{kind: kindPing} }
@@ -289,30 +401,167 @@ func Del(key string) Cmd            { return Cmd{kind: kindDel, key: key} }
 func Incr(key string) Cmd           { return Cmd{kind: kindIncr, key: key} }
 func AddSet(key, member string) Cmd { return Cmd{kind: kindAddSet, key: key, value: member} }
 func HasSet(key, member string) Cmd { return Cmd{kind: kindHasSet, key: key, value: member} }
+func DelSet(key, member string) Cmd { return Cmd{kind: kindDelSet, key: key, value: member} }
+func Card(key string) Cmd           { return Cmd{kind: kindCard, key: key} }
+func Members(key string) Cmd        { return Cmd{kind: kindMembers, key: key} }
+func Expire(key string, seconds int64) Cmd {
+	return Cmd{kind: kindExpire, key: key, num: seconds}
+}
+func TTL(key string) Cmd { return Cmd{kind: kindTTL, key: key} }
+func IncrBy(key string, delta int64) Cmd {
+	return Cmd{kind: kindIncrBy, key: key, num: delta}
+}
+func Decr(key string) Cmd { return Cmd{kind: kindDecr, key: key} }
+func Publish(channel, message string) Cmd {
+	return Cmd{kind: kindPublish, key: channel, value: message}
+}
+
+// PublishBytes is Publish with a binary message (Protocol 2).
+func PublishBytes(channel string, message []byte) Cmd {
+	return Cmd{kind: kindPublish, key: channel, raw: string(message), hasRaw: true}
+}
+func HSet(key, field, value string) Cmd {
+	return Cmd{kind: kindHSet, key: key, field: field, value: value}
+}
+
+// HSetBytes is HSet with a binary value (Protocol 2).
+func HSetBytes(key, field string, value []byte) Cmd {
+	return Cmd{kind: kindHSet, key: key, field: field, raw: string(value), hasRaw: true}
+}
+func HGet(key, field string) Cmd { return Cmd{kind: kindHGet, key: key, field: field} }
+func HDel(key, field string) Cmd { return Cmd{kind: kindHDel, key: key, field: field} }
+func HGetAll(key string) Cmd     { return Cmd{kind: kindHGetAll, key: key} }
+func HLen(key string) Cmd        { return Cmd{kind: kindHLen, key: key} }
+func HIncrBy(key, field string, delta int64) Cmd {
+	return Cmd{kind: kindHIncrBy, key: key, field: field, num: delta}
+}
+
+// Channels lists channels with exact subscribers; pattern ""
+// means no filter.
+func Channels(pattern string) Cmd { return Cmd{kind: kindChannels, field: pattern} }
 
 var cmdPrefix = [...]string{
-	kindPing:   "PING\n",
-	kindGet:    "GET ",
-	kindSet:    "SET ",
-	kindDel:    "DEL ",
-	kindIncr:   "INCR ",
-	kindAddSet: "ADDSET ",
-	kindHasSet: "HASSET ",
+	kindPing:     "PING\n",
+	kindGet:      "GET ",
+	kindSet:      "SET ",
+	kindDel:      "DEL ",
+	kindIncr:     "INCR ",
+	kindAddSet:   "ADDSET ",
+	kindHasSet:   "HASSET ",
+	kindDelSet:   "DELSET ",
+	kindCard:     "CARD ",
+	kindMembers:  "MEMBERS ",
+	kindExpire:   "EXPIRE ",
+	kindTTL:      "TTL ",
+	kindIncrBy:   "INCRBY ",
+	kindDecr:     "DECR ",
+	kindPublish:  "PUBLISH ",
+	kindHSet:     "HSET ",
+	kindHGet:     "HGET ",
+	kindHDel:     "HDEL ",
+	kindHGetAll:  "HGETALL ",
+	kindHLen:     "HLEN ",
+	kindHIncrBy:  "HINCRBY ",
+	kindChannels: "CHANNELS",
+}
+
+// cmdVerb is the bare verb for frame encoding.
+var cmdVerb = [...]string{
+	kindPing: "PING", kindGet: "GET", kindSet: "SET", kindDel: "DEL",
+	kindIncr: "INCR", kindAddSet: "ADDSET", kindHasSet: "HASSET",
+	kindDelSet: "DELSET", kindCard: "CARD", kindMembers: "MEMBERS",
+	kindExpire: "EXPIRE", kindTTL: "TTL", kindIncrBy: "INCRBY",
+	kindDecr: "DECR", kindPublish: "PUBLISH", kindHSet: "HSET",
+	kindHGet: "HGET", kindHDel: "HDEL", kindHGetAll: "HGETALL",
+	kindHLen: "HLEN", kindHIncrBy: "HINCRBY", kindChannels: "CHANNELS",
+}
+
+// validValue is the v1 value/message rule: printable ASCII
+// (space excluded, it is the separator), 1..4096 bytes.
+func validValue(v string) bool {
+	if len(v) == 0 || len(v) > 4096 {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] < 0x21 || v[i] > 0x7e {
+			return false
+		}
+	}
+	return true
 }
 
 func appendCmd(buf []byte, cmd Cmd) ([]byte, error) {
+	if cmd.hasRaw {
+		return buf, ErrInvalidToken // binary values need Protocol 2
+	}
 	switch cmd.kind {
 	case kindPing:
 		return append(buf, "PING\n"...), nil
-	case kindGet, kindDel, kindIncr:
+	case kindChannels:
+		if cmd.field == "" {
+			return append(buf, "CHANNELS\n"...), nil
+		}
+		if !validToken(cmd.field) {
+			return buf, ErrInvalidToken
+		}
+		buf = append(buf, "CHANNELS "...)
+		buf = append(buf, cmd.field...)
+		return append(buf, '\n'), nil
+	case kindGet, kindDel, kindIncr, kindCard, kindMembers, kindTTL,
+		kindDecr, kindHGetAll, kindHLen:
 		if !validToken(cmd.key) {
 			return buf, ErrInvalidToken
 		}
 		buf = append(buf, cmdPrefix[cmd.kind]...)
 		buf = append(buf, cmd.key...)
 		return append(buf, '\n'), nil
-	default:
-		if !validToken(cmd.key) || !validToken(cmd.value) {
+	case kindExpire, kindIncrBy:
+		if !validToken(cmd.key) {
+			return buf, ErrInvalidToken
+		}
+		buf = append(buf, cmdPrefix[cmd.kind]...)
+		buf = append(buf, cmd.key...)
+		buf = append(buf, ' ')
+		buf = strconv.AppendInt(buf, cmd.num, 10)
+		return append(buf, '\n'), nil
+	case kindHGet, kindHDel:
+		if !validToken(cmd.key) || !validToken(cmd.field) {
+			return buf, ErrInvalidToken
+		}
+		buf = append(buf, cmdPrefix[cmd.kind]...)
+		buf = append(buf, cmd.key...)
+		buf = append(buf, ' ')
+		buf = append(buf, cmd.field...)
+		return append(buf, '\n'), nil
+	case kindHIncrBy:
+		if !validToken(cmd.key) || !validToken(cmd.field) {
+			return buf, ErrInvalidToken
+		}
+		buf = append(buf, cmdPrefix[cmd.kind]...)
+		buf = append(buf, cmd.key...)
+		buf = append(buf, ' ')
+		buf = append(buf, cmd.field...)
+		buf = append(buf, ' ')
+		buf = strconv.AppendInt(buf, cmd.num, 10)
+		return append(buf, '\n'), nil
+	case kindHSet:
+		if !validToken(cmd.key) || !validToken(cmd.field) ||
+			!validValue(cmd.value) {
+			return buf, ErrInvalidToken
+		}
+		buf = append(buf, cmdPrefix[cmd.kind]...)
+		buf = append(buf, cmd.key...)
+		buf = append(buf, ' ')
+		buf = append(buf, cmd.field...)
+		buf = append(buf, ' ')
+		buf = append(buf, cmd.value...)
+		return append(buf, '\n'), nil
+	default: // two-token kinds; SET/PUBLISH value budget is 4096
+		valueOK := validToken(cmd.value)
+		if cmd.kind == kindSet || cmd.kind == kindPublish {
+			valueOK = validValue(cmd.value)
+		}
+		if !validToken(cmd.key) || !valueOK {
 			return buf, ErrInvalidToken
 		}
 		buf = append(buf, cmdPrefix[cmd.kind]...)
@@ -323,12 +572,115 @@ func appendCmd(buf []byte, cmd Cmd) ([]byte, error) {
 	}
 }
 
+// appendFrameCmd encodes one HELLO 2 request frame. Binary
+// values (hasRaw) up to 1 MiB; string values are sent as-is
+// (UTF-8 bytes) up to 1 MiB; tokens stay printable 1..256.
+func appendFrameCmd(buf []byte, cmd Cmd) ([]byte, error) {
+	args := make([]string, 0, 4)
+	args = append(args, cmdVerb[cmd.kind])
+	token := func(t string) error {
+		if !validToken(t) {
+			return ErrInvalidToken
+		}
+		args = append(args, t)
+		return nil
+	}
+	value := func() error {
+		v := cmd.value
+		if cmd.hasRaw {
+			v = cmd.raw
+		}
+		if len(v) > 1048576 {
+			return ErrInvalidToken
+		}
+		args = append(args, v)
+		return nil
+	}
+	var err error
+	switch cmd.kind {
+	case kindPing:
+	case kindChannels:
+		if cmd.field != "" {
+			err = token(cmd.field)
+		}
+	case kindGet, kindDel, kindIncr, kindCard, kindMembers, kindTTL,
+		kindDecr, kindHGetAll, kindHLen:
+		err = token(cmd.key)
+	case kindExpire, kindIncrBy:
+		if err = token(cmd.key); err == nil {
+			args = append(args, strconv.FormatInt(cmd.num, 10))
+		}
+	case kindHGet, kindHDel:
+		if err = token(cmd.key); err == nil {
+			err = token(cmd.field)
+		}
+	case kindHIncrBy:
+		if err = token(cmd.key); err == nil {
+			if err = token(cmd.field); err == nil {
+				args = append(args, strconv.FormatInt(cmd.num, 10))
+			}
+		}
+	case kindHSet:
+		if err = token(cmd.key); err == nil {
+			if err = token(cmd.field); err == nil {
+				err = value()
+			}
+		}
+	case kindSet, kindPublish:
+		if err = token(cmd.key); err == nil {
+			err = value()
+		}
+	default:
+		if err = token(cmd.key); err == nil {
+			err = token(cmd.value)
+		}
+	}
+	if err != nil {
+		return buf, err
+	}
+	payloadLen := 1
+	for _, a := range args {
+		payloadLen += 4 + len(a)
+	}
+	var hdr [4]byte
+	binary.BigEndian.PutUint32(hdr[:], uint32(payloadLen))
+	buf = append(buf, hdr[:]...)
+	buf = append(buf, byte(len(args)))
+	for _, a := range args {
+		binary.BigEndian.PutUint32(hdr[:], uint32(len(a)))
+		buf = append(buf, hdr[:]...)
+		buf = append(buf, a...)
+	}
+	return buf, nil
+}
+
+func (c *Client) appendWire(buf []byte, cmd Cmd) ([]byte, error) {
+	if c.v2 {
+		return appendFrameCmd(buf, cmd)
+	}
+	return appendCmd(buf, cmd)
+}
+
 // Result is one command's outcome in a pipeline.
 type Result struct {
 	Err   error
 	Found bool
 	Value string
 	Total int64
+	// Items is an array reply (MEMBERS/HGETALL flat pairs/
+	// CHANNELS). Bytes is a binary bulk reply (Protocol 2
+	// GET/HGET; Value mirrors it as a string).
+	Items []string
+	Bytes []byte
+}
+
+// truncateLine caps reply bytes echoed in protocol errors
+// (a 4096-byte value must not leak whole into logs).
+func truncateLine(line []byte) string {
+	if len(line) > 32 {
+		return string(line[:32]) + "..."
+	}
+	return string(line)
 }
 
 func parseReply(kind cmdKind, line []byte) Result {
@@ -336,7 +688,7 @@ func parseReply(kind cmdKind, line []byte) Result {
 		line = line[:n-1]
 	}
 	if len(line) == 0 {
-		return Result{Err: fmt.Errorf("%w: %q", ErrProtocol, string(line))}
+		return Result{Err: fmt.Errorf("%w: %q", ErrProtocol, truncateLine(line))}
 	}
 	switch line[0] {
 	case '-':
@@ -355,32 +707,158 @@ func parseReply(kind cmdKind, line []byte) Result {
 			return Result{}
 		}
 	case '$':
-		if kind == kindGet {
+		if kind == kindGet || kind == kindHGet {
 			if string(line) == "$-1" {
 				return Result{Found: false}
 			}
-			if len(line)-1 <= 256 {
+			if len(line)-1 <= 4096 {
 				return Result{Found: true, Value: string(line[1:])}
 			}
 		}
 	case ':':
-		switch kind {
-		case kindDel, kindHasSet:
-			if string(line) == ":1" {
-				return Result{Found: true}
-			}
-			if string(line) == ":0" {
-				return Result{Found: false}
-			}
-		case kindIncr:
-			if len(line) > 1 {
-				if n, ok := parseInt(line[1:]); ok {
-					return Result{Total: n}
-				}
+		if len(line) > 1 {
+			if n, ok := parseInt(line[1:]); ok {
+				return Result{Found: n != 0, Total: n}
 			}
 		}
 	}
-	return Result{Err: fmt.Errorf("%w: %q", ErrProtocol, string(line))}
+	return Result{Err: fmt.Errorf("%w: %q", ErrProtocol, truncateLine(line))}
+}
+
+// parseFrameReply parses one HELLO 2 reply payload.
+func parseFrameReply(kind cmdKind, payload []byte) Result {
+	if len(payload) == 0 {
+		return Result{Err: ErrProtocol}
+	}
+	body := payload[1:]
+	switch payload[0] {
+	case '+':
+		if kind == kindPing && string(body) == "PONG" {
+			return Result{}
+		}
+		if (kind == kindSet || kind == kindAddSet) && string(body) == "OK" {
+			return Result{}
+		}
+		return Result{Value: string(body)}
+	case '-':
+		msg := string(body)
+		if len(msg) >= 4 && msg[:4] == "ERR " {
+			msg = msg[4:]
+		}
+		return Result{Err: &ServerError{Message: msg}}
+	case ':':
+		if len(body) != 8 {
+			return Result{Err: ErrProtocol}
+		}
+		n := int64(binary.BigEndian.Uint64(body))
+		return Result{Found: n != 0, Total: n}
+	case '$':
+		if len(body) < 4 {
+			return Result{Err: ErrProtocol}
+		}
+		ln := binary.BigEndian.Uint32(body)
+		if ln == 0xFFFFFFFF {
+			return Result{Found: false}
+		}
+		if int(ln) != len(body)-4 {
+			return Result{Err: ErrProtocol}
+		}
+		b := append([]byte(nil), body[4:]...)
+		return Result{Found: true, Value: string(b), Bytes: b}
+	case '*':
+		if len(body) < 4 {
+			return Result{Err: ErrProtocol}
+		}
+		n := binary.BigEndian.Uint32(body)
+		items := make([]string, 0, n)
+		off := 4
+		for i := uint32(0); i < n; i++ {
+			if off+4 > len(body) {
+				return Result{Err: ErrProtocol}
+			}
+			ln := int(binary.BigEndian.Uint32(body[off:]))
+			off += 4
+			if off+ln > len(body) {
+				return Result{Err: ErrProtocol}
+			}
+			items = append(items, string(body[off:off+ln]))
+			off += ln
+		}
+		if off != len(body) {
+			return Result{Err: ErrProtocol}
+		}
+		return Result{Items: items}
+	}
+	return Result{Err: ErrProtocol}
+}
+
+// readFull fills b exactly from the buffered stream + socket.
+func (c *Client) readFull(b []byte) error {
+	for len(b) > 0 {
+		if c.lo < c.hi {
+			n := copy(b, c.rbuf[c.lo:c.hi])
+			c.lo += n
+			if c.lo == c.hi {
+				c.lo, c.hi = 0, 0
+			}
+			b = b[n:]
+			continue
+		}
+		n, err := c.read(b)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return os.ErrClosed
+		}
+		b = b[n:]
+	}
+	return nil
+}
+
+// readReply reads one complete reply: a v2 frame, or a v1
+// line plus any *n array item lines.
+func (c *Client) readReply(kind cmdKind) (Result, error) {
+	if c.v2 {
+		var hdr [4]byte
+		if err := c.readFull(hdr[:]); err != nil {
+			return Result{}, err
+		}
+		ln := binary.BigEndian.Uint32(hdr[:])
+		if ln == 0 || ln > 268435456 {
+			return Result{}, ErrProtocol
+		}
+		payload := make([]byte, ln)
+		if err := c.readFull(payload); err != nil {
+			return Result{}, err
+		}
+		res := parseFrameReply(kind, payload)
+		return res, res.Err
+	}
+	line, err := c.readLine()
+	if err != nil {
+		return Result{}, err
+	}
+	if len(line) > 0 && line[0] == '*' {
+		n, ok := parseInt(line[1:])
+		if !ok || n < 0 || n > 1<<24 {
+			return Result{Err: ErrProtocol}, ErrProtocol
+		}
+		items := make([]string, 0, n)
+		for i := int64(0); i < n; i++ {
+			item, err := c.readLine()
+			if err != nil {
+				return Result{}, err
+			}
+			if len(item) == 0 || item[0] != '$' {
+				return Result{Err: ErrProtocol}, ErrProtocol
+			}
+			items = append(items, string(item[1:]))
+		}
+		return Result{Items: items}, nil
+	}
+	res := parseReply(kind, line)
+	return res, res.Err
 }
 
 func parseInt(b []byte) (int64, bool) {
@@ -491,7 +969,7 @@ func (c *Client) PipelineInto(cmds []Cmd, results []Result) ([]Result, error) {
 		buf = c.wbuf[:0]
 		var err error
 		for _, cmd := range cmds {
-			buf, err = appendCmd(buf, cmd)
+			buf, err = c.appendWire(buf, cmd)
 			if err != nil {
 				c.wbuf = buf
 				return nil, err
@@ -513,25 +991,12 @@ func (c *Client) PipelineInto(cmds []Cmd, results []Result) ([]Result, error) {
 		results = results[:len(cmds)]
 	}
 	for i, cmd := range cmds {
-		// Inline buffer scan: most replies are already buffered.
-		for {
-			if j := bytes.IndexByte(c.rbuf[c.lo:c.hi], '\n'); j >= 0 {
-				line := c.rbuf[c.lo : c.lo+j]
-				c.lo += j + 1
-				if c.lo == c.hi {
-					c.lo, c.hi = 0, 0
-				}
-				parseReplyInto(cmd.kind, line, &results[i])
-				break
-			}
-			line, err := c.readLine()
-			if err != nil {
-				c.closed = true
-				return results[:i], wrapIO(err)
-			}
-			parseReplyInto(cmd.kind, line, &results[i])
-			break
+		res, err := c.readReply(cmd.kind)
+		if err != nil && res.Err == nil {
+			c.closed = true
+			return results[:i], wrapIO(err)
 		}
+		results[i] = res
 	}
 	return results, nil
 }
@@ -542,34 +1007,36 @@ func (c *Client) one(cmd Cmd) (Result, error) {
 	if c.closed {
 		return Result{}, ErrClosed
 	}
+	simple := !c.v2 && cmd.field == "" && !cmd.hasRaw && cmd.num == 0
 	ent := &c.cache[cmd.kind]
-	if ent.valid && ent.key == cmd.key && ent.value == cmd.value {
+	if simple && ent.valid && ent.key == cmd.key && ent.value == cmd.value {
 		c.refreshDeadline()
 		if err := c.writeAll(ent.line); err != nil {
 			c.closed = true
 			return Result{}, wrapIO(err)
 		}
 	} else {
-		buf, err := appendCmd(c.wbuf[:0], cmd)
+		buf, err := c.appendWire(c.wbuf[:0], cmd)
 		c.wbuf = buf
 		if err != nil {
 			return Result{}, err
 		}
-		ent.key, ent.value = cmd.key, cmd.value
-		ent.line = append(ent.line[:0], buf...)
-		ent.valid = true
+		if simple {
+			ent.key, ent.value = cmd.key, cmd.value
+			ent.line = append(ent.line[:0], buf...)
+			ent.valid = true
+		}
 		c.refreshDeadline()
 		if err := c.writeAll(buf); err != nil {
 			c.closed = true
 			return Result{}, wrapIO(err)
 		}
 	}
-	line, err := c.readLine()
-	if err != nil {
+	res, err := c.readReply(cmd.kind)
+	if err != nil && res.Err == nil {
 		c.closed = true
 		return Result{}, wrapIO(err)
 	}
-	res := parseReply(cmd.kind, line)
 	return res, res.Err
 }
 
@@ -592,45 +1059,17 @@ func (c *Client) GetBytes(key string, buf []byte) ([]byte, bool, error) {
 }
 
 func (c *Client) getBytesCmd(cmd Cmd, buf []byte) ([]byte, bool, error) {
-	if c.closed {
-		return buf, false, ErrClosed
-	}
-	ent := &c.cache[cmd.kind]
-	if ent.valid && ent.key == cmd.key && ent.value == cmd.value {
-		c.refreshDeadline()
-		if err := c.writeAll(ent.line); err != nil {
-			c.closed = true
-			return buf, false, wrapIO(err)
-		}
-	} else {
-		wbuf, err := appendCmd(c.wbuf[:0], cmd)
-		c.wbuf = wbuf
-		if err != nil {
-			return buf, false, wrapIO(err)
-		}
-		ent.key, ent.value = cmd.key, cmd.value
-		ent.line = append(ent.line[:0], wbuf...)
-		ent.valid = true
-		c.refreshDeadline()
-		if err := c.writeAll(wbuf); err != nil {
-			c.closed = true
-			return buf, false, wrapIO(err)
-		}
-	}
-	line, err := c.readLine()
+	r, err := c.one(cmd)
 	if err != nil {
-		c.closed = true
-		return buf, false, wrapIO(err)
+		return buf, false, err
 	}
-	if len(line) > 0 && line[0] == '$' {
-		if string(line) == "$-1" {
-			return buf, false, nil
-		}
-		if len(line)-1 <= 256 {
-			return append(buf, line[1:]...), true, nil
-		}
+	if !r.Found {
+		return buf, false, nil
 	}
-	return buf, false, parseReply(kindGet, line).Err
+	if r.Bytes != nil {
+		return append(buf, r.Bytes...), true, nil
+	}
+	return append(buf, r.Value...), true, nil
 }
 
 func (c *Client) Set(key, value string) error {
@@ -660,10 +1099,120 @@ func (c *Client) HasSet(key, member string) (bool, error) {
 	return r.Found, err
 }
 
+// DelSet reports whether the member was present and removed.
+func (c *Client) DelSet(key, member string) (bool, error) {
+	r, err := c.one(DelSet(key, member))
+	return r.Found, err
+}
+
+func (c *Client) Card(key string) (int64, error) {
+	r, err := c.one(Card(key))
+	return r.Total, err
+}
+
+func (c *Client) Members(key string) ([]string, error) {
+	r, err := c.one(Members(key))
+	return r.Items, err
+}
+
+// Expire reports whether the key existed.
+func (c *Client) Expire(key string, seconds int64) (bool, error) {
+	r, err := c.one(Expire(key, seconds))
+	return r.Found, err
+}
+
+func (c *Client) TTL(key string) (int64, error) {
+	r, err := c.one(TTL(key))
+	return r.Total, err
+}
+
+func (c *Client) IncrBy(key string, delta int64) (int64, error) {
+	r, err := c.one(IncrBy(key, delta))
+	return r.Total, err
+}
+
+func (c *Client) Decr(key string) (int64, error) {
+	r, err := c.one(Decr(key))
+	return r.Total, err
+}
+
+// Publish returns the LOCAL receiver count (cross-node
+// delivery is at-most-once and not counted).
+func (c *Client) Publish(channel, message string) (int64, error) {
+	r, err := c.one(Publish(channel, message))
+	return r.Total, err
+}
+
+// HSet reports whether the field is new.
+func (c *Client) HSet(key, field, value string) (bool, error) {
+	r, err := c.one(HSet(key, field, value))
+	return r.Found, err
+}
+
+// HGet returns the field value (binary-safe with Protocol 2
+// via Result.Bytes / HGetBytes) and whether it exists.
+func (c *Client) HGet(key, field string) (string, bool, error) {
+	r, err := c.one(HGet(key, field))
+	return r.Value, r.Found, err
+}
+
+func (c *Client) HGetBytes(key, field string, buf []byte) ([]byte, bool, error) {
+	return c.getBytesCmd(HGet(key, field), buf)
+}
+
+// HDel reports whether the field was present and removed.
+func (c *Client) HDel(key, field string) (bool, error) {
+	r, err := c.one(HDel(key, field))
+	return r.Found, err
+}
+
+// HGetAll returns the whole hash as a map (empty when absent).
+func (c *Client) HGetAll(key string) (map[string]string, error) {
+	r, err := c.one(HGetAll(key))
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(r.Items)/2)
+	for i := 0; i+1 < len(r.Items); i += 2 {
+		out[r.Items[i]] = r.Items[i+1]
+	}
+	return out, nil
+}
+
+func (c *Client) HLen(key string) (int64, error) {
+	r, err := c.one(HLen(key))
+	return r.Total, err
+}
+
+// HIncrBy returns the exact new field value.
+func (c *Client) HIncrBy(key, field string, delta int64) (int64, error) {
+	r, err := c.one(HIncrBy(key, field, delta))
+	return r.Total, err
+}
+
+// Channels lists sorted channels with exact subscribers;
+// pattern "" means no filter.
+func (c *Client) Channels(pattern string) ([]string, error) {
+	r, err := c.one(Channels(pattern))
+	return r.Items, err
+}
+
 // []byte variants: for callers building keys/values in a reused
 // buffer (no string-concat allocation). Same validation and errors.
 
 func (c *Client) oneBytes(kind cmdKind, key, value []byte) (Result, error) {
+	if c.v2 {
+		// Binary value for SET; token value otherwise.
+		cmd := Cmd{kind: kind, key: string(key)}
+		if value != nil {
+			if kind == kindSet {
+				cmd.raw, cmd.hasRaw = string(value), true
+			} else {
+				cmd.value = string(value)
+			}
+		}
+		return c.one(cmd)
+	}
 	if c.closed {
 		return Result{}, ErrClosed
 	}
@@ -683,46 +1232,20 @@ func (c *Client) oneBytes(kind cmdKind, key, value []byte) (Result, error) {
 		c.closed = true
 		return Result{}, wrapIO(err)
 	}
-	line, err := c.readLine()
-	if err != nil {
+	res, err := c.readReply(kind)
+	if err != nil && res.Err == nil {
 		c.closed = true
 		return Result{}, wrapIO(err)
 	}
-	res := parseReply(kind, line)
 	return res, res.Err
 }
 
 // GetKeyBytes is GetBytes with a []byte key.
 func (c *Client) GetKeyBytes(key, buf []byte) ([]byte, bool, error) {
-	if c.closed {
-		return buf, false, ErrClosed
-	}
 	if !validTokenBytes(key) {
 		return buf, false, ErrInvalidToken
 	}
-	wbuf := append(c.wbuf[:0], "GET "...)
-	wbuf = append(wbuf, key...)
-	wbuf = append(wbuf, '\n')
-	c.wbuf = wbuf
-	c.refreshDeadline()
-	if err := c.writeAll(wbuf); err != nil {
-		c.closed = true
-		return buf, false, wrapIO(err)
-	}
-	line, err := c.readLine()
-	if err != nil {
-		c.closed = true
-		return buf, false, wrapIO(err)
-	}
-	if len(line) > 0 && line[0] == '$' {
-		if string(line) == "$-1" {
-			return buf, false, nil
-		}
-		if len(line)-1 <= 256 {
-			return append(buf, line[1:]...), true, nil
-		}
-	}
-	return buf, false, parseReply(kindGet, line).Err
+	return c.getBytesCmd(Get(string(key)), buf)
 }
 
 func (c *Client) SetBytes(key, value []byte) error {
@@ -762,52 +1285,8 @@ func cmdsEqual(a, b []Cmd) bool {
 	return true
 }
 
-// parseReplyInto fills r in place (pipeline hot path: no Result
-// construction/copy per reply).
+// parseReplyInto fills r in place (kept for compatibility;
+// the pipeline reads complete replies via readReply).
 func parseReplyInto(kind cmdKind, line []byte, r *Result) {
-	*r = Result{}
-	if n := len(line); n > 0 && line[n-1] == '\r' {
-		line = line[:n-1]
-	}
-	if len(line) > 0 {
-		switch line[0] {
-		case '+':
-			if kind == kindPing && string(line) == "+PONG" {
-				return
-			}
-			if (kind == kindSet || kind == kindAddSet) && string(line) == "+OK" {
-				return
-			}
-		case '$':
-			if kind == kindGet {
-				if string(line) == "$-1" {
-					return
-				}
-				if len(line)-1 <= 256 {
-					r.Found = true
-					r.Value = string(line[1:])
-					return
-				}
-			}
-		case ':':
-			switch kind {
-			case kindDel, kindHasSet:
-				if string(line) == ":1" {
-					r.Found = true
-					return
-				}
-				if string(line) == ":0" {
-					return
-				}
-			case kindIncr:
-				if len(line) > 1 {
-					if n, ok := parseInt(line[1:]); ok {
-						r.Total = n
-						return
-					}
-				}
-			}
-		}
-	}
 	*r = parseReply(kind, line)
 }

@@ -55,9 +55,9 @@
                 %% reversed [{From, Reply, [WalTerm], [BroadcastOp]}]
                 batch = [] :: list(),
                 batch_len = 0 :: non_neg_integer(),
-                %% {kv|counter|orset|expire, Key} ->
-                %%   {value, V} | {P, N} | Set | {value, DeadlineMs}
-                %%   | deleted
+                %% {kv|counter|orset|hash|expire, Key} ->
+                %%   {value, V} | {P, N} | Set | HashMap
+                %%   | {value, DeadlineMs} | deleted
                 overlay = #{} :: map(),
                 paused = false :: boolean(),
                 %% reversed [{From, Req}] queued while paused (snapshot)
@@ -377,6 +377,63 @@ compute({expire, Key0, Seconds}, S) ->
             Terms = [{expire, Key, DeadlineMs}],
             {batched, 1, Terms, Terms, S#state{overlay = Overlay}}
     end;
+compute({hset, Key0, Field0, Value0}, S) ->
+    Key = binary:copy(Key0), Field = binary:copy(Field0),
+    Value = binary:copy(Value0),
+    {WasExpired, Overlay0} = fresh_overlay(Key, S),
+    Map = current_hash(Key, S),
+    IsNew = case maps:is_key(Field, Map) of true -> 0; false -> 1 end,
+    Overlay = maps:put({hash, Key}, maps:put(Field, Value, Map),
+                       Overlay0),
+    Terms = del_first(WasExpired, Key) ++ [{hset, Key, Field, Value}],
+    {batched, IsNew, Terms, Terms, S#state{overlay = Overlay}};
+compute({hdel, Key0, Field0}, S) ->
+    Key = binary:copy(Key0), Field = binary:copy(Field0),
+    Map = current_hash(Key, S),
+    case maps:is_key(Field, Map) of
+        false ->
+            {immediate, 0, S};
+        true ->
+            Rest = maps:remove(Field, Map),
+            Overlay = case map_size(Rest) of
+                          0 -> maps:put({hash, Key}, deleted,
+                                        S#state.overlay);
+                          _ -> maps:put({hash, Key}, Rest,
+                                        S#state.overlay)
+                      end,
+            Terms = [{hdel, Key, Field}],
+            {batched, 1, Terms, Terms, S#state{overlay = Overlay}}
+    end;
+compute({hincrby, Key0, Field0, Delta}, S) ->
+    Key = binary:copy(Key0), Field = binary:copy(Field0),
+    {WasExpired, Overlay0} = fresh_overlay(Key, S),
+    Map = current_hash(Key, S),
+    Current = case maps:find(Field, Map) of
+                  error -> {ok, 0};
+                  {ok, Bin} -> parse_strict_i64(Bin)
+              end,
+    case Current of
+        error ->
+            {immediate, {error, not_integer}, S};
+        {ok, N} ->
+            Total = N + Delta,
+            case Total >= ?MIN_I64 andalso Total =< ?MAX_I64 of
+                false ->
+                    {immediate, {error, overflow}, S};
+                true ->
+                    Value = integer_to_binary(Total),
+                    Overlay = maps:put({hash, Key},
+                                       maps:put(Field, Value, Map),
+                                       Overlay0),
+                    %% Absolute result logged/replicated (LWW
+                    %% per field under concurrency; sequential
+                    %% exact -- docs/protocol.md).
+                    Terms = del_first(WasExpired, Key) ++
+                                [{hset, Key, Field, Value}],
+                    {batched, Total, Terms, Terms,
+                     S#state{overlay = Overlay}}
+            end
+    end;
 compute({apply_remote, Op}, S) ->
     {WalTerms, Overlay} = apply_remote_op(Op, S),
     {batched, ok, WalTerms, [], S#state{overlay = Overlay}}.
@@ -389,7 +446,38 @@ del_first(false, _Key) -> [].
 
 delete_overlay(Key, Overlay) ->
     lists:foldl(fun(Type, Acc) -> maps:put({Type, Key}, deleted, Acc) end,
-                Overlay, [kv, counter, orset, expire]).
+                Overlay, [kv, counter, orset, hash, expire]).
+
+%% Strict decimal i64, same rule as the wire parser: optional
+%% '-', no '+', no leading zeros except "0" ("-0" is 0).
+parse_strict_i64(<<"-", Rest/binary>>) ->
+    case parse_strict_uint(Rest) of
+        {ok, N} when N =< 9223372036854775808 -> {ok, -N};
+        _ -> error
+    end;
+parse_strict_i64(Bin) ->
+    case parse_strict_uint(Bin) of
+        {ok, N} when N =< ?MAX_I64 -> {ok, N};
+        _ -> error
+    end.
+
+parse_strict_uint(<<"0">>) -> {ok, 0};
+parse_strict_uint(<<C, _/binary>> = Bin) when C >= $1, C =< $9 ->
+    case valid_digits(Bin) of
+        true ->
+            N = binary_to_integer(Bin),
+            case N =< 9223372036854775808 of
+                true -> {ok, N};
+                false -> error
+            end;
+        false -> error
+    end;
+parse_strict_uint(_) -> error.
+
+valid_digits(<<>>) -> true;
+valid_digits(<<C, Rest/binary>>) when C >= $0, C =< $9 ->
+    valid_digits(Rest);
+valid_digits(_) -> false.
 
 %% If the key is expired, stage deletion of every namespace so
 %% the mutation starts from a clean key. Returns whether it was
@@ -450,6 +538,18 @@ apply_remote_op({addset, Key, Member, Tag}, S) ->
     NewSet = beat_crdt:orset_add(current_orset(Key, S), Member, Tag),
     {[{addset, Key, Member, Tag}],
      maps:put({orset, Key}, NewSet, S#state.overlay)};
+apply_remote_op({hset, Key, Field, Value}, S) ->
+    Map = current_hash(Key, S),
+    {[{hset, Key, Field, Value}],
+     maps:put({hash, Key}, maps:put(Field, Value, Map),
+              S#state.overlay)};
+apply_remote_op({hdel, Key, Field}, S) ->
+    Rest = maps:remove(Field, current_hash(Key, S)),
+    Overlay = case map_size(Rest) of
+                  0 -> maps:put({hash, Key}, deleted, S#state.overlay);
+                  _ -> maps:put({hash, Key}, Rest, S#state.overlay)
+              end,
+    {[{hdel, Key, Field}], Overlay};
 apply_remote_op({orset, Key, Adds, Removes}, S) ->
     Merged = beat_crdt:orset_merge(current_orset(Key, S), {Adds, Removes}),
     {[{orset, Key, element(1, Merged), element(2, Merged)}],
@@ -463,7 +563,7 @@ exists(Key, S) ->
                               {ok, _} -> true;
                               error -> ets:member(?TABLE, {Type, Key})
                           end
-                  end, [kv, counter, orset]).
+                  end, [kv, counter, orset, hash]).
 
 current_counter(Key, S) ->
     case expired(Key, S) of
@@ -492,6 +592,21 @@ current_orset(Key, S) ->
                     case ets:lookup(?TABLE, {orset, Key}) of
                         [{_, Set}] -> Set;
                         [] -> beat_crdt:orset_new()
+                    end
+            end
+    end.
+
+current_hash(Key, S) ->
+    case expired(Key, S) of
+        true -> #{};
+        false ->
+            case maps:find({hash, Key}, S#state.overlay) of
+                {ok, deleted} -> #{};
+                {ok, Map} -> Map;
+                error ->
+                    case ets:lookup(?TABLE, {hash, Key}) of
+                        [{_, Map}] -> Map;
+                        [] -> #{}
                     end
             end
     end.

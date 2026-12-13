@@ -10,6 +10,13 @@
 %%   {kv_op, NodeId, GossipPort, Op} one replicated mutation
 %%   {state_req, NodeId, GossipPort} anti-entropy request
 %%   {state, NodeId, GossipPort, [Op]} state dump chunk
+%%   {pub, OriginId, SenderId, SenderGossipPort, Seq, Channel, Msg}
+%%     cross-node PUBLISH forward (at-most-once per node via
+%%     a bounded {OriginId, Seq} dedupe ring; forwarded to
+%%     every peer, dedupe stops loops)
+%%   {subs, NodeId, GossipPort, [Channel]}
+%%     exact-subscription channel announcement for CHANNELS
+%%     (every 5s; receivers expire it after 15s)
 %%     (anti-entropy / join; a full dump is sent as several
 %%     chunks so one frame stays small)
 %%
@@ -49,7 +56,8 @@
 -module(beat_gossip).
 -behaviour(gen_server).
 
--export([start_link/3, start_link/4, broadcast/1, members/0]).
+-export([start_link/3, start_link/4, broadcast/1, members/0,
+         publish_forward/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -define(PING_INTERVAL_MS, 1000).
@@ -70,7 +78,7 @@
 %% Hardening caps (cheap, off the client serving path): one gossip
 %% TCP frame, peer-set size, ops per state chunk, members per
 %% message, and how long a gossip TCP reader waits for a frame.
--define(MAX_FRAME_BYTES, 1048576).
+-define(MAX_FRAME_BYTES, 2162688).
 -define(MAX_PEERS, 128).
 -define(MAX_STATE_OPS, 8192).
 -define(STATE_CHUNK_BYTES, 49152).
@@ -96,6 +104,10 @@
                 %% {Ip, Port} -> {NextTryMonotonicMs, Failures}
                 connect_backoff = #{} :: #{term() => {integer(), non_neg_integer()}},
                 seq :: non_neg_integer(),
+                pub_seq = 0 :: non_neg_integer(),
+                %% {OriginId, Seq} -> true, FIFO-evicted ring
+                pub_seen = #{} :: map(),
+                pub_seen_q = queue:new() :: queue:queue(),
                 pending :: #{non_neg_integer() => {term(), reference()}},
                 %% sockets bound (peers configured or --gossip)
                 enabled = false :: boolean(),
@@ -135,6 +147,19 @@ note_peers(_PeerMap) ->
     ok.
 
 members() -> gen_server:call(?MODULE, members).
+
+%% Forward a local PUBLISH to peers (beat_pubsub hook).
+%% No-op with no peers / gossip down.
+publish_forward(Channel, Msg) ->
+    case persistent_term:get(beat_gossip_has_peers, false) of
+        false -> ok;
+        true ->
+            case whereis(?MODULE) of
+                undefined -> ok;
+                _Pid -> gen_server:cast(?MODULE,
+                                        {publish_forward, Channel, Msg})
+            end
+    end.
 
 %% ------------------------------------------------------------------
 %% gen_server
@@ -218,6 +243,7 @@ init({TcpPort, DataDir, Peers, GossipFlag}) ->
     erlang:send_after(0, self(), join_tick),
     erlang:send_after(?PING_INTERVAL_MS, self(), ping_tick),
     erlang:send_after(?ANTI_ENTROPY_MS, self(), anti_entropy_tick),
+    erlang:send_after(?ANTI_ENTROPY_MS, self(), subs_tick),
     {ok, S}.
 
 handle_call(members, _From, S) ->
@@ -236,6 +262,16 @@ handle_cast({broadcast, Op}, S) ->
                                                  S#state.gossip_port, Op}),
                              Acc2
                      end, S, maps:values(S#state.peers)),
+    {noreply, S2};
+handle_cast({publish_forward, Channel, Msg}, S) ->
+    Seq = S#state.pub_seq + 1,
+    S1 = mark_pub_seen(S#state{pub_seq = Seq}, S#state.node_id, Seq),
+    Term = {pub, S#state.node_id, S#state.node_id,
+            S#state.gossip_port, Seq, Channel, Msg},
+    S2 = lists:foldl(fun(P, Acc) ->
+                             {_, Acc2} = send_msg(Acc, P, Term),
+                             Acc2
+                     end, S1, maps:values(S1#state.peers)),
     {noreply, S2};
 handle_cast({tcp_msg, Term, PeerIp}, S) ->
     {noreply, handle_tcp_msg(Term, PeerIp, S)};
@@ -257,6 +293,22 @@ handle_info(ping_tick, S) ->
 handle_info(anti_entropy_tick, S) ->
     S2 = maybe_anti_entropy(S),
     erlang:send_after(?ANTI_ENTROPY_MS, self(), anti_entropy_tick),
+    erlang:send_after(?ANTI_ENTROPY_MS, self(), subs_tick),
+    {noreply, S2};
+handle_info(subs_tick, S) ->
+    S2 = case maps:size(S#state.peers) of
+             0 -> S;
+             _ ->
+                 Channels = lists:sublist(beat_pubsub:local_channels(),
+                                          4096),
+                 Term = {subs, S#state.node_id, S#state.gossip_port,
+                         Channels},
+                 lists:foldl(fun(P, Acc) ->
+                                     {_, Acc2} = send_msg(Acc, P, Term),
+                                     Acc2
+                             end, S, maps:values(S#state.peers))
+         end,
+    erlang:send_after(?ANTI_ENTROPY_MS, self(), subs_tick),
     {noreply, S2};
 handle_info({ping_timeout, Seq}, S) ->
     case maps:take(Seq, S#state.pending) of
@@ -354,6 +406,21 @@ handle_datagram({state, FromId, GossipPort, Ops}, Ip, Port, S) ->
         true -> apply_state(S, Ops);
         false -> S
     end;
+handle_datagram({pub, OriginId, FromId, GossipPort, Seq, Channel, Msg},
+                Ip, Port, S) ->
+    case valid_sender(FromId, GossipPort)
+         andalso beat_kv:valid_node_id(OriginId)
+         andalso Port =:= GossipPort
+         andalso authorized(S, Ip, GossipPort, FromId) of
+        true -> handle_pub(S, OriginId, Seq, Channel, Msg);
+        false -> S
+    end;
+handle_datagram({subs, FromId, GossipPort, Channels}, Ip, Port, S) ->
+    case valid_sender(FromId, GossipPort) andalso Port =:= GossipPort
+         andalso authorized(S, Ip, GossipPort, FromId) of
+        true -> handle_subs(S, FromId, Channels);
+        false -> S
+    end;
 handle_datagram(_Unknown, _Ip, _Port, S) -> S.
 
 %% ------------------------------------------------------------------
@@ -413,7 +480,74 @@ handle_tcp_msg({state, FromId, GossipPort, Ops}, PeerIp, S) ->
         true -> apply_state(S, Ops);
         false -> S
     end;
+handle_tcp_msg({pub, OriginId, FromId, GossipPort, Seq, Channel, Msg},
+               PeerIp, S) ->
+    case valid_sender(FromId, GossipPort)
+         andalso beat_kv:valid_node_id(OriginId)
+         andalso authorized(S, PeerIp, GossipPort, FromId) of
+        true -> handle_pub(S, OriginId, Seq, Channel, Msg);
+        false -> S
+    end;
+handle_tcp_msg({subs, FromId, GossipPort, Channels}, PeerIp, S) ->
+    case valid_sender(FromId, GossipPort)
+         andalso authorized(S, PeerIp, GossipPort, FromId) of
+        true -> handle_subs(S, FromId, Channels);
+        false -> S
+    end;
 handle_tcp_msg(_Unknown, _PeerIp, S) -> S.
+
+%% Cross-node publish: dedupe {Origin, Seq}, deliver locally,
+%% forward verbatim to every peer (dedupe stops loops,
+%% origin included). At-most-once, no persistence.
+handle_pub(S, OriginId, Seq, Channel, Msg) ->
+    case valid_seq(Seq) andalso beat_kv:valid_token(Channel)
+         andalso is_binary(Msg) andalso byte_size(Msg) =< 49152 of
+        false -> S;
+        true ->
+            case maps:is_key({OriginId, Seq}, S#state.pub_seen) of
+                true -> S;
+                false ->
+                    S1 = mark_pub_seen(S, OriginId, Seq),
+                    _ = beat_pubsub:publish_local(Channel, Msg),
+                    Term = {pub, OriginId, S#state.node_id,
+                            S#state.gossip_port, Seq, Channel, Msg},
+                    lists:foldl(
+                      fun(P, Acc) ->
+                              {_, Acc2} = send_msg(Acc, P, Term),
+                              Acc2
+                      end, S1, maps:values(S1#state.peers))
+            end
+    end.
+
+%% Bounded dedupe ring: FIFO eviction past 4096 entries.
+mark_pub_seen(S, OriginId, Seq) ->
+    Key = {OriginId, Seq},
+    case maps:is_key(Key, S#state.pub_seen) of
+        true -> S;
+        false ->
+            Seen = maps:put(Key, true, S#state.pub_seen),
+            Q = queue:in(Key, S#state.pub_seen_q),
+            case maps:size(Seen) > 4096 of
+                false -> S#state{pub_seen = Seen, pub_seen_q = Q};
+                true ->
+                    {{value, Old}, Q2} = queue:out(Q),
+                    S#state{pub_seen = maps:remove(Old, Seen),
+                            pub_seen_q = Q2}
+            end
+    end.
+
+handle_subs(S, FromId, Channels) ->
+    case valid_channels(Channels, 4096) of
+        true ->
+            beat_pubsub:announce_remote(FromId, Channels),
+            S;
+        false -> S
+    end.
+
+valid_channels([], _Left) -> true;
+valid_channels([C | Rest], Left) when Left > 0 ->
+    beat_kv:valid_token(C) andalso valid_channels(Rest, Left - 1);
+valid_channels(_Other, _Left) -> false.
 
 %% ------------------------------------------------------------------
 %% Message validation + sender authorization
@@ -684,7 +818,10 @@ maybe_anti_entropy(S) ->
 %% TCP is used when UDP is unusable on this host, or when the peer
 %% is dead over UDP (it may still be reachable over TCP).
 send_msg(S, #peer{addr = Ip, gossip_port = Port} = P, Term) ->
-    UseTcp = (not S#state.udp_ok) orelse (P#peer.status =:= dead),
+    %% Binary values can exceed a datagram: large terms ride
+    %% TCP instead of truncating/failing over UDP.
+    UseTcp = (not S#state.udp_ok) orelse (P#peer.status =:= dead)
+        orelse byte_size(term_to_binary(Term)) > 60000,
     case UseTcp of
         true -> send_tcp(S, Ip, Port, Term);
         false ->
@@ -696,7 +833,8 @@ send_msg(S, #peer{addr = Ip, gossip_port = Port} = P, Term) ->
 
 %% Send to an address (join/members/state replies). Same rule.
 send_msg_to(S, Ip, Port, Term) ->
-    case S#state.udp_ok of
+    case S#state.udp_ok
+         andalso byte_size(term_to_binary(Term)) =< 60000 of
         true ->
             case gen_udp:send(S#state.sock, Ip, Port, term_to_binary(Term)) of
                 ok -> {ok, S};

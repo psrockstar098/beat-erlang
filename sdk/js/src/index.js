@@ -69,9 +69,11 @@ const TO_PONG = (v) => {
 const TO_MEMBERS = (v) => {
   if (v === null) return [];
   if (Array.isArray(v)) {
-    for (const x of v)
-      if (typeof x !== "string") throw err("protocol", `beat: unexpected MEMBERS reply ${JSON.stringify(v)}`);
-    return v;
+    return v.map((x) => {
+      if (typeof x === "string") return x;
+      if (Buffer.isBuffer(x)) return x.toString("utf8"); // HELLO 2 bulk
+      throw err("protocol", `beat: unexpected MEMBERS reply ${JSON.stringify(v)}`);
+    });
   }
   if (typeof v === "string") return v === "" ? [] : v.split(/[ ,]+/).filter(Boolean);
   throw err("protocol", `beat: unexpected MEMBERS reply ${JSON.stringify(v)}`);
@@ -86,7 +88,8 @@ function makeEntry(resolve, reject, map, line) {
 // Extensible: cmd("ANYNAME", ...args) works for any current/future
 // protocol command; typed constructors below are thin wrappers.
 export function cmd(name, ...args) {
-  return { name, args: args.map(String) };
+  // Buffer/Uint8Array args pass through (HELLO 2 binary values).
+  return { name, args: args.map((a) => (Buffer.isBuffer(a) || a instanceof Uint8Array ? a : String(a))) };
 }
 export const pingCmd = () => cmd("PING");
 export const getCmd = (key) => cmd("GET", key);
@@ -103,6 +106,14 @@ export const cardCmd = (key) => cmd("CARD", key);
 export const membersCmd = (key) => cmd("MEMBERS", key);
 export const incrByCmd = (key, delta) => cmd("INCRBY", key, delta);
 export const decrCmd = (key) => cmd("DECR", key);
+export const hsetCmd = (key, field, value) => cmd("HSET", key, field, value);
+export const hgetCmd = (key, field) => cmd("HGET", key, field);
+export const hdelCmd = (key, field) => cmd("HDEL", key, field);
+export const hgetAllCmd = (key) => cmd("HGETALL", key);
+export const hlenCmd = (key) => cmd("HLEN", key);
+export const hincrByCmd = (key, field, delta) => cmd("HINCRBY", key, field, delta);
+export const channelsCmd = (pattern) =>
+  pattern === undefined ? cmd("CHANNELS") : cmd("CHANNELS", pattern);
 
 /** Reusable pipeline builder (twin of Go Batch / C beat_cmd array). */
 export class Batch {
@@ -125,6 +136,13 @@ export class Batch {
   members(k) { return this.add(membersCmd(k)); }
   incrBy(k, d) { return this.add(incrByCmd(k, d)); }
   decr(k) { return this.add(decrCmd(k)); }
+  hset(k, f, v) { return this.add(hsetCmd(k, f, v)); }
+  hget(k, f) { return this.add(hgetCmd(k, f)); }
+  hdel(k, f) { return this.add(hdelCmd(k, f)); }
+  hgetAll(k) { return this.add(hgetAllCmd(k)); }
+  hlen(k) { return this.add(hlenCmd(k)); }
+  hincrBy(k, f, d) { return this.add(hincrByCmd(k, f, d)); }
+  channels(pattern) { return this.add(channelsCmd(pattern)); }
   command(name, ...args) { return this.add(cmd(name, ...args)); }
   get length() { return this.cmds.length; }
   reset() { this.cmds.length = 0; this.version++; return this; }
@@ -139,11 +157,49 @@ function buildLine(c) {
     const a = c.args[i];
     // SET value / PUBLISH message may be 1-4096 bytes (docs/protocol.md);
     // every other token is 1-256.
-    const max = (c.name === "SET" || c.name === "PUBLISH") && i === c.args.length - 1 ? 4096 : 256;
+    const max = (c.name === "SET" || c.name === "PUBLISH" || c.name === "HSET") && i === c.args.length - 1 ? 4096 : 256;
     if (!validToken(a, max)) throw invalidToken();
     line += " " + a;
   }
   return line + "\n";
+}
+
+// Build one HELLO 2 request frame: u32be payload len, u8 argc,
+// argc x (u32be len + bytes). Values (SET/PUBLISH/HSET last arg)
+// may be Buffer/Uint8Array or string, 0..1 MiB arbitrary bytes;
+// every other arg is a printable token.
+const BINARY_VALUE_CMDS = new Set(["SET", "PUBLISH", "HSET"]);
+function buildFrame(c) {
+  if (!c || !CMD_NAME.test(c.name)) throw invalidToken();
+  const args = [Buffer.from(c.name, "ascii")];
+  for (let i = 0; i < c.args.length; i++) {
+    const a = c.args[i];
+    const isValue = BINARY_VALUE_CMDS.has(c.name) && i === c.args.length - 1;
+    if (Buffer.isBuffer(a) || a instanceof Uint8Array) {
+      if (!isValue || a.length > 1048576) throw invalidToken();
+      args.push(Buffer.from(a));
+    } else if (isValue) {
+      const b = Buffer.from(String(a), "utf8");
+      if (b.length > 1048576) throw invalidToken();
+      args.push(b);
+    } else {
+      if (!validToken(a)) throw invalidToken();
+      args.push(Buffer.from(a, "ascii"));
+    }
+  }
+  if (args.length > 8) throw invalidToken();
+  let payloadLen = 1;
+  for (const a of args) payloadLen += 4 + a.length;
+  const frame = Buffer.alloc(4 + payloadLen);
+  frame.writeUInt32BE(payloadLen, 0);
+  frame[4] = args.length;
+  let off = 5;
+  for (const a of args) {
+    frame.writeUInt32BE(a.length, off);
+    a.copy(frame, off + 4);
+    off += 4 + a.length;
+  }
+  return frame;
 }
 
 // Parse one reply in place in s[start..end) — no line slice, the
@@ -185,8 +241,11 @@ function snapEqual(snap, cmds) {
   for (let i = 0; i < snap.length; i++) {
     const a = snap[i], b = cmds[i];
     if (a.name !== b.name || a.args.length !== b.args.length) return false;
-    for (let j = 0; j < a.args.length; j++)
-      if (a.args[j] !== b.args[j]) return false;
+    for (let j = 0; j < a.args.length; j++) {
+      const x = a.args[j], y = b.args[j];
+      if (x !== y && !(Buffer.isBuffer(x) && Buffer.isBuffer(y) && x.equals(y)))
+        return false;
+    }
   }
   return true;
 }
@@ -195,6 +254,8 @@ function snapEqual(snap, cmds) {
 export class Client {
   #sock = null;
   #buf = ""; // leftover partial line (replies are ASCII, <= 8192+)
+  #v2 = false; // HELLO 2 negotiated (opts.protocol === 2)
+  #frameBuf = Buffer.alloc(0); // leftover partial frame bytes
   #pending = null; // FIFO of makeEntry() objects (general path, lazy)
   #head = 0;
   // Sole in-flight op on an idle connection (seq fast path): fields,
@@ -261,18 +322,40 @@ export class Client {
       });
       sock.once(readyEvent, () => {
         if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", onAbort);
         this.#sock = sock;
         this.#closed = false;
         this.#buf = "";
+        this.#v2 = false;
+        this.#frameBuf = Buffer.alloc(0);
         sock.on("data", (d) => this.#onData(d));
         sock.on("error", (e) => this.#failAll(err("io", `beat: io error: ${e.message}`, e)));
         sock.on("close", () => {
           if (!this.#closed) this.#failAll(err("io", "beat: connection closed by peer"));
         });
-        resolve();
+        if (this.#opts.protocol === 2) {
+          // HELLO 2 handshake in v1 framing, then framed. The
+          // internal enqueue reply is the +HELLO 2 status line;
+          // leftover buffered bytes become frame input.
+          this.#enqueue("HELLO 2\n", null, true).then((v) => {
+            if (settled) return;
+            if (v !== "HELLO 2") return fail(err("protocol", `beat: expected +HELLO 2, got ${JSON.stringify(v)}`));
+            settled = true;
+            clearTimeout(timer);
+            signal?.removeEventListener("abort", onAbort);
+            this.#v2 = true;
+            if (this.#buf) {
+              const leftover = Buffer.from(this.#buf, "latin1");
+              this.#buf = "";
+              this.#onFrameData(leftover);
+            }
+            resolve();
+          }, fail);
+        } else {
+          settled = true;
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        }
       });
     });
   }
@@ -294,7 +377,9 @@ export class Client {
     try {
       // Best-effort QUIT, bounded so close() never hangs on a dead peer.
       await Promise.race([
-        this.#enqueue("QUIT\n", null, true).catch(() => {}),
+        (this.#v2
+          ? Promise.resolve(this.#sock?.write(Buffer.from([0, 0, 0, 10, 1, 0, 0, 0, 4, 81, 85, 73, 84])))
+          : this.#enqueue("QUIT\n", null, true)).catch(() => {}),
         new Promise((r) => setTimeout(r, 250).unref?.()),
       ]);
     } finally {
@@ -327,6 +412,7 @@ export class Client {
   }
 
   #onData(d) {
+    if (this.#v2) return this.#onFrameData(d);
     // Replies are printable ASCII; latin1 keeps byte==char, no decode cost surprises.
     const chunk = d.toString("latin1");
     const s = this.#buf ? this.#buf + chunk : chunk;
@@ -358,6 +444,114 @@ export class Client {
     this.#buf = start ? s.slice(start) : s;
     if (this.#buf.length > 65536) // no legit reply is this long without \n
       this.#failAll(err("protocol", "beat: reply line too long"));
+  }
+
+  #onFrameData(d) {
+    let buf = this.#frameBuf.length ? Buffer.concat([this.#frameBuf, d]) : d;
+    for (;;) {
+      if (buf.length < 4) break;
+      const payloadLen = buf.readUInt32BE(0);
+      if (payloadLen === 0 || payloadLen > 268435456) {
+        this.#failAll(err("protocol", "beat: reply frame too large"));
+        return;
+      }
+      if (buf.length < 4 + payloadLen) break;
+      const payload = buf.subarray(4, 4 + payloadLen);
+      buf = buf.subarray(4 + payloadLen);
+      this.#onFrame(payload);
+      if (this.#closed) { this.#frameBuf = Buffer.alloc(0); return; }
+    }
+    this.#frameBuf = buf;
+  }
+
+  #onFrame(payload) {
+    const p = this.#pending?.[this.#head];
+    if (!p) { this.#failAll(err("protocol", "beat: unsolicited reply frame")); return; }
+    if (p.pipe) return this.#onPipeFrame(p, payload);
+    try {
+      const type = payload[0];
+      const body = payload.subarray(1);
+      if (type === 43) this.#settle(p, null, body.toString("utf8")); // +
+      else if (type === 45) { // -
+        const text = body.toString("utf8");
+        throw new ServerError(text.startsWith("ERR ") ? text.slice(4) : text);
+      } else if (type === 58) { // : i64be
+        if (body.length !== 8) throw err("protocol", "beat: bad integer frame");
+        this.#settle(p, null, Number(body.readBigInt64BE(0)));
+      } else if (type === 36) { // $ bulk
+        if (body.length < 4) throw err("protocol", "beat: bad bulk frame");
+        const len = body.readUInt32BE(0);
+        if (len === 0xffffffff) this.#settle(p, null, null);
+        else if (body.length !== 4 + len) throw err("protocol", "beat: bad bulk frame");
+        else this.#settle(p, null, Buffer.from(body.subarray(4)));
+      } else if (type === 42) { // * array of bulks
+        if (body.length < 4) throw err("protocol", "beat: bad array frame");
+        const n = body.readUInt32BE(0);
+        const items = new Array(n);
+        let off = 4;
+        for (let i = 0; i < n; i++) {
+          if (off + 4 > body.length) throw err("protocol", "beat: bad array frame");
+          const len = body.readUInt32BE(off);
+          off += 4;
+          if (off + len > body.length) throw err("protocol", "beat: bad array frame");
+          items[i] = Buffer.from(body.subarray(off, off + len));
+          off += len;
+        }
+        if (off !== body.length) throw err("protocol", "beat: bad array frame");
+        this.#settle(p, null, items);
+      } else {
+        throw err("protocol", `beat: unknown reply frame type ${type}`);
+      }
+    } catch (e) {
+      if (e.kind === "server") this.#settle(p, e);
+      else { this.#settle(p, e); this.#failAll(err("protocol", "beat: reply stream desynced")); }
+    }
+  }
+
+  #onPipeFrame(p, payload) {
+    const pipe = p.pipe;
+    try {
+      const type = payload[0];
+      const body = payload.subarray(1);
+      if (type === 43) pipe.results[pipe.idx++] = { ok: true, value: body.toString("utf8") };
+      else if (type === 45) {
+        const text = body.toString("utf8");
+        pipe.results[pipe.idx++] = {
+          ok: false,
+          error: new ServerError(text.startsWith("ERR ") ? text.slice(4) : text),
+        };
+      } else if (type === 58) {
+        if (body.length !== 8) throw err("protocol", "beat: bad integer frame");
+        pipe.results[pipe.idx++] = { ok: true, value: Number(body.readBigInt64BE(0)) };
+      } else if (type === 36) {
+        if (body.length < 4) throw err("protocol", "beat: bad bulk frame");
+        const len = body.readUInt32BE(0);
+        if (len === 0xffffffff) pipe.results[pipe.idx++] = { ok: true, value: null };
+        else if (body.length !== 4 + len) throw err("protocol", "beat: bad bulk frame");
+        else pipe.results[pipe.idx++] = { ok: true, value: Buffer.from(body.subarray(4)) };
+      } else if (type === 42) {
+        if (body.length < 4) throw err("protocol", "beat: bad array frame");
+        const n = body.readUInt32BE(0);
+        const items = new Array(n);
+        let off = 4;
+        for (let i = 0; i < n; i++) {
+          if (off + 4 > body.length) throw err("protocol", "beat: bad array frame");
+          const len = body.readUInt32BE(off);
+          off += 4;
+          if (off + len > body.length) throw err("protocol", "beat: bad array frame");
+          items[i] = Buffer.from(body.subarray(off, off + len));
+          off += len;
+        }
+        if (off !== body.length) throw err("protocol", "beat: bad array frame");
+        pipe.results[pipe.idx++] = { ok: true, value: items };
+      } else {
+        throw err("protocol", `beat: unknown reply frame type ${type}`);
+      }
+      if (pipe.idx === pipe.results.length) this.#settle(p, null, pipe.results);
+    } catch (e) {
+      this.#settle(p, e);
+      this.#failAll(err("protocol", "beat: reply stream desynced"));
+    }
   }
 
   #onLine(s, start, end) {
@@ -497,7 +691,7 @@ export class Client {
     if (this.#closed || (this.#closing && !internal))
       return Promise.reject(err("closed", "beat: client closed"));
     if (opts?.signal?.aborted) return Promise.reject(err("canceled", "beat: canceled")); // sends nothing
-    if (!internal && !opts?.signal && this.#idle) return this.#singleOp(line, opts, null);
+    if (!this.#v2 && !internal && !opts?.signal && this.#idle) return this.#singleOp(line, opts, null);
     return new Promise((resolve, reject) => {
       this.#pushEntry(makeEntry(resolve, reject, null, line), opts, true);
     });
@@ -572,6 +766,7 @@ export class Client {
     if (this.#closed || !batch || batch.length === 0) return;
     let payload;
     if (batch.length === 1) payload = batch[0].line;
+    else if (this.#v2) payload = Buffer.concat(batch.map((p) => p.line));
     else {
       payload = "";
       for (const p of batch) payload += p.line;
@@ -582,6 +777,7 @@ export class Client {
   }
 
   #lineFor(c) {
+    if (this.#v2) return buildFrame(c); // validates; throws invalid_token
     const last = this.#lastLine;
     if (last && last.name === c.name && last.args.length === c.args.length) {
       let same = true;
@@ -631,7 +827,7 @@ export class Client {
     } else {
       try { lines = cmds.map((c) => this.#lineFor(c)); } // validate all before sending
       catch (e) { return Promise.reject(e); }
-      payload = lines.join("");
+      payload = this.#v2 ? Buffer.concat(lines) : lines.join("");
       this.#pipeCache = {
         snap: cmds.map((c) => ({ name: c.name, args: [...c.args] })),
         lines, payload,
@@ -641,6 +837,18 @@ export class Client {
     if (this.#closed || this.#closing) return Promise.reject(err("closed", "beat: client closed"));
     if (opts?.signal?.aborted) return Promise.reject(err("canceled", "beat: canceled"));
     if (lines.length === 0) return Promise.resolve([]);
+    if (this.#v2) {
+      // Framed pipeline: one pending entry for the whole batch,
+      // replies fill results in place (see #onPipeFrame).
+      return new Promise((done, fail) => {
+        const entry = makeEntry(done, fail, null, "");
+        entry.written = true;
+        entry.pipe = { results: new Array(lines.length), idx: 0 };
+        this.#pushEntry(entry, opts, true, true);
+        this.#flush(); // queued concurrent ops first: wire order = pending order
+        this.#sock.write(payload);
+      });
+    }
     if (!opts?.signal && this.#idle) {
       // Bulk fast path: one collector object, one write, replies
       // parsed straight into the results array.
@@ -681,9 +889,22 @@ export class Client {
   // Fast paths: per-verb prepared-line cache, no cmd object, reply
   // mapped in settle (no extra promise layer).
   #op0(name, opts, map) {
+    if (this.#v2) {
+      const p = this.commandOpts(cmd(name), opts);
+      return map ? p.then(map) : p;
+    }
     return this.#enqueueMapped(`${name}\n`, opts, map);
   }
+  #op3(name, a, b, c, opts, map) {
+    // Three-arg verbs (hash): generic path, v1 line or v2 frame.
+    const p = this.commandOpts(cmd(name, a, b, c), opts);
+    return map ? p.then(map) : p;
+  }
   #op1(name, a, opts, map) {
+    if (this.#v2) {
+      const p = this.commandOpts(cmd(name, a), opts);
+      return map ? p.then(map) : p;
+    }
     const slot = this.#fastCache?.[name];
     let line;
     if (slot && slot.a === a && slot.b === undefined) line = slot.line;
@@ -695,6 +916,10 @@ export class Client {
     return this.#enqueueMapped(line, opts, map);
   }
   #op2(name, a, b, opts, map) {
+    if (this.#v2) {
+      const p = this.commandOpts(cmd(name, a, b), opts);
+      return map ? p.then(map) : p;
+    }
     b = String(b);
     const slot = this.#fastCache?.[name];
     let line;
@@ -709,7 +934,7 @@ export class Client {
   #enqueueMapped(line, opts, map) {
     if (this.#closed || this.#closing) return Promise.reject(err("closed", "beat: client closed"));
     if (opts?.signal?.aborted) return Promise.reject(err("canceled", "beat: canceled"));
-    if (!opts?.signal && this.#idle) return this.#singleOp(line, opts, map ?? null);
+    if (!this.#v2 && !opts?.signal && this.#idle) return this.#singleOp(line, opts, map ?? null);
     return new Promise((resolve, reject) => {
       this.#pushEntry(makeEntry(resolve, reject, map ?? null, line), opts, true);
     });
@@ -718,7 +943,7 @@ export class Client {
   ping(opts) { return this.#op0("PING", opts, TO_PONG); }
   /** -> string value, or null when missing. Counters read as decimal. */
   get(key, opts) {
-    if (!opts && !this.#closed && !this.#closing && this.#idle) {
+    if (!this.#v2 && !opts && !this.#closed && !this.#closing && this.#idle) {
       let line = this.#hotGetLine;
       if (key !== this.#hotGetKey) {
         if (!validToken(key)) return Promise.reject(invalidToken());
@@ -730,6 +955,7 @@ export class Client {
     return this.#op1("GET", key, opts);
   }
   set(key, value, opts) {
+    if (this.#v2) return this.#op2("SET", key, value, opts, TO_VOID);
     if (!opts && !this.#closed && !this.#closing && this.#idle) {
       let line = this.#hotSetLine;
       if (key !== this.#hotSetKey || value !== this.#hotSetVal) {
@@ -746,7 +972,7 @@ export class Client {
   del(key, opts) { return this.#op1("DEL", key, opts, TO_BOOL); }
   /** -> new counter total (number; exact up to 2^53). */
   incr(key, opts) {
-    if (!opts && !this.#closed && !this.#closing && this.#idle) {
+    if (!this.#v2 && !opts && !this.#closed && !this.#closing && this.#idle) {
       let line = this.#hotIncrLine;
       if (key !== this.#hotIncrKey) {
         if (!validToken(key)) return Promise.reject(invalidToken());
@@ -783,6 +1009,38 @@ export class Client {
   }
   /** DECR key -> new counter total. */
   decr(key, opts) { return this.#op1("DECR", key, opts); }
+  /** HSET key field value -> true when the field is new. */
+  hset(key, field, value, opts) { return this.#op3("HSET", key, field, value, opts, TO_BOOL); }
+  /** HGET key field -> value (Buffer with protocol 2) or null. */
+  hget(key, field, opts) { return this.#op2("HGET", key, field, opts); }
+  /** HDEL key field -> true when the field was removed. */
+  hdel(key, field, opts) { return this.#op2("HDEL", key, field, opts, TO_BOOL); }
+  /** HGETALL key -> {field: value} object ({} when absent). */
+  async hgetAll(key, opts) {
+    const items = await this.#op1("HGETALL", key, opts);
+    const out = {};
+    if (Array.isArray(items)) {
+      for (let i = 0; i + 1 < items.length; i += 2) {
+        const f = Buffer.isBuffer(items[i]) ? items[i].toString("utf8") : items[i];
+        out[f] = items[i + 1];
+      }
+    }
+    return out;
+  }
+  /** HLEN key -> field count. */
+  hlen(key, opts) { return this.#op1("HLEN", key, opts); }
+  /** HINCRBY key field delta -> exact new field value. */
+  hincrBy(key, field, delta, opts) {
+    if (!Number.isInteger(delta)) return Promise.reject(invalidToken());
+    return this.#op3("HINCRBY", key, field, delta, opts);
+  }
+  /** CHANNELS [pattern] -> sorted channel names with exact
+   *  subscribers (local + peers' announced). */
+  channels(pattern, opts) {
+    if (pattern === undefined || pattern === null)
+      return this.#op0("CHANNELS", opts, TO_MEMBERS);
+    return this.#op1("CHANNELS", pattern, opts, TO_MEMBERS);
+  }
 
 }
 
@@ -807,6 +1065,7 @@ export async function subscribe(opts, channel, onMessage) {
 
 class Subscription {
   #sock = null; #buf = ""; #acked = false; #closed = false;
+  #v2 = false; #frameBuf = Buffer.alloc(0); #helloDone = false;
   #ackResolve = null; #ackReject = null; #ackTimer = null;
   #waiters = []; #queue = []; #opts; #channel; #onMessage; #endError = null;
   constructor(opts, channel, onMessage) {
@@ -837,9 +1096,11 @@ class Subscription {
       });
       sock.once(tlsOpts ? "secureConnect" : "connect", () => {
         opened = true;
-        sock.write(`SUBSCRIBE ${this.#channel}\n`);
+        if (this.#opts.protocol === 2) sock.write("HELLO 2\n");
+        else sock.write(`${this.#opts.pattern ? "PSUBSCRIBE" : "SUBSCRIBE"} ${this.#channel}\n`);
       });
       sock.on("data", (d) => {
+        if (this.#v2) return this.#onFrameData(d);
         let s = this.#buf + d.toString("latin1");
         let start = 0;
         for (;;) {
@@ -855,7 +1116,60 @@ class Subscription {
       sock.on("close", () => { if (!this.#acked) this.#ackReject?.(err("io", "beat: connection closed by peer")); this.#end(); });
     });
   }
+  #onFrameData(d) {
+    let buf = this.#frameBuf.length ? Buffer.concat([this.#frameBuf, d]) : d;
+    for (;;) {
+      if (buf.length < 4) break;
+      const payloadLen = buf.readUInt32BE(0);
+      if (payloadLen === 0 || payloadLen > 268435456) {
+        this.#end(err("protocol", "beat: reply frame too large"));
+        this.#sock?.destroy();
+        return;
+      }
+      if (buf.length < 4 + payloadLen) break;
+      const payload = buf.subarray(4, 4 + payloadLen);
+      buf = buf.subarray(4 + payloadLen);
+      const type = payload[0];
+      const body = payload.subarray(1);
+      if (type === 33) { // ! delivery
+        const chanLen = body.readUInt32BE(0);
+        const channel = body.subarray(4, 4 + chanLen).toString("utf8");
+        const msgLen = body.readUInt32BE(4 + chanLen);
+        const message = Buffer.from(body.subarray(8 + chanLen, 8 + chanLen + msgLen));
+        const item = { channel, message };
+        this.#onMessage?.(message, channel);
+        const w = this.#waiters.shift();
+        if (w) w.resolve({ value: item, done: false });
+        else this.#queue.push(item);
+      } else if (type === 43 && !this.#acked) { // +OK n ack
+        this.#acked = true;
+        this.#ackResolve?.();
+      } else if (type === 45) {
+        const text = body.toString("utf8");
+        const e = new ServerError(text.startsWith("ERR ") ? text.slice(4) : text);
+        if (!this.#acked) this.#ackReject?.(e);
+        this.#end(e); this.#sock?.destroy(); return;
+      }
+      // other frames (unsubscribe ack) are consumed silently
+    }
+    this.#frameBuf = buf;
+  }
   #onLine(line) {
+    if (this.#opts.protocol === 2 && !this.#helloDone) {
+      if (line === "+HELLO 2") {
+        this.#helloDone = true;
+        this.#v2 = true;
+        const verb = this.#opts.pattern ? "PSUBSCRIBE" : "SUBSCRIBE";
+        this.#sock.write(buildFrame(cmd(verb, this.#channel)));
+        return;
+      }
+      const e = line.startsWith("-ERR")
+        ? new ServerError(line.slice(4).replace(/^ /, ""))
+        : err("protocol", `beat: expected +HELLO 2, got ${JSON.stringify(line)}`);
+      this.#ackReject?.(e);
+      this.#end(e); this.#sock?.destroy();
+      return;
+    }
     if (!this.#acked) {
       if (line.startsWith("-ERR")) {
         const e = new ServerError(line.slice(4).replace(/^ /, ""));
@@ -892,7 +1206,14 @@ class Subscription {
   async close() {
     if (this.#closed) return;
     if (!this.#acked) this.#ackReject?.(err("closed", "beat: subscription closed"));
-    try { this.#sock?.write(`UNSUBSCRIBE ${this.#channel}\n`); } catch {}
+    try {
+      if (this.#v2) {
+        const verb = this.#opts.pattern ? "PUNSUBSCRIBE" : "UNSUBSCRIBE";
+        this.#sock?.write(buildFrame(cmd(verb, this.#channel)));
+      } else {
+        this.#sock?.write(`${this.#opts.pattern ? "PUNSUBSCRIBE" : "UNSUBSCRIBE"} ${this.#channel}\n`);
+      }
+    } catch {}
     this.#end();
     this.#sock?.destroy();
   }
@@ -1072,6 +1393,8 @@ function normalizeOpts(opts = {}) {
     timeoutMs: opts.timeoutMs ?? 0, // 0 = no timeout (Go/C parity)
     tls: opts.tls ?? null, // {ca, cert, key, servername, rejectUnauthorized}
     signal: opts.signal ?? null,
+    protocol: opts.protocol === 2 ? 2 : 1, // 2 = HELLO 2 binary framing
+    pattern: !!opts.pattern, // subscribe(): PSUBSCRIBE glob
     // Source address to bind before connecting. Many-connection
     // clients spread across loopback aliases (127.0.0.1..8) to get
     // a fresh ephemeral-port space per source IP.
