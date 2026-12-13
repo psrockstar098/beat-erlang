@@ -189,12 +189,10 @@ sdk_pool(Opts, Val, Ops) ->
     Per = Ops div 32,
     Parent = self(),
     [spawn(fun() ->
-                   [beat_v2_pool:with_client(Pool, fun(C) ->
-                        case I rem 2 of
-                            0 -> beat_v2:get(C, <<"bench:k">>);
-                            1 -> beat_v2:set(C, <<"bench:k">>, Val)
-                        end
-                    end) || I <- lists:seq(1, Per)],
+                   [case I rem 2 of
+                        0 -> beat_v2_pool:get(Pool, <<"bench:k">>);
+                        1 -> beat_v2_pool:set(Pool, <<"bench:k">>, Val)
+                    end || I <- lists:seq(1, Per)],
                    Parent ! done
            end) || _ <- lists:seq(1, 32)],
     [receive done -> ok end || _ <- lists:seq(1, 32)],

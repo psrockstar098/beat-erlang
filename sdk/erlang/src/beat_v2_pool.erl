@@ -7,6 +7,16 @@
 %%% Lazy dial, broken-client discard, FIFO waiters, borrower-death
 %%% reclaim. The pool never retries an operation.
 %%%
+%%% Direct ops (get/set/incr/del/publish) take an ETS fast lane when
+%%% an idle client is available and the pool is plain-TCP without
+%%% ping_on_acquire: borrow/checkin are atomic ETS take/insert in
+%%% the caller, no gen_server hop, no monitor, no socket ownership
+%%% transfer (passive sockets are driven by the borrower; the pool
+%%% keeps ownership). Trade-off: a borrower killed mid-op leaks
+%%% that slot until pool restart -- with_client/checkout keep the
+%%% monitored, reclaiming path. When no idle client is free (or
+%%% waiters are queued) direct ops fall back to with_client.
+%%%
 %%% Options (map or proplist): all beat_v2:connect/1 options plus
 %%%   size           :: pos_integer() (default 16)
 %%%   prewarm        :: boolean() (default false)
@@ -19,13 +29,14 @@
 
 -export([start_link/1, start/1, stop/1, checkout/1, checkout/2,
          try_checkout/1, checkin/2, checkin/3, with_client/2, with_client/3,
-         stats/1]).
+         stats/1, get/2, set/3, incr/2, del/2, publish/3]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -record(state, {opts, size, idle = [],        %% [{Client, DetachedState}]
                 out = #{},                    %% Ref -> {Pid, MonRef}
                 waiters = queue:new(),        %% {From, Pid, MonRef}
-                total = 0}).
+                total = 0,
+                fast = undefined}).           %% {EtsTid, WaiterAtomics}
 
 start_link(Opts) -> gen_server:start_link(?MODULE, Opts, []).
 start(Opts) -> gen_server:start(?MODULE, Opts, []).
@@ -103,6 +114,82 @@ with_client(Pool, Timeout, Fun) ->
 
 stats(Pool) -> gen_server:call(Pool, stats).
 
+%% Direct ops on the ETS fast lane (see module doc); fall back to
+%% the monitored with_client path when no idle client is free.
+get(Pool, Key) -> direct(Pool, fun(C) -> beat_v2:get(C, Key) end).
+set(Pool, Key, Val) -> direct(Pool, fun(C) -> beat_v2:set(C, Key, Val) end).
+incr(Pool, Key) -> direct(Pool, fun(C) -> beat_v2:incr(C, Key) end).
+del(Pool, Key) -> direct(Pool, fun(C) -> beat_v2:del(C, Key) end).
+publish(Pool, Ch, Msg) ->
+    direct(Pool, fun(C) -> beat_v2:publish(C, Ch, Msg) end).
+
+direct(Pool, Fun) ->
+    case fast_borrow(Pool) of
+        {ok, Client, Fast} ->
+            try Fun(Client) of
+                Result ->
+                    fast_return(Pool, Client, Fast,
+                                beat_v2:is_closed(Client)),
+                    Result
+            catch
+                Class:Reason:Stack ->
+                    fast_return(Pool, Client, Fast, true),
+                    erlang:raise(Class, Reason, Stack)
+            end;
+        none ->
+            with_client(Pool, Fun)
+    end.
+
+fast_borrow(Pool) ->
+    case persistent_term:get({?MODULE, pool_pid(Pool)}, undefined) of
+        undefined -> none;
+        {Tid, Waiters} = Fast ->
+            %% Queued waiters have priority (FIFO fairness).
+            case atomics:get(Waiters, 1) of
+                0 -> fast_take(Tid, Fast, 4);
+                _ -> none
+            end
+    end.
+
+fast_take(_Tid, _Fast, 0) -> none;
+fast_take(Tid, Fast, Tries) ->
+    case ets:first(Tid) of
+        '$end_of_table' -> none;
+        Ref ->
+            case ets:take(Tid, Ref) of
+                [{Ref, Client, Detached}] ->
+                    beat_v2:attach(Client, Detached),
+                    {ok, Client, Fast};
+                [] -> fast_take(Tid, Fast, Tries - 1)
+            end
+    end.
+
+fast_return(Pool, Client, {Tid, Waiters}, Broken) ->
+    {C, Detached} = beat_v2:detach(Client),
+    case Broken of
+        true ->
+            discard(C, Detached),
+            gen_server:cast(Pool, {fast_discard, C});
+        false ->
+            ets:insert(Tid, {client_ref(C), C, Detached}),
+            %% A waiter may have queued while we ran: hand the
+            %% client to the pool process for FIFO handoff instead
+            %% of leaving it in ETS. If another borrower already
+            %% took it, that borrower's return re-checks waiters.
+            case atomics:get(Waiters, 1) of
+                0 -> ok;
+                _ ->
+                    case ets:take(Tid, client_ref(C)) of
+                        [{_, C, Detached}] ->
+                            gen_server:cast(Pool,
+                                            {checkin, self(), C,
+                                             Detached, false});
+                        [] -> ok
+                    end
+            end
+    end,
+    ok.
+
 %%% gen_server callbacks
 
 init(Opts0) ->
@@ -111,12 +198,32 @@ init(Opts0) ->
                L when is_list(L) -> maps:from_list(L)
            end,
     Size = maps:get(size, Opts, 16),
-    State = #state{opts = Opts, size = Size},
+    %% ETS fast lane only for plain TCP without ping_on_acquire:
+    %% ssl sockets and ping validation need the owner process.
+    Fast = case maps:get(tls, Opts, false) =:= false andalso
+                maps:get(ping_on_acquire, Opts, false) =:= false of
+               true ->
+                   Tid = ets:new(beat_v2_pool_idle,
+                                 [set, public,
+                                  {read_concurrency, true},
+                                  {write_concurrency, true}]),
+                   F = {Tid, atomics:new(1, [])},
+                   persistent_term:put({?MODULE, self()}, F),
+                   F;
+               false -> undefined
+           end,
+    State = #state{opts = Opts, size = Size, fast = Fast},
     case maps:get(prewarm, Opts, false) of
         false -> {ok, State};
         true ->
             {Idle, Total} = prewarm(Opts, Size, [], 0),
-            {ok, State#state{idle = Idle, total = Total}}
+            case Fast of
+                undefined -> {ok, State#state{idle = Idle, total = Total}};
+                {Tid, _} ->
+                    [ets:insert(Tid, {client_ref(C), C, D})
+                     || {C, D} <- Idle],
+                    {ok, State#state{total = Total}}
+            end
     end.
 
 prewarm(_Opts, 0, Idle, Total) -> {Idle, Total};
@@ -141,7 +248,9 @@ handle_call({checkout, Pid, Timeout}, From, State) ->
                 T -> erlang:send_after(T, self(), {waiter_timeout, From})
             end,
             Waiters = queue:in({From, Pid, Mon}, State#state.waiters),
-            {noreply, State#state{waiters = Waiters}}
+            State1 = State#state{waiters = Waiters},
+            sync_waiters(State1),
+            {noreply, State1}
     end;
 handle_call({try_checkout, Pid}, _From, State) ->
     case take_idle_or_dial(Pid, State) of
@@ -162,7 +271,9 @@ handle_cast({checkin, Pid, Client, Detached, Broken}, State) ->
     State1 = release_out(Pid, Client, State),
     case Broken of
         true ->
-            {noreply, serve_waiters(State1#state{total = State1#state.total - 1})};
+            State2 = serve_waiters(State1#state{total = State1#state.total - 1}),
+            sync_waiters(State2),
+            {noreply, State2};
         false ->
             case queue:out(State1#state.waiters) of
                 {{value, {From, WPid, WMon}}, Waiters1} ->
@@ -171,20 +282,36 @@ handle_cast({checkin, Pid, Client, Detached, Broken}, State) ->
                             gen_server:reply(From, {ok, Client, Detached}),
                             Out = maps:put(client_ref(Client), {WPid, WMon},
                                            State1#state.out),
-                            {noreply, State1#state{waiters = Waiters1, out = Out}};
+                            State2 = State1#state{waiters = Waiters1,
+                                                  out = Out},
+                            sync_waiters(State2),
+                            {noreply, State2};
                         {error, _} ->
                             discard(Client, Detached),
                             gen_server:reply(From, {error, {io, closed}}),
                             erlang:demonitor(WMon, [flush]),
-                            {noreply, serve_waiters(
-                                        State1#state{waiters = Waiters1,
-                                                     total = State1#state.total - 1})}
+                            State2 = serve_waiters(
+                                       State1#state{waiters = Waiters1,
+                                                    total = State1#state.total - 1}),
+                            sync_waiters(State2),
+                            {noreply, State2}
                     end;
                 {empty, _} ->
-                    {noreply, State1#state{idle = [{Client, Detached} |
-                                                    State1#state.idle]}}
+                    case State1#state.fast of
+                        undefined ->
+                            {noreply, State1#state{idle = [{Client, Detached} |
+                                                            State1#state.idle]}};
+                        {Tid, _} ->
+                            ets:insert(Tid, {client_ref(Client), Client,
+                                             Detached}),
+                            {noreply, State1}
+                    end
             end
     end;
+handle_cast({fast_discard, _Client}, State) ->
+    State1 = serve_waiters(State#state{total = State#state.total - 1}),
+    sync_waiters(State1),
+    {noreply, State1};
 handle_cast(_Other, State) -> {noreply, State}.
 
 handle_info({waiter_timeout, From}, State) ->
@@ -198,7 +325,9 @@ handle_info({waiter_timeout, From}, State) ->
                             false -> true
                         end
                 end, State#state.waiters),
-    {noreply, State#state{waiters = Waiters}};
+    State1 = State#state{waiters = Waiters},
+    sync_waiters(State1),
+    {noreply, State1};
 handle_info({'DOWN', Mon, process, Pid, _Reason}, State) ->
     %% Borrower died holding a client: its socket died with it
     %% (controlling process), so just free the slot. Waiter died:
@@ -210,18 +339,50 @@ handle_info({'DOWN', Mon, process, Pid, _Reason}, State) ->
                            State#state.waiters),
     State1 = State#state{out = Out, waiters = Waiters,
                          total = State#state.total - Freed},
-    {noreply, serve_waiters(State1)};
+    State2 = serve_waiters(State1),
+    sync_waiters(State2),
+    {noreply, State2};
 handle_info(_Other, State) -> {noreply, State}.
 
 terminate(_Reason, State) ->
     [discard(C, D) || {C, D} <- State#state.idle],
+    case State#state.fast of
+        undefined -> ok;
+        {Tid, _} ->
+            persistent_term:erase({?MODULE, self()}),
+            [discard(C, D) || {_Ref, C, D} <- ets:tab2list(Tid)],
+            ets:delete(Tid)
+    end,
     ok.
 
 %%% internals
 
 client_ref({beat_v2_client, Ref, _, _, _}) -> Ref.
 
+sync_waiters(#state{fast = undefined}) -> ok;
+sync_waiters(#state{fast = {_, Waiters}, waiters = Q}) ->
+    atomics:put(Waiters, 1, queue:len(Q)),
+    ok.
+
 take_idle_or_dial(Pid, State) ->
+    %% Idle clients may sit in the ETS fast lane; pull one into
+    %% the slow path before considering a dial.
+    State0 = case {State#state.idle, State#state.fast} of
+                 {[], {Tid, _}} ->
+                     case ets:first(Tid) of
+                         '$end_of_table' -> State;
+                         Ref ->
+                             case ets:take(Tid, Ref) of
+                                 [{Ref, C, D}] ->
+                                     State#state{idle = [{C, D}]};
+                                 [] -> State
+                             end
+                     end;
+                 _ -> State
+             end,
+    take_idle_or_dial1(Pid, State0).
+
+take_idle_or_dial1(Pid, State) ->
     case State#state.idle of
         [{Client, Detached} | Rest] ->
             %% Pool owns idle sockets: ping (if enabled) while still
