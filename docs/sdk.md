@@ -7,7 +7,8 @@ integration tests against the real server.
 
 **v1 languages: C, Go and JS** (`sdk/js`, Node ≥ 18 / Bun, zero
 dependencies, TypeScript types included). Other languages later,
-same spec.
+same spec. Zig is server/library only (`zig/`) — there is no Zig
+client SDK.
 
 ## Protocol (exact)
 

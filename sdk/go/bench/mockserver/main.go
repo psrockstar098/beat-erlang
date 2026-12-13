@@ -1,5 +1,5 @@
 // Command mockserver is a spec-faithful BEAT v2.2.1 test double plus
-// v1 line protocol, for SDK tests and benches in this repo (Go, Zig).
+// v1 line protocol, for SDK tests and benches in this repo (Go).
 // It is NOT the production server: in-memory only, no WAL/gossip,
 // MEMBERS/SCAN cursors are offsets, durability is acknowledged
 // without fsync. Wire behavior follows beat-protocol-design.md
