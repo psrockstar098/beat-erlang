@@ -158,6 +158,7 @@ func (c *Client) Reconnect(ctx context.Context, policy Backoff) error {
 		return err
 	}
 	c.conn, c.fd = nc.conn, nc.fd
+	c.fastSlot = nc.fastSlot // budget slot moves with the transport
 	c.deadlineAt = nc.deadlineAt
 	c.closed = false
 	return nil

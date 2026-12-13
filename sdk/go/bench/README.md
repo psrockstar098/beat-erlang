@@ -33,3 +33,21 @@ cd sdk/go && go run ./bench -full -addr 127.0.0.1:15555 -reps 3 -server-pid <bea
 
 Levels are capped by the client machine's fd limit (4096 on the dev
 VM, so 3000 is the top level there; server+client share the box).
+
+Bigger ladder (100–50,000) via `ramp.py`, which shards client (and,
+when the fd limit forces it, server) processes past `RLIMIT_NOFILE`
+and labels each level `single` or `sharded xN`:
+
+```sh
+# dev VM: single-server to 3000, sharded above (fd hard cap 4096)
+cd sdk/go && go build -o /tmp/bench-bin ./bench
+python3 bench/ramp.py --bench-bin /tmp/bench-bin \
+  --server-bin ../../zig/zig-out/bin/beat-zig --port 18101
+
+# CI / bigger host: raise ulimit, get true single-server to 50k+
+bash bench/run-ramp-50k.sh
+```
+
+`BEAT_FASTPATH_BUDGET` / `BEAT_FORCEFASTPATH=1` / `BEAT_NOFASTPATH=1`
+env vars select the SDK transport for A/B runs (force = pre-budget
+behavior, every client on the blocking fd).
