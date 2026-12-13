@@ -31,6 +31,22 @@ bench-results-a10be02, quiet-open-loop-summary.md. Marker
 removed after this run; normal pushes are back to the headline
 compare.
 
+## 2026-12-13 — spec v2.2.1 proto ramp 50k-200k: held, 0 errors, twice (runs 49133175939, 49137991259)
+
+Harness speaks spec framing vs spec server 1da91d4 (binary
+HELLO, opcode frames, real BATCH, ramp before matrix).
+Both runs: 50k/100k/150k/200k idle+active, v1/v2/raw1/raw2,
+held == idle held == target, 0 connect/measure errors.
+Run 49133175939 server CPU/RSS invalid (sudo-wrapper pid,
+0%/7.4 MB); fixed by argv0 match (e218f35, also removed the
+quiet open-loop marker after its run triggered).
+Run 49137991259 valid: 200k v2 98,694 ops/s p50 1,619ms p99
+2,454ms, server CPU 127% of one core, RSS peak 138.8 MB,
+client CPU 182% (shared 4 vCPU runner, ops are floors).
+Deep pipeline/batch100 v2 server-bound ~2.8M vs v1 5.3M
+ops/s (raw2 same wall); pubsub v2 +95% push/s vs v1.
+Full numbers: bench/REPORT-proto-v2.md spec section.
+
 ## 2026-12-12 — zig-uring lane: CI permits io_uring, measured (run 49020856843)
 
 Compare is now five impls: zig-single, zig-multi (epoll),
