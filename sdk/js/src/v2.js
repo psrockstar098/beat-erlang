@@ -658,6 +658,7 @@ class PushMsg {
 export class ClientV2 {
   #opts; #sock = null; #buf = null; #pending = []; #head = 0;
   #outbox = []; #flushQueued = false; #closed = true; #everConnected = false;
+  #entryPool = []; // recycled #fastOp entries (no timer/lazy/meta)
   // Prepared-frame cache: last key/value per hot op (bench + app loops
   // repeat the same op; a hit skips encode entirely).
   #hotGetKey; #hotGetFrame; #hotSetKey; #hotSetVal; #hotSetFrame;
@@ -849,10 +850,14 @@ export class ClientV2 {
       });
     }
     return new Promise((resolve, reject) => {
-      const en = { frame, resolve, reject, quiet: false, mutation,
-        expect, name, written: false, settled: false, timer: null,
-        meta: false, lazy: null, batch: false, batchExt: null,
-        slots: null, next: 0, id: null };
+      const en = this.#entryPool.pop() ?? { frame: null, resolve: null,
+        reject: null, quiet: false, mutation: false, expect: 0, name: "",
+        written: false, settled: false, timer: null, meta: false,
+        lazy: null, batch: false, batchExt: null, slots: null, next: 0,
+        id: null, fast: true };
+      en.frame = frame; en.resolve = resolve; en.reject = reject;
+      en.mutation = mutation; en.expect = expect; en.name = name;
+      en.written = false; en.settled = false;
       // No coalescing queue to join and low concurrency: write now,
       // skip the outbox/flush layers (pool shape).
       if (this.#outbox.length === 0 && this.#peak < 16 && !this.#closed) {
@@ -1018,6 +1023,10 @@ export class ClientV2 {
               en.settled = true; this.lastMeta = null;
               try { en.resolve(convertAt(en.expect, type, buf, bodyOff, bodyLen, decode)); }
               catch (e) { en.reject(e); this.#onDead(e); }
+            }
+            if (en.fast && this.#entryPool.length < 64) {
+              en.resolve = en.reject = en.frame = null;
+              this.#entryPool.push(en);
             }
             continue;
           }
