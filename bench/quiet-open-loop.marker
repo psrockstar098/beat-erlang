@@ -1,0 +1,1 @@
+quiet open-loop CI trigger (one-shot): run bench/run-quiet-open-loop.sh alone on a fresh runner; remove this marker after the run so normal pushes return to the headline compare. Levels 50k/100k/150k/200k held, 1 req/s/conn open-loop, 10s/level, zig-multi vs erlang.
