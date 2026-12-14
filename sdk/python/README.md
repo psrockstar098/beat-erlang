@@ -145,7 +145,7 @@ uses a raw nonblocking socket (`add_reader`/`sendmsg`,
 backpressure via `add_writer`; TLS keeps streams), multiplexes
 concurrent calls FIFO on one connection and coalesces writes per
 tick under real concurrency; async pool hot ops round-robin.
-Pinned buffers are 81 KiB per sync connection and 16 KiB RX per
+Pinned buffers are 33 KiB per sync connection and 8 KiB RX per
 async connection (both grow under burst and shrink back), and
 clients/pools are `__slots__` with no reference cycles, so pooled
 connections free by refcount.
@@ -180,5 +180,7 @@ Connection ramp / scale proof, CI-gated on errors:
 One Python client process is itself the ceiling at 50k+
 connections — see the limits in `bench/bench_ramp.py`.
 
-Tests: `python3 -m unittest test_beat_v2`. Real server:
-`BEAT_ADDR=127.0.0.1:5555 python3 test_real_v2.py`.
+Tests: `python3 -m unittest test_beat_v2 test_audit_regressions`.
+Real server: `BEAT_ADDR=127.0.0.1:5555 python3 test_real_v2.py`.
+Full-SDK audit (2026-12-14) with both raw baselines, ramp and
+memory numbers: `bench/RESULTS-audit-2026-12-14.md`.

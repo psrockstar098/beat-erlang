@@ -119,7 +119,9 @@ _CACHE_MAX = 8192
 def _as_bytes(v):
     if type(v) is bytes:
         return v
-    if type(v) is str:
+    if isinstance(v, bytes):  # bytes subclass
+        return bytes(v)
+    if isinstance(v, str):
         try:
             return v.encode("ascii")
         except UnicodeEncodeError:
@@ -171,6 +173,10 @@ _VERBS = {
 }
 
 def _build_line(verb, args):
+    # The verb itself must be one token: a verb containing a space or
+    # newline would inject extra commands and desync the reply stream.
+    if _TOKEN_RE.match(verb) is None:
+        raise InvalidToken("command name must be printable ASCII, 1-256 bytes")
     spec = _VERBS.get(verb)
     if spec is None:
         # Unknown verb: still validate token shape, let server -ERR.
@@ -185,6 +191,15 @@ def _build_line(verb, args):
         parts = [verb] + [fn(a) for fn, a in zip(validators, args)]
     return b" ".join(parts) + b"\n", k
 
+_INT_RE = re.compile(rb"-?[0-9]+\Z")
+
+
+def _parse_int(b):
+    # int() alone accepts b" 1", b"+1" and b"1_0"; the wire allows none.
+    if _INT_RE.match(b) is None:
+        raise ProtocolError(f"bad integer reply: {b!r}")
+    return int(b)
+
 def _parse_reply(line, k, decode):
     """line without trailing \\n. Returns value or raises ServerError/
     ProtocolError. MEMBERS header handled by caller (needs more lines);
@@ -193,26 +208,35 @@ def _parse_reply(line, k, decode):
         raise ProtocolError("empty reply")
     p = line[0:1]
     if p == b"+":
-        return line[1:].decode() if decode else line[1:]
+        if decode:
+            try:
+                return line[1:].decode()
+            except UnicodeDecodeError:
+                raise ProtocolError("status reply is not valid UTF-8") from None
+        return line[1:]
     if p == b"$":
         if line == b"$-1":
             return None
+        if line[1:2] == b"-":
+            raise ProtocolError(f"bad bulk reply: {line!r}")
         v = line[1:]
-        return v.decode() if decode else v
+        if decode:
+            try:
+                return v.decode()
+            except UnicodeDecodeError:
+                raise ProtocolError("bulk reply is not valid UTF-8") from None
+        return v
     if p == b":":
-        try:
-            n = int(line[1:])
-        except ValueError:
-            raise ProtocolError(f"bad integer reply: {line!r}") from None
+        n = _parse_int(line[1:])
         return bool(n) if k == _BOOL else n
     if p == b"-":
         msg = line[5:] if line.startswith(b"-ERR ") else line[1:]
         raise ServerError(msg)
     if p == b"*":
-        try:
-            return (_MEMBERS, int(line[1:]))
-        except ValueError:
-            raise ProtocolError(f"bad array reply: {line!r}") from None
+        n = _parse_int(line[1:])
+        if n < 0:
+            raise ProtocolError(f"bad array reply: {line!r}")
+        return (_MEMBERS, n)
     raise ProtocolError(f"off-spec reply: {line[:64]!r}")
 
 def _coerce(value, k):
@@ -232,6 +256,18 @@ class Backoff:
     max_delay: float = 5.0
     multiplier: float = 2.0
     jitter: float = 0.25
+
+    def __post_init__(self):
+        if isinstance(self.attempts, bool) or not isinstance(self.attempts, int) \
+                or not 1 <= self.attempts <= 1000:
+            raise InvalidToken("backoff attempts must be an int in [1, 1000]")
+        for name in ("initial", "max_delay", "multiplier", "jitter"):
+            v = getattr(self, name)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                    or v != v or v in (float("inf"), float("-inf")) or v < 0:
+                raise InvalidToken(f"backoff {name} must be a finite number >= 0")
+        if self.jitter > 1:
+            raise InvalidToken("backoff jitter must be <= 1")
 
     def delay(self, attempt):
         d = min(self.max_delay, self.initial * self.multiplier ** attempt)
@@ -263,21 +299,52 @@ def _ssl_context(tls_ca=None, tls_cert=None, tls_key=None,
 def _parse_addr(addr, host, port):
     if addr is not None:
         if isinstance(addr, tuple):
-            return addr[0], int(addr[1])
-        h, _, p = str(addr).rpartition(":")
-        if not h or not p:
-            raise InvalidToken(f"addr must be host:port, got {addr!r}")
-        return h, int(p)
+            if len(addr) != 2:
+                raise InvalidToken(f"addr tuple must be (host, port), got {addr!r}")
+            host, port = addr
+        else:
+            a = str(addr)
+            if a.startswith("["):  # [ipv6]:port
+                end = a.find("]")
+                if end < 0 or a[end + 1:end + 2] != ":":
+                    raise InvalidToken(f"addr must be [host]:port, got {addr!r}")
+                host, port = a[1:end], a[end + 2:]
+            else:
+                host, _, port = a.rpartition(":")
+                if not host or not port:
+                    raise InvalidToken(f"addr must be host:port, got {addr!r}")
+    if not isinstance(host, str) or not host:
+        raise InvalidToken(f"host must be a non-empty string, got {host!r}")
+    if isinstance(port, bool):
+        raise InvalidToken(f"port must be an int in [1, 65535], got {port!r}")
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        raise InvalidToken(f"port must be an int in [1, 65535], got {port!r}") from None
+    if not 1 <= port <= 65535:
+        raise InvalidToken(f"port must be an int in [1, 65535], got {port!r}")
     return host, port
+
+
+def _check_timeout(timeout, allow_zero=False):
+    if timeout is None:
+        return timeout
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) \
+            or timeout != timeout or timeout == float("inf") \
+            or timeout < 0 or (timeout == 0 and not allow_zero):
+        raise InvalidToken("timeout must be None or a finite number > 0"
+                           + (" (>= 0)" if allow_zero else ""))
+    return timeout
 
 # ------------------------------------------------------------ sync client
 
 class Client:
     """Blocking client. Not thread-safe; use Pool for concurrency."""
 
-    __slots__ = ("_sock", "_buf", "_rbuf", "_host", "_port", "_timeout",
-                 "_ctx", "_server_hostname", "_decode", "_closed",
-                 "_cache", "_on_message", "_lc_verb", "_lc_args", "_lc_line")
+    __slots__ = ("_sock", "_buf", "_rbuf", "_rmv", "_host", "_port",
+                 "_timeout", "_ctx", "_server_hostname", "_decode",
+                 "_closed", "_cache", "_on_message", "_lc_verb",
+                 "_lc_args", "_lc_line", "_subs")
 
     def __init__(self, host="127.0.0.1", port=5555, *, addr=None,
                  timeout=5.0, decode_responses=False,
@@ -285,14 +352,19 @@ class Client:
                  server_hostname=None, insecure_skip_verify=False,
                  ssl_context=None):
         self._host, self._port = _parse_addr(addr, host, port)
-        self._timeout = timeout
+        self._timeout = _check_timeout(timeout)
         self._decode = decode_responses
         self._ctx = _ssl_context(tls_ca, tls_cert, tls_key,
                                  insecure_skip_verify, ssl_context)
         self._server_hostname = server_hostname or self._host
         self._sock = None
         self._buf = bytearray()
-        self._rbuf = bytearray(65536)
+        # 16KiB pinned RX (was 64KiB): replies bigger than this just
+        # take another recv; at 10k connections the difference is
+        # ~480MiB of idle buffers.
+        self._rbuf = bytearray(16384)
+        self._rmv = memoryview(self._rbuf)
+        self._subs = set()
         self._closed = False
         self._cache = {}
         self._on_message = None
@@ -335,13 +407,18 @@ class Client:
         for attempt in range(policy.attempts):
             try:
                 self._dial()
-                return self
+                break
             except BeatError as e:
                 last = e
                 if not dial_retryable(e) or attempt == policy.attempts - 1:
                     raise
                 time.sleep(policy.delay(attempt))
-        raise last  # pragma: no cover
+        else:  # pragma: no cover - attempts >= 1 is validated
+            raise last
+        # Resubscribe only; never replay an operation.
+        for channel in list(self._subs):
+            self._cmd(b"SUBSCRIBE", _OK, channel)
+        return self
 
     def _close_sock(self):
         sock, self._sock = self._sock, None
@@ -366,7 +443,7 @@ class Client:
         return self._closed or self._sock is None
 
     def set_timeout(self, timeout):
-        self._timeout = timeout
+        self._timeout = _check_timeout(timeout)
         if self._sock is not None:
             self._sock.settimeout(timeout)
 
@@ -377,7 +454,12 @@ class Client:
         self._close_sock()
         raise exc
 
-    def _readline(self):
+    def _readline(self, keep_open_on_timeout=False):
+        # keep_open_on_timeout: subscription poll expiry is not a
+        # desync -- no reply is owed, and a partial line stays in
+        # _buf for the next poll. Operation timeouts still kill.
+        if self._sock is None:
+            raise Closed("client is closed; call reconnect()")
         buf = self._buf
         while True:
             i = buf.find(b"\n")
@@ -390,6 +472,8 @@ class Client:
             try:
                 n = self._sock.recv_into(self._rbuf)
             except socket.timeout as e:
+                if keep_open_on_timeout:
+                    raise BeatTimeout(f"operation timed out: {e}") from e
                 self._fail(BeatTimeout(f"operation timed out: {e}"))
             except ssl.SSLError as e:
                 self._fail(TLSError(str(e)))
@@ -397,7 +481,7 @@ class Client:
                 self._fail(BeatIOError(str(e)))
             if n == 0:
                 self._fail(BeatIOError("connection closed by server"))
-            buf += self._rbuf[:n]
+            buf += self._rmv[:n]
 
     def _execute(self, line, k):
         sock = self._sock
@@ -420,7 +504,10 @@ class Client:
                 del buf[:i + 1]
                 if reply[:1] != b"!":
                     break
-                self._deliver(reply)  # pub/sub delivery interleaved
+                try:
+                    self._deliver(reply)  # pub/sub delivery interleaved
+                except ProtocolError as e:
+                    self._fail(e)
                 continue
             try:
                 n = sock.recv_into(self._rbuf)
@@ -432,7 +519,7 @@ class Client:
                 self._fail(BeatIOError(str(e)))
             if n == 0:
                 self._fail(BeatIOError("connection closed by server"))
-            buf += self._rbuf[:n]
+            buf += self._rmv[:n]
         if reply.endswith(b"\r"):
             reply = reply[:-1]
         try:
@@ -455,7 +542,12 @@ class Client:
             if reply[:1] != b"$":
                 self._fail(ProtocolError(f"bad MEMBERS item: {reply[:64]!r}"))
             v = reply[1:]
-            out.append(v.decode() if self._decode else v)
+            if self._decode:
+                try:
+                    v = v.decode()
+                except UnicodeDecodeError:
+                    self._fail(ProtocolError("member is not valid UTF-8"))
+            out.append(v)
         return out
 
     def _deliver(self, line):
@@ -464,14 +556,25 @@ class Client:
         if len(parts) == 2 and self._on_message is not None:
             ch, msg = parts
             if self._decode:
-                ch, msg = ch.decode(), msg.decode()
+                try:
+                    ch, msg = ch.decode(), msg.decode()
+                except UnicodeDecodeError:
+                    raise ProtocolError("push is not valid UTF-8") from None
             self._on_message(ch, msg)
 
     def _cached(self, verb, args):
         """Prepared-line cache: repeat commands skip validation/build.
-        Single-entry hot cache first (no hashing), dict behind it."""
-        if verb is self._lc_verb and args == self._lc_args:
+        Single-entry hot cache first (no hashing), dict behind it.
+        Only exact bytes/str/int args are cacheable: equality alone
+        would let incrby(k, True) or incrby(k, 1.0) ride the cached
+        incrby(k, 1) line past validation, and bytearray args are
+        unhashable (and mutable)."""
+        if verb is self._lc_verb and args == self._lc_args and \
+                all(type(a) is type(b) for a, b in zip(args, self._lc_args)):
             return self._lc_line
+        if not all(type(a) in (bytes, str, int) for a in args):
+            line, _ = _build_line(verb, args)
+            return line
         key = (verb, args)
         line = self._cache.get(key)
         if line is None:
@@ -485,7 +588,8 @@ class Client:
     def _cmd(self, verb, k, *args):
         # Hot path inlined: cache check, send, recv, parse — no
         # helper calls between the typed method and the socket.
-        if verb is self._lc_verb and args == self._lc_args:
+        if verb is self._lc_verb and args == self._lc_args and \
+                all(type(a) is type(b) for a, b in zip(args, self._lc_args)):
             line = self._lc_line
         else:
             line = self._cached(verb, args)
@@ -508,7 +612,10 @@ class Client:
                 del buf[:i + 1]
                 if reply[:1] != b"!":
                     break
-                self._deliver(reply)
+                try:
+                    self._deliver(reply)
+                except ProtocolError as e:
+                    self._fail(e)
                 continue
             try:
                 n = sock.recv_into(self._rbuf)
@@ -520,31 +627,48 @@ class Client:
                 self._fail(BeatIOError(str(e)))
             if n == 0:
                 self._fail(BeatIOError("connection closed by server"))
-            buf += self._rbuf[:n]
+            buf += self._rmv[:n]
+        if reply.endswith(b"\r"):
+            reply = reply[:-1]
         p = reply[:1]
         if p == b"+":
             v = reply[1:]
             if k == _OK and v in (b"OK", b"PONG"):
                 return True
-            return v.decode() if self._decode else v
+            if self._decode:
+                try:
+                    return v.decode()
+                except UnicodeDecodeError:
+                    self._fail(ProtocolError("status reply is not valid UTF-8"))
+            return v
         if p == b"$":
             if reply == b"$-1":
                 return None
+            if reply[1:2] == b"-":
+                self._fail(ProtocolError(f"bad bulk reply: {reply!r}"))
             v = reply[1:]
-            return v.decode() if self._decode else v
+            if self._decode:
+                try:
+                    return v.decode()
+                except UnicodeDecodeError:
+                    self._fail(ProtocolError("bulk reply is not valid UTF-8"))
+            return v
         if p == b":":
             try:
-                num = int(reply[1:])
-            except ValueError:
-                self._fail(ProtocolError(f"bad integer reply: {reply!r}"))
+                num = _parse_int(reply[1:])
+            except ProtocolError as e:
+                self._fail(e)
             return bool(num) if k == _BOOL else num
         if p == b"-":
             raise ServerError(reply[5:] if reply.startswith(b"-ERR ") else reply[1:])
         if p == b"*":
             try:
-                return self._read_members(int(reply[1:]))
-            except ValueError:
+                n = _parse_int(reply[1:])
+            except ProtocolError as e:
+                self._fail(e)
+            if n < 0:
                 self._fail(ProtocolError(f"bad array reply: {reply!r}"))
+            return self._read_members(n)
         self._fail(ProtocolError(f"off-spec reply: {reply[:64]!r}"))
 
     # -- typed ops -----------------------------------------------------
@@ -602,7 +726,9 @@ class Client:
         blocking stream use the dedicated ``subscribe()`` helper."""
         if on_message is not None:
             self._on_message = on_message
-        return self._cmd(b"SUBSCRIBE", _OK, channel)
+        result = self._cmd(b"SUBSCRIBE", _OK, channel)
+        self._subs.add(_token(channel))
+        return result
 
     def command(self, name, *args):
         verb = _as_bytes(name).upper()
@@ -621,6 +747,9 @@ class Client:
                                         commands._joined())
         lines, kinds = [], []
         for cmd in commands:
+            if not isinstance(cmd, (tuple, list)) or not cmd:
+                raise InvalidToken(
+                    "pipeline commands must be non-empty (name, *args) tuples")
             verb = _as_bytes(cmd[0]).upper()
             line, k = _build_line(verb, tuple(cmd[1:]))
             lines.append(line)
@@ -653,7 +782,10 @@ class Client:
             while len(results) < n:
                 reply = self._readline()
                 if reply[:1] == b"!":
-                    self._deliver(reply)
+                    try:
+                        self._deliver(reply)
+                    except ProtocolError as e:
+                        self._fail(e)
                     continue
                 k = kinds[len(results)]
                 try:
@@ -673,8 +805,11 @@ class Client:
 
     def _pipeline_fast(self, n, kinds):
         buf = self._buf
+        # Count incrementally: recounting the whole buffer after
+        # every recv is O(n^2) on a large fragmented pipeline.
+        newlines = buf.count(b"\n")
         try:
-            while buf.count(b"\n") < n:
+            while newlines < n:
                 try:
                     got = self._sock.recv_into(self._rbuf)
                 except socket.timeout as e:
@@ -685,7 +820,8 @@ class Client:
                     self._fail(BeatIOError(str(e)))
                 if got == 0:
                     self._fail(BeatIOError("connection closed by server"))
-                buf += self._rbuf[:got]
+                newlines += self._rbuf.count(b"\n", 0, got)
+                buf += self._rmv[:got]
         except BeatError as e:
             # Replies already buffered still count as received.
             done = bytes(buf).split(b"\n")[:-1]
@@ -710,7 +846,10 @@ class Client:
             while len(results) < n:
                 reply = self._readline()
                 if reply[:1] == b"!":
-                    self._deliver(reply)
+                    try:
+                        self._deliver(reply)
+                    except ProtocolError as e:
+                        self._fail(e)
                     continue
                 k = kinds[len(results)]
                 try:
@@ -719,16 +858,21 @@ class Client:
                     results.append(e)
             return results
         self._buf = bytearray(rest)
+        if lines and lines[0].endswith(b"\r"):
+            lines = [line[:-1] if line.endswith(b"\r") else line
+                     for line in lines]
         # All-+OK fast path (bulk SET/ADDSET): one C compare.
         if lines.count(b"+OK") == n and all(k == _OK for k in kinds):
             return [True] * n
         # Status/bulk-only pipeline (the common SET+GET mix): one
         # list comprehension instead of a Python parse loop. Guarded
         # by C scans so -ERR/:int replies take the exact path below.
-        if not self._decode and all(k in (_OK, _BULK, _GENERIC) for k in kinds):
+        if not self._decode and all(k in (_OK, _BULK) for k in kinds):
             joined = b"\n".join(lines)
             if b"\n-" not in joined and b"\n:" not in joined \
-                    and joined[:1] not in (b"-", b":"):
+                    and b"\n*" not in joined and b"\n\n" not in joined \
+                    and joined[:1] not in (b"-", b":", b"*", b"\n") \
+                    and not joined.endswith(b"\n"):
                 return [True if line == b"+OK" or line == b"+PONG"
                         else None if line == b"$-1"
                         else line[1:] for line in lines]
@@ -749,8 +893,8 @@ class Client:
                     append(v.decode() if decode else v)
             elif p == b":":
                 try:
-                    num = int(line[1:])
-                except ValueError:
+                    num = _parse_int(line[1:])
+                except ProtocolError:
                     self._close_sock()
                     raise PipelineError(f"bad integer reply: {line!r}", results) from None
                 append(bool(num) if k == _BOOL else num)
@@ -838,8 +982,11 @@ class Pool:
     discard. Never retries an operation."""
     def __init__(self, host="127.0.0.1", port=5555, *, size=16,
                  prewarm=0, ping_on_acquire=False, **client_kw):
-        if size < 1:
-            raise InvalidToken("pool size must be >= 1")
+        if isinstance(size, bool) or not isinstance(size, int) or size < 1:
+            raise InvalidToken("pool size must be an int >= 1")
+        if isinstance(prewarm, bool) or not isinstance(prewarm, int) \
+                or prewarm < 0:
+            raise InvalidToken("prewarm must be an int >= 0")
         self._host, self._port, self._kw = host, port, client_kw
         self._size = size
         self._ping = ping_on_acquire
@@ -847,9 +994,14 @@ class Pool:
         self._created = 0
         self._closed = False
         self._lock = threading.Lock()
-        for _ in range(min(prewarm, size)):
-            self._idle.put(self._new_client())
-            self._created += 1
+        self._borrowed = set()  # ids checked out; double release is a bug
+        try:
+            for _ in range(min(prewarm, size)):
+                self._idle.put(self._new_client())
+                self._created += 1
+        except BaseException:
+            self.close()
+            raise
 
     def _new_client(self):
         return Client(self._host, self._port, **self._kw)
@@ -857,6 +1009,8 @@ class Pool:
     def acquire(self, timeout=None):
         """timeout=None waits forever; timeout=0 is non-blocking
         (PoolExhausted); otherwise BeatTimeout after the wait."""
+        if timeout is not None:
+            _check_timeout(timeout, allow_zero=True)
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
             if self._closed:
@@ -867,8 +1021,17 @@ class Pool:
             except queue.Empty:
                 c = None
             if c is _POOL_WAKE:
+                if self._closed:
+                    self._idle.put(c)  # keep waking the next waiter
+                    raise Closed("pool is closed")
                 continue
             if c is not None:
+                if self._closed:
+                    c.close()
+                    with self._lock:
+                        self._created -= 1
+                    self._idle.put(_POOL_WAKE)
+                    raise Closed("pool is closed")
                 if c.closed:
                     with self._lock:
                         self._created -= 1
@@ -881,6 +1044,8 @@ class Pool:
                         with self._lock:
                             self._created -= 1
                         continue
+                with self._lock:
+                    self._borrowed.add(id(c))
                 return c
             with self._lock:
                 if self._created < self._size:
@@ -904,16 +1069,26 @@ class Pool:
             # Loop to validate the client we just took.
             self._idle.put(c)
         try:
-            return self._new_client()
+            c = self._new_client()
         except BaseException:
             with self._lock:
                 self._created -= 1
+            self._idle.put(_POOL_WAKE)
             raise
+        with self._lock:
+            self._borrowed.add(id(c))
+        return c
 
     def try_acquire(self):
         return self.acquire(timeout=0)
 
     def release(self, client):
+        with self._lock:
+            if id(client) not in self._borrowed:
+                raise BeatError(
+                    "release of a client not borrowed from this pool "
+                    "(double release?)")
+            self._borrowed.discard(id(client))
         if self._closed or client.closed:
             client.close()
             with self._lock:
@@ -946,11 +1121,14 @@ class Pool:
             try:
                 c = self._idle.get_nowait()
             except queue.Empty:
-                return
+                break
             if c is not _POOL_WAKE:
                 c.close()
                 with self._lock:
                     self._created -= 1
+        # Wake blocked acquirers so they raise Closed instead of
+        # hanging until some unrelated release.
+        self._idle.put(_POOL_WAKE)
 
 # ------------------------------------------------------- sync subscription
 
@@ -961,7 +1139,11 @@ class Subscription:
         self._client = Client(host, port, **kw)
         self._queue = deque()
         self._client._on_message = lambda ch, msg: self._queue.append((ch, msg))
-        self._client.subscribe(channel)
+        try:
+            self._client.subscribe(channel)
+        except BaseException:
+            self._client.close()
+            raise
 
     def recv(self, timeout=None):
         """Next (channel, message); raises BeatTimeout on expiry, Closed when ended."""
@@ -973,13 +1155,17 @@ class Subscription:
             c.set_timeout(timeout)
         try:
             while True:
-                line = c._readline()
+                line = c._readline(keep_open_on_timeout=True)
                 if line[:1] == b"!":
                     parts = line[2:].split(b" ", 1)
                     if len(parts) == 2:
                         ch, msg = parts
                         if c._decode:
-                            ch, msg = ch.decode(), msg.decode()
+                            try:
+                                ch, msg = ch.decode(), msg.decode()
+                            except UnicodeDecodeError:
+                                raise ProtocolError(
+                                    "push is not valid UTF-8") from None
                         return ch, msg
                 # Non-delivery line on a subscription connection: ignore
                 # only +OK acks; anything else is off-spec.
@@ -993,10 +1179,17 @@ class Subscription:
         return self
 
     def __next__(self):
+        # Iteration blocks indefinitely (the client op timeout must
+        # not end the stream); it ends when the connection does.
+        c = self._client
+        old = c._timeout
+        c.set_timeout(None)
         try:
             return self.recv()
         except BeatIOError:
             raise StopIteration from None
+        finally:
+            c.set_timeout(old)
 
     def close(self):
         self._client.close()
@@ -1037,7 +1230,8 @@ class AsyncClient:
     __slots__ = ("_host", "_port", "_timeout", "_ctx", "_server_hostname",
                  "_decode", "_transport", "_buf", "_pending", "_outbox",
                  "_flush_scheduled", "_closed", "_cache", "_timer",
-                 "_on_message", "_connect_fut", "_lc_verb", "_lc_args", "_lc_line")
+                 "_on_message", "_connect_fut", "_lc_verb", "_lc_args",
+                 "_lc_line", "_subs", "_lost_callbacks")
 
     def __init__(self, host="127.0.0.1", port=5555, *, addr=None,
                  timeout=5.0, decode_responses=False,
@@ -1045,14 +1239,16 @@ class AsyncClient:
                  server_hostname=None, insecure_skip_verify=False,
                  ssl_context=None):
         self._host, self._port = _parse_addr(addr, host, port)
-        self._timeout = timeout
+        self._timeout = _check_timeout(timeout, allow_zero=True)
         self._decode = decode_responses
         self._ctx = _ssl_context(tls_ca, tls_cert, tls_key,
                                  insecure_skip_verify, ssl_context)
         self._server_hostname = server_hostname or self._host
+        self._subs = set()
+        self._lost_callbacks = []
         self._transport = None
         self._buf = bytearray()
-        self._pending = deque()   # [future, kind, members_left, members]
+        self._pending = deque()   # [future, kind, members_left, members, deadline]
         self._outbox = []
         self._flush_scheduled = False
         self._closed = False
@@ -1063,26 +1259,32 @@ class AsyncClient:
         self._lc_verb = self._lc_args = self._lc_line = None
 
     async def connect(self):
+        if self._transport is not None:
+            raise BeatError("client is already connected")
         loop = asyncio.get_running_loop()
         self._connect_fut = loop.create_future()
+        # The timeout bounds the dial itself, not just the wait for
+        # connection_made after create_connection returns.
         try:
-            await loop.create_connection(
+            coro = loop.create_connection(
                 lambda: _AsyncProtocol(self), self._host, self._port,
                 ssl=self._ctx,
                 server_hostname=self._server_hostname if self._ctx else None)
+            if self._timeout:
+                await asyncio.wait_for(coro, self._timeout)
+            else:
+                await coro
+        except asyncio.TimeoutError:
+            self.close()
+            raise BeatTimeout("connect timeout") from None
         except ssl.SSLError as e:
             raise TLSError(f"TLS handshake failed: {e}") from e
         except OSError as e:
             raise BeatIOError(f"connect failed: {e}") from e
-        if self._timeout:
-            try:
-                await asyncio.wait_for(self._connect_fut, self._timeout)
-            except asyncio.TimeoutError:
-                self.close()
-                raise BeatTimeout("connect timeout") from None
-        else:
-            await self._connect_fut
         self._closed = False
+        # Resubscribe only; never replay an operation.
+        for channel in list(self._subs):
+            await self._cmd(b"SUBSCRIBE", _OK, channel)
         return self
 
     def _on_connected(self, transport):
@@ -1093,12 +1295,15 @@ class AsyncClient:
     def _on_lost(self, exc):
         self._transport = None
         self._cancel_timer()
-        err = BeatIOError(f"connection lost: {exc}" if exc else "connection closed")
+        msg = f"connection lost: {exc}" if exc else "connection closed"
         while self._pending:
             fut = self._pending.popleft()[0]
             if not fut.done():
-                fut.set_exception(err)
+                fut.set_exception(BeatIOError(msg))
         self._outbox.clear()
+        callbacks, self._lost_callbacks = self._lost_callbacks, []
+        for cb in callbacks:
+            cb()
 
     def _on_data(self, data):
         buf = self._buf
@@ -1115,7 +1320,11 @@ class AsyncClient:
             if line.endswith(b"\r"):
                 line = line[:-1]
             if line[:1] == b"!":
-                self._deliver(line)
+                try:
+                    self._deliver(line)
+                except ProtocolError as e:
+                    self._kill(e)
+                    return
                 continue
             if not pending:
                 self._kill(ProtocolError(f"unsolicited reply: {line[:64]!r}"))
@@ -1170,7 +1379,10 @@ class AsyncClient:
         if len(parts) == 2 and self._on_message is not None:
             ch, msg = parts
             if self._decode:
-                ch, msg = ch.decode(), msg.decode()
+                try:
+                    ch, msg = ch.decode(), msg.decode()
+                except UnicodeDecodeError:
+                    raise ProtocolError("push is not valid UTF-8") from None
             self._on_message(ch, msg)
 
     def _kill(self, err):
@@ -1181,6 +1393,9 @@ class AsyncClient:
             if not fut.done():
                 fut.set_exception(err)
         self._outbox.clear()
+        callbacks, self._lost_callbacks = self._lost_callbacks, []
+        for cb in callbacks:
+            cb()
         if transport is not None:
             transport.close()
 
@@ -1191,10 +1406,15 @@ class AsyncClient:
 
     def _arm_timer(self):
         # One deadline timer for the queue head, not one per call.
+        # The deadline is fixed at enqueue: rearming a full timeout
+        # on every flush/data chunk would let steady traffic push
+        # the head's deadline out forever.
         self._cancel_timer()
         if self._timeout and self._pending and self._transport is not None:
             loop = asyncio.get_running_loop()
-            self._timer = loop.call_later(self._timeout, self._on_timeout)
+            remain = self._pending[0][4] - loop.time()
+            self._timer = loop.call_later(max(0.0, remain),
+                                          self._on_timeout)
 
     def _on_timeout(self):
         self._timer = None
@@ -1219,7 +1439,8 @@ class AsyncClient:
         if pipeline:
             fut._beat_pipeline = True
         was_idle = not self._pending
-        self._pending.append([fut, k, None, None])
+        deadline = loop.time() + self._timeout if self._timeout else None
+        self._pending.append([fut, k, None, None, deadline])
         if was_idle and not self._outbox:
             # Sequential call: write now, don't pay a loop iteration.
             # Concurrent calls queued behind it still coalesce per tick.
@@ -1234,8 +1455,12 @@ class AsyncClient:
 
     def _cached(self, verb, args):
         """Prepared-line cache (see Client._cached)."""
-        if verb is self._lc_verb and args == self._lc_args:
+        if verb is self._lc_verb and args == self._lc_args and \
+                all(type(a) is type(b) for a, b in zip(args, self._lc_args)):
             return self._lc_line
+        if not all(type(a) in (bytes, str, int) for a in args):
+            line, _ = _build_line(verb, args)
+            return line
         key = (verb, args)
         line = self._cache.get(key)
         if line is None:
@@ -1300,7 +1525,9 @@ class AsyncClient:
     async def subscribe(self, channel, on_message=None):
         if on_message is not None:
             self._on_message = on_message
-        return await self._cmd(b"SUBSCRIBE", _OK, channel)
+        result = await self._cmd(b"SUBSCRIBE", _OK, channel)
+        self._subs.add(_token(channel))
+        return result
 
     async def command(self, name, *args):
         verb = _as_bytes(name).upper()
@@ -1315,6 +1542,10 @@ class AsyncClient:
         else:
             lines, kinds = [], []
             for cmd in commands:
+                if not isinstance(cmd, (tuple, list)) or not cmd:
+                    raise InvalidToken(
+                        "pipeline commands must be non-empty "
+                        "(name, *args) tuples")
                 verb = _as_bytes(cmd[0]).upper()
                 line, k = _build_line(verb, tuple(cmd[1:]))
                 lines.append(line); kinds.append(k)
@@ -1360,6 +1591,9 @@ class AsyncClient:
             if not fut.done():
                 fut.set_exception(Closed("client closed"))
         self._outbox.clear()
+        callbacks, self._lost_callbacks = self._lost_callbacks, []
+        for cb in callbacks:
+            cb()
         if transport is not None:
             transport.close()
 
@@ -1400,8 +1634,8 @@ class AsyncPool:
     broken-client discard. Never retries an operation."""
     def __init__(self, host="127.0.0.1", port=5555, *, size=16,
                  ping_on_acquire=False, **client_kw):
-        if size < 1:
-            raise InvalidToken("pool size must be >= 1")
+        if isinstance(size, bool) or not isinstance(size, int) or size < 1:
+            raise InvalidToken("pool size must be an int >= 1")
         self._host, self._port, self._kw = host, port, client_kw
         self._size = size
         self._ping = ping_on_acquire
@@ -1410,6 +1644,7 @@ class AsyncPool:
         self._closed = False
         self._sem = None
         self._lock = None
+        self._borrowed = set()
 
     def _ensure(self):
         if self._sem is None:
@@ -1421,6 +1656,7 @@ class AsyncPool:
         if self._closed:
             raise Closed("pool is closed")
         if timeout is not None:
+            _check_timeout(timeout, allow_zero=True)
             try:
                 await asyncio.wait_for(self._sem.acquire(), timeout)
             except asyncio.TimeoutError:
@@ -1429,26 +1665,46 @@ class AsyncPool:
                 raise BeatTimeout("pool acquire timed out") from None
         else:
             await self._sem.acquire()
+        # Semaphore slot held from here; every exit path either
+        # returns a borrowed client or releases the slot.
+        c = None
+        reserved = False
         try:
-            async with self._lock:
-                while self._idle:
-                    c = self._idle.pop()
-                    if c.closed:
+            while True:
+                if self._closed:
+                    raise Closed("pool is closed")
+                async with self._lock:
+                    c = self._idle.pop() if self._idle else None
+                    if c is not None and c.closed:
                         self._created -= 1
+                        c = None
                         continue
-                    if self._ping:
-                        try:
-                            await c.ping()
-                        except BeatError:
-                            c.close(); self._created -= 1
-                            continue
-                    return c
-                self._created += 1
-            return await AsyncClient(self._host, self._port, **self._kw).connect()
+                    if c is None:
+                        self._created += 1
+                        reserved = True
+                if c is not None and self._ping:
+                    # Ping outside the lock: holding it would stall
+                    # every other acquire for a full RTT.
+                    try:
+                        await c.ping()
+                    except BeatError:
+                        c.close()
+                        async with self._lock:
+                            self._created -= 1
+                        c = None
+                        continue
+                if c is None:
+                    c = await AsyncClient(
+                        self._host, self._port, **self._kw).connect()
+                self._borrowed.add(id(c))
+                return c
         except BaseException:
-            async with self._lock:
-                if self._created > 0:
-                    self._created -= 1
+            if c is not None:
+                c.close()
+            if c is not None or reserved:
+                async with self._lock:
+                    if self._created > 0:
+                        self._created -= 1
             self._sem.release()
             raise
 
@@ -1457,6 +1713,11 @@ class AsyncPool:
 
     def release(self, client):
         self._ensure()
+        if id(client) not in self._borrowed:
+            raise BeatError(
+                "release of a client not borrowed from this pool "
+                "(double release?)")
+        self._borrowed.discard(id(client))
         if self._closed or client.closed:
             client.close()
             if self._created > 0:
@@ -1487,6 +1748,11 @@ class AsyncPool:
         idle, self._idle = self._idle, []
         for c in idle:
             c.close()
+        # Wake blocked acquirers: each wakes, sees closed, releases
+        # the slot for the next waiter, and raises Closed.
+        if self._sem is not None:
+            for _ in range(self._size):
+                self._sem.release()
 
 # ------------------------------------------------------ async subscription
 
@@ -1500,22 +1766,37 @@ class AsyncSubscription:
     async def connect(self):
         await self._client.connect()
         self._client._on_message = lambda ch, msg: self._queue.put_nowait((ch, msg))
-        await self._client.subscribe(self._channel)
+        # Connection loss ends the stream instead of hanging recv().
+        self._client._lost_callbacks.append(
+            lambda: self._queue.put_nowait(None))
+        try:
+            await self._client.subscribe(self._channel)
+        except BaseException:
+            self._client.close()
+            raise
         return self
 
     async def recv(self, timeout=None):
         if timeout is None:
-            return await self._queue.get()
-        try:
-            return await asyncio.wait_for(self._queue.get(), timeout)
-        except asyncio.TimeoutError:
-            raise BeatTimeout("recv timed out") from None
+            item = await self._queue.get()
+        else:
+            try:
+                item = await asyncio.wait_for(self._queue.get(), timeout)
+            except asyncio.TimeoutError:
+                raise BeatTimeout("recv timed out") from None
+        if item is None:
+            self._queue.put_nowait(None)  # stay ended for later calls
+            raise Closed("subscription connection closed")
+        return item
 
     def __aiter__(self):
         return self
 
     async def __anext__(self):
-        return await self.recv()
+        try:
+            return await self.recv()
+        except Closed:
+            raise StopAsyncIteration from None
 
     def close(self):
         self._client.close()
