@@ -122,6 +122,7 @@ PIN_CELERY="celery==5.7.0"
 PIN_KOMBU="kombu==5.7.0"
 PIN_REDIS="redis==8.2.0"
 PIN_PSUTIL="psutil==7.2.2"
+PIN_PACKAGING="packaging==25.0"
 
 if [ -n "${PYTHON:-}" ]; then
   PY="$PYTHON"
@@ -144,11 +145,11 @@ PYEOF
 if deps_ok "$PY"; then
   log "python deps already pinned: $PY"
 else
-  log "creating venv + pip install $PIN_CELERY $PIN_KOMBU $PIN_REDIS $PIN_PSUTIL"
+  log "creating venv + pip install $PIN_CELERY $PIN_KOMBU $PIN_REDIS $PIN_PSUTIL $PIN_PACKAGING"
   python3 -m venv "$WORK_DIR/venv"
   PY="$WORK_DIR/venv/bin/python"
   "$PY" -m pip install --quiet --upgrade pip
-  "$PY" -m pip install --quiet "$PIN_CELERY" "$PIN_KOMBU" "$PIN_REDIS" "$PIN_PSUTIL"
+  "$PY" -m pip install --quiet "$PIN_CELERY" "$PIN_KOMBU" "$PIN_REDIS" "$PIN_PSUTIL" "$PIN_PACKAGING"
   deps_ok "$PY"
 fi
 export PYTHONPATH="$REPO_ROOT/sdk/python:$CELERY_DIR:$CELERY_DIR/bench${PYTHONPATH:+:$PYTHONPATH}"

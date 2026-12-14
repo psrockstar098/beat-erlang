@@ -3,6 +3,9 @@
 // does between nodes, without Socket.IO per-client encode cost.
 import { spawn } from "node:child_process";
 import net from "node:net";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { createClient } from "redis";
 import { connectV2 } from "beat-js/v2";
 
@@ -22,8 +25,9 @@ async function waitPort(port) {
 }
 const N = Number(process.env.SIO_BURST_N ?? 50000), payload = Buffer.alloc(100, 0x78);
 
-const beat = spawn(BEAT_BIN, ["--port", "16558", "--data-dir", "/tmp/sio-pub-beat", "--no-wal"], { stdio: "ignore" });
-const redis = spawn("redis-server", ["--port", "16382", "--save", "", "--appendonly", "no", "--protected-mode", "no"], { stdio: "ignore" });
+const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sio-pub-beat-"));
+const beat = spawn(BEAT_BIN, ["--port", "16558", "--data-dir", dataDir, "--no-wal"], { stdio: "inherit" });
+const redis = spawn("redis-server", ["--port", "16382", "--save", "", "--appendonly", "no", "--protected-mode", "no", "--dir", dataDir], { stdio: "inherit" });
 try {
   await waitPort(16558); await waitPort(16382);
   // BEAT
