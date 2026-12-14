@@ -2250,6 +2250,17 @@ export class ClientV2 {
       if (p + plen + 16 > end) throw protoErr("truncated PUSH");
       const seqOff = p + plen;
       const seqLo = readU32(buf, seqOff), seqHi = readU32(buf, seqOff + 4);
+      // Server GAP push (slow-consumer overflow): marker payload,
+      // seq jumped past the first dropped message, connection
+      // closes after it. Route to onGap only -- never to push
+      // handlers, it is not application data.
+      const payOff = seqOff + 16;
+      const gapFrame = end - payOff >= 10 && buf[payOff] === 0 &&
+        buf[payOff + 1] === 0x62 && buf[payOff + 2] === 0x65 &&
+        buf[payOff + 3] === 0x61 && buf[payOff + 4] === 0x74 &&
+        buf[payOff + 5] === 0x2d && buf[payOff + 6] === 0x67 &&
+        buf[payOff + 7] === 0x61 && buf[payOff + 8] === 0x70 &&
+        buf[payOff + 9] === 0;
       const epochLo = readU32(buf, seqOff + 8), epochHi = readU32(buf, seqOff + 12);
       const cache = this.#pushCache;
       // Fast lane: same channel bytes, no pattern, same epoch.
@@ -2265,8 +2276,9 @@ export class ClientV2 {
           const gap = !(seqLo === ((prevLo + 1) >>> 0) &&
             seqHi === (prevHi + (prevLo === 0xffffffff ? 1 : 0)) >>> 0);
           cache.seqLo = seqLo; cache.seqHi = seqHi;
-          const msg = new PushMsg(buf, seqOff, end, cache.channel, null, this.#decode, gap);
-          if (gap && this.#opts.onGap) this.#callHandler(this.#opts.onGap, msg);
+          const msg = new PushMsg(buf, seqOff, end, cache.channel, null, this.#decode, gap || gapFrame);
+          if ((gap || gapFrame) && this.#opts.onGap) this.#callHandler(this.#opts.onGap, msg);
+          if (gapFrame) return;
           if (cache.handlers.length)
             for (let i = 0; i < cache.handlers.length; i++) this.#callHandler(cache.handlers[i], msg);
           else if (this.#opts.onPush) this.#callHandler(this.#opts.onPush, msg);
@@ -2282,8 +2294,9 @@ export class ClientV2 {
       const seqNum = seqHi * 4294967296 + seqLo;
       this.#seqSeen.set(seenKey, seqNum);
       const gap = prev !== undefined && seqNum !== prev + 1;
-      const msg = new PushMsg(buf, seqOff, end, channel, pattern, this.#decode, gap);
-      if (gap && this.#opts.onGap) this.#callHandler(this.#opts.onGap, msg);
+      const msg = new PushMsg(buf, seqOff, end, channel, pattern, this.#decode, gap || gapFrame);
+      if ((gap || gapFrame) && this.#opts.onGap) this.#callHandler(this.#opts.onGap, msg);
+      if (gapFrame) return;
       let delivered = false;
       const handlers = this.#subs?.get(channel);
       if (handlers) for (const h of handlers) { this.#callHandler(h, msg); delivered = true; }

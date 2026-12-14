@@ -110,14 +110,17 @@
 //! pending buffer), L2 WAL_WRITTEN = flushForReplies()
 //! returned (record written to the kernel; survives SIGKILL),
 //! L3 WAL_FSYNCED = flushAndSync() returned (fdatasync done;
-//! survives power loss). Transports currently barrier every
-//! reply batch to at least L2 and L3 batches to fdatasync, so
-//! an L0/L1 request is over-delivered and reported as achieved
-//! L2 (protocol_v2 achievedDurability) — ack-correct, but L0/L1
-//! get no latency benefit until replies can be split by level
-//! without the achieved-level TLV lying. Verified 2026-12-13
-//! (AI Studio Top10 Phase 2): no path acks above the barrier
-//! it actually ran; flush failure closes/exits before ack.
+//! survives power loss). Transports barrier a reply batch only
+//! to the highest level it contains (v1 mutations and the v2
+//! default are L2): an L0/L1-only batch acks without waiting
+//! for the kernel write, and the background sync thread writes
+//! buffered records to the kernel on its 2 ms tick (then
+//! fdatasyncs), so L0/L1 records still become durable within
+//! ~one tick -- they may be lost only if the process dies
+//! inside that window, which is exactly what L0/L1 promise.
+//! The achieved-level TLV reports the requested level, never
+//! above the barrier that ran for that batch. A batch mixing
+//! L0/L1 with L2/L3 barriers to the highest level present.
 //!
 //! Snapshots never truncate the WAL (snapshot.zig), striped or
 //! not: recovery is snapshot, then full WAL replay in per-key
@@ -175,6 +178,14 @@ const StripeSync = struct {
 
 const SyncState = struct {
     stripes: [stripe_count]StripeSync,
+    /// Heap stripe array (stable across Wal moves) so the sync
+    /// thread can write buffered L0/L1 records to the kernel on
+    /// its tick; set in Wal.open before the thread spawns.
+    wal_stripes: *[stripe_count]Stripe = undefined,
+    /// Serializes flush barriers (see Wal.flushForReplies).
+    /// Lives here, heap-allocated, so the sync thread and every
+    /// barrier share one mutex wherever the Wal struct sits.
+    flush_mutex: sys.Mutex = .{},
     closing: std.atomic.Value(bool) = .init(false),
     /// fdatasync failures in the background sync thread. A
     /// failed sync is never credited (synced_seq does not
@@ -261,8 +272,9 @@ const Stripe = struct {
     /// this stripe's pending buffer (no caller does: records
     /// come from recv buffers, stack, or owned payloads).
     /// Append never writes to the file and never fdatasyncs, at
-    /// any buffer size; callers must flushForReplies before
-    /// acknowledging the record.
+    /// any buffer size. Callers acking at L2/L3 must barrier
+    /// (flushForReplies/flushAndSync) before the ack; L0/L1 acks
+    /// rely on the sync thread's tick flush (module doc).
     fn appendParts(self: *Stripe, allocator: std.mem.Allocator, parts: []const []const u8) !void {
         var payload_len: usize = 0;
         for (parts) |part| payload_len += part.len;
@@ -475,19 +487,13 @@ pub const Wal = struct {
     /// Legacy file handle, kept for torn-tail repair only. New
     /// appends never go here (see module doc, compat).
     legacy_file: sys.File,
-    stripes: [stripe_count]Stripe,
+    /// Heap-allocated: the sync thread holds this pointer, and
+    /// the Wal struct itself is returned/moved by value.
+    stripes: *[stripe_count]Stripe,
     sync_state: *SyncState,
-    /// Background fdatasync thread (one for all stripes; see
-    /// module doc). Null = spawn failed, sync inline instead.
+    /// Background flush+fdatasync thread (one for all stripes;
+    /// see module doc). Null = spawn failed, sync inline instead.
     sync_thread: ?std.Thread = null,
-    /// Serializes flush barriers: one flusher writes every
-    /// dirty stripe's batch while other barriers wait on this
-    /// one mutex. Without it, each barrier futex-waits stripe
-    /// by stripe behind other flushers — a chain of wakeups
-    /// per round that measured slower than the single-file
-    /// barrier at small round sizes, even though appends were
-    /// parallel. Appends never take this mutex.
-    flush_mutex: sys.Mutex = .{},
     // Inline-fallback bookkeeping (no sync thread only).
     inline_sync_mutex: sys.Mutex = .{},
     last_sync_ms: i64 = 0,
@@ -506,7 +512,8 @@ pub const Wal = struct {
         errdefer allocator.destroy(state);
         state.* = .{ .stripes = undefined, .closing = .init(false) };
 
-        var stripes: [stripe_count]Stripe = undefined;
+        const stripes = try allocator.create([stripe_count]Stripe);
+        errdefer allocator.destroy(stripes);
         var opened: usize = 0;
         errdefer for (stripes[0..opened]) |*stripe| stripe.file.close();
         for (0..stripe_count) |i| {
@@ -520,6 +527,7 @@ pub const Wal = struct {
             opened += 1;
         }
 
+        state.wal_stripes = stripes;
         var wal = Wal{
             .allocator = allocator,
             .base_path = try allocator.dupe(u8, base_path),
@@ -541,11 +549,12 @@ pub const Wal = struct {
             self.sync_thread = null;
         }
         self.flushAndSync() catch {};
-        for (&self.stripes) |*stripe| {
+        for (self.stripes) |*stripe| {
             stripe.pending.deinit(self.allocator);
             stripe.spare.deinit(self.allocator);
             stripe.file.close();
         }
+        self.allocator.destroy(self.stripes);
         self.legacy_file.close();
         self.allocator.destroy(self.sync_state);
         self.allocator.free(self.base_path);
@@ -563,6 +572,28 @@ pub const Wal = struct {
     fn syncWorker(state: *SyncState) void {
         while (!state.closing.load(.acquire)) {
             sys.sleepNs(@intCast(group_commit_interval_ms * std.time.ns_per_ms));
+            // Write buffered records (L0/L1 acks that did not
+            // barrier) to the kernel before fdatasync, so they
+            // become SIGKILL-durable within one tick instead of
+            // waiting for the next L2/L3 batch. Serialized with
+            // barriers on flush_mutex: an L2 barrier that loses
+            // the race waits for this write, which covers its
+            // records too (flushToKernel helping semantics).
+            // Failure is counted and retried next tick; the next
+            // L2/L3 barrier surfaces it by name before acking.
+            var any_pending = false;
+            for (state.wal_stripes) |*stripe| {
+                if (stripe.pending_records.load(.acquire) > 0) any_pending = true;
+            }
+            if (any_pending) {
+                state.flush_mutex.lock();
+                for (state.wal_stripes) |*stripe| {
+                    stripe.flushToKernel() catch {
+                        _ = state.sync_errors.fetchAdd(1, .monotonic);
+                    };
+                }
+                state.flush_mutex.unlock();
+            }
             for (&state.stripes) |*stripe| {
                 const written = stripe.written_seq.load(.acquire);
                 if (written == stripe.synced_seq.load(.monotonic)) continue;
@@ -823,7 +854,7 @@ pub const Wal = struct {
     /// writes (OVERLOADED) instead of queueing without bound.
     pub fn pendingRecords(self: *const Wal) usize {
         var total: usize = 0;
-        for (&self.stripes) |*stripe| {
+        for (self.stripes) |*stripe| {
             total += stripe.pending_records.load(.monotonic);
         }
         return total;
@@ -835,7 +866,7 @@ pub const Wal = struct {
     /// not bound WAL buffer memory under a stalled disk.
     pub fn pendingBytes(self: *const Wal) usize {
         var total: usize = 0;
-        for (&self.stripes) |*stripe| {
+        for (self.stripes) |*stripe| {
             total += stripe.pending_bytes.load(.monotonic);
         }
         return total;
@@ -869,19 +900,19 @@ pub const Wal = struct {
             return;
         }
         var first_err: ?anyerror = null;
-        self.flush_mutex.lock();
-        for (&self.stripes) |*stripe| {
+        self.sync_state.flush_mutex.lock();
+        for (self.stripes) |*stripe| {
             stripe.flushForReplies() catch |err| {
                 if (first_err == null) first_err = err;
             };
         }
-        self.flush_mutex.unlock();
+        self.sync_state.flush_mutex.unlock();
         if (first_err) |err| return err;
         try self.syncIfDue();
     }
 
     fn hasPending(self: *const Wal) bool {
-        for (&self.stripes) |*stripe| {
+        for (self.stripes) |*stripe| {
             if (stripe.pending_records.load(.acquire) > 0) return true;
         }
         return false;
@@ -901,7 +932,7 @@ pub const Wal = struct {
         defer self.inline_sync_mutex.unlock();
         var pending: usize = 0;
         var unsynced: u64 = 0;
-        for (&self.stripes) |*stripe| {
+        for (self.stripes) |*stripe| {
             pending += stripe.pending_records.load(.monotonic);
             unsynced += stripe.unsyncedCount();
         }
@@ -913,7 +944,7 @@ pub const Wal = struct {
             return;
         }
         var first_err: ?anyerror = null;
-        for (&self.stripes) |*stripe| {
+        for (self.stripes) |*stripe| {
             stripe.flushToKernel() catch |err| {
                 if (first_err == null) first_err = err;
             };
@@ -937,12 +968,12 @@ pub const Wal = struct {
     /// is the only flusher (close).
     fn flushAndSyncLocked(self: *Wal) !void {
         var first_err: ?anyerror = null;
-        for (&self.stripes) |*stripe| {
+        for (self.stripes) |*stripe| {
             stripe.flushToKernel() catch |err| {
                 if (first_err == null) first_err = err;
             };
         }
-        for (&self.stripes) |*stripe| {
+        for (self.stripes) |*stripe| {
             if (stripe.unsyncedCount() == 0) continue;
             stripe.file.dataSync() catch |err| {
                 if (first_err == null) first_err = err;
@@ -957,19 +988,19 @@ pub const Wal = struct {
     }
 
     /// L3 barrier. Serialized with flushForReplies on
-    /// flush_mutex: without it, concurrent L3 barriers (one
+    /// sync_state.flush_mutex: without it, concurrent L3 barriers (one
     /// per reactor) each fdatasync every stripe and race the
     /// synced_seq credit. Appends never take this mutex, and
     /// flushToKernel's helping semantics stay underneath.
     pub fn flushAndSync(self: *Wal) !void {
-        self.flush_mutex.lock();
-        defer self.flush_mutex.unlock();
+        self.sync_state.flush_mutex.lock();
+        defer self.sync_state.flush_mutex.unlock();
         try self.flushAndSyncLocked();
         self.last_sync_ms = sys.milliNow();
     }
 
     pub fn hasUnsynced(self: *const Wal) bool {
-        for (&self.stripes) |*stripe| {
+        for (self.stripes) |*stripe| {
             if (stripe.hasUnsynced()) return true;
         }
         return false;
@@ -1012,7 +1043,7 @@ pub const Wal = struct {
                 if (first_err == null) first_err = err;
             };
         }
-        for (&self.stripes, 0..) |*stripe, i| {
+        for (self.stripes, 0..) |*stripe, i| {
             const file_result = result.files[1 + i];
             if (file_result.truncated_tail) {
                 stripe.truncate(file_result.valid_len) catch |err| {
@@ -1542,7 +1573,10 @@ test "wal: streaming replay crosses chunk boundary, no size cap" {
     );
 }
 
-test "wal: append does not write until flush" {
+test "wal: buffered append reaches kernel on sync tick, no barrier" {
+    // L0/L1 contract: append acks from the pending buffer, the
+    // background sync thread writes it to the kernel within one
+    // group-commit tick. No flushForReplies call here.
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1552,12 +1586,13 @@ test "wal: append does not write until flush" {
     var wal = try Wal.open(alloc, path);
     defer wal.close();
     try wal.appendSetStripe(2, "k", "v");
+    var waited_ms: usize = 0;
+    while (wal.pendingRecords() > 0 and waited_ms < 2000) : (waited_ms += 5) {
+        sys.sleepNs(5 * std.time.ns_per_ms);
+    }
+    try testing.expectEqual(@as(usize, 0), wal.pendingRecords());
     var ctx = CountCtx{};
-    // Buffered only: nothing in any file yet.
-    var res = try Wal.replay(alloc, path, CountCtx.apply, &ctx);
-    try testing.expectEqual(@as(usize, 0), res.applied);
-    try wal.flushForReplies();
-    res = try Wal.replay(alloc, path, CountCtx.apply, &ctx);
+    const res = try Wal.replay(alloc, path, CountCtx.apply, &ctx);
     try testing.expectEqual(@as(usize, 1), res.applied);
 }
 

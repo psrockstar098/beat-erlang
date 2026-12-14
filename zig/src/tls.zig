@@ -119,6 +119,9 @@ pub const TlsServer = struct {
         self.listen_fd = fd;
         errdefer sys.close(fd);
         try posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1)));
+        // Inherited by accepted sockets on Linux; no snd/rcv buf
+        // caps (autotuning on, see event_loop initOptions).
+        sys.setTcpNoDelay(fd);
         const addr = sys.ipv4Any(port);
         try sys.bind(fd, @ptrCast(&addr), @sizeOf(sys.SockaddrIn));
         try sys.listen(fd, 128);

@@ -43,14 +43,14 @@ Full spec: [protocol.md](protocol.md); binary v2:
 | `PUBLISH` | `:n` local receivers (cross-node at-most-once) |
 | `SUBSCRIBE`/`PSUBSCRIBE`/`UNSUBSCRIBE`/`PUNSUBSCRIBE` | `+OK <total subs>` |
 | `CHANNELS [pattern]` | `*n` + `$channel` lines, sorted |
-| `HELLO 2` | `+HELLO 2`, then binary framing (protocol.md) |
+| `HELLO 2` | binary HELLO reply frame, then v2 opcode framing (protocol-v2.md) |
 | `QUIT` | *(no reply, connection closes)* |
 
 Errors: `-ERR <message>`. Tokens (key/member/channel/field/pattern):
 printable ASCII `0x21..0x7e`, no spaces, max 256 bytes. v1 values and
 messages: printable, 1–4096 bytes. Max line 8192 bytes
 (`-ERR line too long`, connection closed). Counters read via `GET`
-as decimal. `HELLO 2` framing lifts values/messages to
+as decimal. v2 framing lifts values/messages to
 0–1048576 arbitrary bytes (empty legal); v1 reads of binary values
 reply `-ERR value requires HELLO 2`. No auth in the v1 protocol;
 mTLS is a server option and both SDKs support it as clients.

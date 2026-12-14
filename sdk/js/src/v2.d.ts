@@ -195,6 +195,11 @@ export interface ConnectV2Options {
    * unlimited. */
   maxQueue?: number;
   onPush?: (msg: PushMessage) => void;
+  /** Fires on a sequence gap, including the server's GAP push
+   * on slow-consumer overflow (queued push cap exceeded; the
+   * connection then closes). GAP pushes go to onGap only,
+   * never to push handlers. msg.seq is one past the first
+   * dropped message, so loss count is derivable. */
   onGap?: (msg: PushMessage) => void;
   maxFrameBodyRecv?: number; maxValueRecv?: number;
   maxPushPayloadRecv?: number;

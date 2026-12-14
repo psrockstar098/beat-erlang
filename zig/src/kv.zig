@@ -543,6 +543,15 @@ pub const Store = struct {
     /// since the loop last flushed, it flushes. Gossip-rate
     /// only; local mutations never touch it.
     external_wal_seq: std.atomic.Value(u64) = .init(0),
+    /// Bumped BEFORE an L2/L3 write applies (v1 mutation in
+    /// executeParsed, v2 write in protocol_v2 executeFrame,
+    /// executor line in event_loop). A serving loop that sees
+    /// this change since its last barrier must barrier before
+    /// sending replies, so a read on another reactor/thread can
+    /// never ack a value whose L2 record has not reached the
+    /// kernel. L0/L1 writes never bump it: their batches ack
+    /// without the barrier and the WAL sync tick flushes them.
+    barrier_seq: std.atomic.Value(u64) = .init(0),
     /// Node-local pub/sub broker (PUBLISH/SUBSCRIBE). Empty
     /// until the first subscription; see pubsub.zig.
     broker: pubsub_mod.Broker,
@@ -713,6 +722,15 @@ pub const Store = struct {
         unknown,
         empty,
         too_many,
+
+        /// WAL-writing mutation (v1 durability is L2: the reply
+        /// barriers to WAL-written before it sends).
+        pub fn isMutation(self: CommandKind) bool {
+            return switch (self) {
+                .set, .del, .incr, .incrby, .decr, .addset, .delset, .expire, .hset, .hdel, .hincrby => true,
+                else => false,
+            };
+        }
 
         pub fn isKeyCommand(self: CommandKind) bool {
             return switch (self) {
@@ -2015,6 +2033,15 @@ pub const Store = struct {
 
     pub fn externalWalSeq(self: *const Store) u64 {
         return self.external_wal_seq.load(.acquire);
+    }
+
+    /// Note an L2/L3 write about to apply (see barrier_seq).
+    pub fn noteBarrierRequired(self: *Store) void {
+        _ = self.barrier_seq.fetchAdd(1, .release);
+    }
+
+    pub fn barrierSeq(self: *const Store) u64 {
+        return self.barrier_seq.load(.acquire);
     }
 
     pub fn walHasUnsynced(self: *Store) bool {
@@ -4328,6 +4355,9 @@ pub const Store = struct {
             try out.append(allocator, '\n');
             return .replied;
         }
+        // v1 mutations are L2: note before apply so other
+        // reactors/threads barrier before acking reads of it.
+        if (parsed.kind.isMutation()) self.noteBarrierRequired();
         const args = parsed.tokens[1..parsed.count];
         const shard: ?*Shard = if (parsed.key) |key|
             if (shard_hint) |hint| &self.shards[hint] else self.shardFor(key)
