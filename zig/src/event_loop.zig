@@ -131,14 +131,16 @@ const chunk_slots = 4096;
 const no_buf: u32 = std.math.maxInt(u32);
 const listen_ref: u64 = std.math.maxInt(u64);
 const wake_ref: u64 = std.math.maxInt(u64) - 1;
-/// Per-subscription queued-delivery cap: a slow subscriber is
-/// disconnected instead of silently dropping messages or
-/// pinning unbounded memory (PUBLISH counts only subscribers
-/// actually queued to).
-/// 256 KiB, parity with v2 push_queue_bytes: 64 KiB overflowed
-/// (and now disconnects) a fast subscriber whose reactor simply
-/// had not been scheduled yet during a cross-reactor burst.
-const max_sub_queued_bytes: usize = 256 * 1024;
+/// Per-connection queued+unsent push cap is configurable
+/// (protocol_v2 Config push_queue_bytes, --push-queue-bytes,
+/// default 16 MiB) with a global budget across connections
+/// (push_total_bytes, default 256 MiB). The old fixed caps
+/// (256 KiB inbox + 1 MiB unsent) disconnected a JS subscriber
+/// mid-burst: 50k x 100 B is ~6.4 MB per subscriber, and a
+/// slower-draining client filled 1 MiB while Redis buffered
+/// the whole burst in RAM and delivered it. Overflow past
+/// either cap queues a GAP push (v2) / error line (v1),
+/// flushes it, then closes -- visible, counted, never silent.
 /// Push pacing: flush (barrier + drain inbox + send) mid-round
 /// once this many push bytes are queued for this reactor, and
 /// end a publisher's visit at the same threshold. Without it
@@ -146,18 +148,15 @@ const max_sub_queued_bytes: usize = 256 * 1024;
 /// drain/send, overflowing the per-subscriber queue and
 /// dropping/disconnecting even a fast subscriber (burst loss).
 const push_flush_bytes: usize = 32 * 1024;
-/// Unsent-bytes cap for a subscribed connection at drain time:
-/// past this the subscriber is not keeping up and is
-/// disconnected (visible, resubscribe) instead of silently
-/// dropping messages or pinning unbounded out-buffer memory.
-/// 1 MiB leaves room for one max-size value reply in flight.
-const max_sub_pending_bytes: usize = 1024 * 1024;
+/// v1 slow-consumer notice, flushed before close (v1 has no
+/// sequence numbers, so this line is its gap signal).
+const slow_consumer_line = "-ERR slow consumer: push queue overflow, disconnecting\n";
 /// Per-connection v1 subscription cap, matching protocol v2's
 /// max_subscriptions. Without it one connection could register
 /// unbounded channels/patterns (memory + pattern fan-out +
 /// O(n^2) duplicate walks on its reactor).
 pub const max_v1_subscriptions: usize = 10_000;
-const Flags = packed struct(u9) {
+const Flags = packed struct(u10) {
     close_after_send: bool = false,
     read_paused: bool = false,
     peer_eof: bool = false,
@@ -177,6 +176,9 @@ const Flags = packed struct(u9) {
     /// means no byte seen yet (either protocol may start).
     v2_mode: bool = false,
     decided: bool = false,
+    /// Push overflow: GAP/error queued, close after flush;
+    /// further pushes for this connection drop at drain.
+    push_dead: bool = false,
 };
 
 /// One connection. 28 bytes; chunks of these are allocated once
@@ -251,6 +253,8 @@ pub const LineExecutor = struct {
     }
 };
 
+const PushAcct = protocol_v2.PushAcct;
+
 /// One connection's subscription to one channel. Refcounted:
 /// the reactor's registry owns one reference, the broker one,
 /// each in-flight publish snapshot and queued inbox message
@@ -261,6 +265,7 @@ const SubCtx = struct {
     server: *EpollServer,
     ref: u64,
     channel: []u8,
+    acct: *PushAcct,
     /// Next subscription of the same connection (reactor
     /// registry list; see EpollServer.subs).
     next: ?*SubCtx = null,
@@ -270,8 +275,7 @@ const SubCtx = struct {
     /// cap does not cost O(n^2) string compares.
     channel_hash: u64 = 0,
     refs: std.atomic.Value(u32) = .init(1),
-    queued_bytes: std.atomic.Value(usize) = .init(0),
-    /// False once overflow disconnect is queued (once only).
+    /// False once overflow GAP/error is queued (once only).
     active: std.atomic.Value(bool) = .init(true),
 
     fn retain(ctx: *anyopaque) void {
@@ -282,6 +286,7 @@ const SubCtx = struct {
         const self: *SubCtx = @ptrCast(@alignCast(ctx));
         if (self.refs.fetchSub(1, .acq_rel) == 1) {
             const allocator = self.server.allocator;
+            self.acct.release(allocator);
             allocator.free(self.channel);
             allocator.destroy(self);
         }
@@ -291,27 +296,32 @@ const SubCtx = struct {
         const server = self.server;
         const line_len = 2 + channel.len + 1 + msg.len + 1;
         if (!self.active.load(.acquire)) return false;
-        if (self.queued_bytes.load(.monotonic) + line_len > max_sub_queued_bytes) {
-            // Slow subscriber: disconnect (visible; client
-            // resubscribes) instead of silently dropping this
-            // and every later message. v1 has no sequence
-            // numbers, so a drop would be undetectable. Same
-            // policy as v2 push overflow (spec 8). Pacing
-            // (push_flush_bytes) keeps a fast subscriber's queue
-            // drained, so this only fires when it truly lags.
+        if (!self.acct.admit(line_len)) {
+            // Slow subscriber (per-connection cap or global
+            // budget): error line flushed before close, never
+            // a silent drop. v1 has no sequence numbers, so
+            // the line is the visible gap signal. Pacing
+            // (push_flush_bytes) keeps a fast subscriber's
+            // queue drained, so this only fires when it lags.
             if (self.active.swap(false, .acq_rel)) {
-                const empty = server.allocator.alloc(u8, 0) catch return false;
+                self.acct.srv.notePushOverflow();
+                const line = server.allocator.dupe(u8, slow_consumer_line) catch
+                    server.allocator.alloc(u8, 0) catch return false;
+                if (line.len > 0) self.acct.srv.notePushGap();
                 retain(self);
                 server.enqueueInbox(.{
                     .ref = self.ref,
-                    .bytes = empty,
+                    .bytes = line,
                     .sub = self,
                     .close_conn = true,
                 });
             }
             return false;
         }
-        const line = server.allocator.alloc(u8, line_len) catch return false;
+        const line = server.allocator.alloc(u8, line_len) catch {
+            self.acct.releaseBytes(line_len);
+            return false;
+        };
         // "! <channel> <msg>\n" (spec delivery format).
         line[0] = '!';
         line[1] = ' ';
@@ -319,7 +329,6 @@ const SubCtx = struct {
         line[2 + channel.len] = ' ';
         @memcpy(line[3 + channel.len ..][0..msg.len], msg);
         line[line_len - 1] = '\n';
-        _ = self.queued_bytes.fetchAdd(line_len, .monotonic);
         retain(self);
         server.enqueueInbox(.{ .ref = self.ref, .bytes = line, .sub = self });
         return true;
@@ -339,13 +348,18 @@ const SubCtx = struct {
 /// A pub/sub delivery queued for this reactor by a publisher
 /// on any thread. `bytes` and one subscription-context
 /// reference (v1 SubCtx or v2 V2SubCtx) are owned by the
-/// message until drainInbox releases both.
+/// message until drainInbox releases both. Normal messages
+/// carry a push-budget reservation (PushAcct.admit);
+/// close_conn messages carry the GAP push / error line to
+/// append and flush before closing (not reserved).
 const InboxMsg = struct {
     ref: u64,
     bytes: []u8,
     sub: ?*SubCtx = null,
     v2sub: ?*V2SubCtx = null,
-    /// Slow-subscriber disconnect (spec 8): close the conn.
+    /// Slow-subscriber overflow: append bytes (GAP/error),
+    /// flush, then close. Prioritized over later pushes,
+    /// which drop at drain once push_dead is set.
     close_conn: bool = false,
 };
 
@@ -358,8 +372,8 @@ const InboxMsg = struct {
 const V2SubCtx = struct {
     server: *EpollServer,
     ref: u64,
+    acct: *PushAcct,
     refs: std.atomic.Value(u32) = .init(1),
-    queued_bytes: std.atomic.Value(usize) = .init(0),
     active: std.atomic.Value(bool) = .init(true),
 
     fn retain(ctx: *anyopaque) void {
@@ -369,6 +383,7 @@ const V2SubCtx = struct {
     fn release(ctx: *anyopaque) void {
         const self: *V2SubCtx = @ptrCast(@alignCast(ctx));
         if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            self.acct.release(self.server.allocator);
             self.server.allocator.destroy(self);
         }
     }
@@ -379,24 +394,32 @@ const V2SubCtx = struct {
     fn deliver(ctx: *anyopaque, frame: []const u8) bool {
         const self: *V2SubCtx = @ptrCast(@alignCast(ctx));
         if (!self.active.load(.acquire)) return false;
-        if (self.queued_bytes.load(.monotonic) + frame.len >
-            protocol_v2.push_queue_bytes)
-        {
-            // Slow subscriber: disconnect (spec 8), once.
+        if (!self.acct.admit(frame.len)) {
+            // Slow subscriber: GAP push (seq past the first
+            // dropped frame) queued behind everything already
+            // accepted, flushed before close so onGap fires
+            // with counts -- not a bare close eating the queue.
             if (self.active.swap(false, .acq_rel)) {
-                const empty = self.server.allocator.alloc(u8, 0) catch return false;
+                self.acct.srv.notePushOverflow();
+                const gap = protocol_v2.Server.buildGapFrame(
+                    self.server.allocator,
+                    frame,
+                ) orelse self.server.allocator.alloc(u8, 0) catch return false;
+                if (gap.len > 0) self.acct.srv.notePushGap();
                 retain(self);
                 self.server.enqueueInbox(.{
                     .ref = self.ref,
-                    .bytes = empty,
+                    .bytes = gap,
                     .v2sub = self,
                     .close_conn = true,
                 });
             }
             return false;
         }
-        const bytes = self.server.allocator.dupe(u8, frame) catch return false;
-        _ = self.queued_bytes.fetchAdd(frame.len, .monotonic);
+        const bytes = self.server.allocator.dupe(u8, frame) catch {
+            self.acct.releaseBytes(frame.len);
+            return false;
+        };
         retain(self);
         self.server.enqueueInbox(.{ .ref = self.ref, .bytes = bytes, .v2sub = self });
         return true;
@@ -410,11 +433,13 @@ const V2ConnState = struct {
     server: *EpollServer,
     ref: u64,
     conn: *protocol_v2.Conn,
+    acct: *PushAcct,
 
     fn createSink(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror!protocol_v2.Sink {
         const self: *V2ConnState = @ptrCast(@alignCast(ctx));
         const sub = try allocator.create(V2SubCtx);
-        sub.* = .{ .server = self.server, .ref = self.ref };
+        self.acct.retain();
+        sub.* = .{ .server = self.server, .ref = self.ref, .acct = self.acct };
         return .{
             .ctx = sub,
             .deliver_fn = V2SubCtx.deliver,
@@ -532,6 +557,11 @@ pub const EpollServer = struct {
     /// Allocated lazily on the first v2 connection so v1-only
     /// reactors pay nothing.
     v2_conns: ?std.AutoHashMap(u64, *V2ConnState) = null,
+    /// Push bytes sitting in connection out buffers, by ref:
+    /// the unsent half of PushAcct.queued. sendDirty releases
+    /// as bytes leave; markDead releases the remainder.
+    /// Lazy: reactors with no subscribers pay nothing.
+    push_out: ?std.AutoHashMap(u64, PushOut) = null,
     round_visit_budget: usize = max_conn_visits_per_round,
     round_command_budget: usize = max_commands_per_round,
     /// Wall-clock round cap in ms; 0 disables (raw path).
@@ -659,14 +689,27 @@ pub const EpollServer = struct {
             subs.deinit();
         }
         for (self.inbox.items) |msg| {
+            if (!msg.close_conn) {
+                if (msg.sub) |sub| sub.acct.releaseBytes(msg.bytes.len);
+                if (msg.v2sub) |sub| sub.acct.releaseBytes(msg.bytes.len);
+            }
             self.allocator.free(msg.bytes);
             if (msg.sub) |sub| SubCtx.release(sub);
             if (msg.v2sub) |sub| V2SubCtx.release(sub);
+        }
+        if (self.push_out) |*map| {
+            var pit = map.valueIterator();
+            while (pit.next()) |entry| {
+                entry.acct.releaseBytes(entry.bytes);
+                entry.acct.release(self.allocator);
+            }
+            map.deinit();
         }
         if (self.v2_conns) |*conns| {
             var it = conns.valueIterator();
             while (it.next()) |state| {
                 state.*.conn.deinit();
+                state.*.acct.release(self.allocator);
                 self.allocator.destroy(state.*);
             }
             conns.deinit();
@@ -907,6 +950,46 @@ pub const EpollServer = struct {
         return id;
     }
 
+    const PushOut = struct { bytes: usize, acct: *PushAcct };
+
+    fn pushOutAdd(self: *EpollServer, ref: u64, acct: *PushAcct, n: usize) void {
+        if (self.push_out == null)
+            self.push_out = std.AutoHashMap(u64, PushOut).init(self.allocator);
+        const gop = self.push_out.?.getOrPut(ref) catch return;
+        if (!gop.found_existing) {
+            acct.retain();
+            gop.value_ptr.* = .{ .bytes = 0, .acct = acct };
+        }
+        gop.value_ptr.bytes += n;
+    }
+
+    /// Bytes left the socket: release that much push accounting
+    /// (push bytes are assumed to leave first when replies are
+    /// interleaved, so the cap can under-count by the reply
+    /// bytes in flight -- bounded, never unbounded).
+    fn pushOutSent(self: *EpollServer, ref: u64, sent: usize) void {
+        if (sent == 0) return;
+        const map = if (self.push_out) |*m| m else return;
+        const entry = map.getPtr(ref) orelse return;
+        const n = @min(sent, entry.bytes);
+        entry.bytes -= n;
+        entry.acct.releaseBytes(n);
+        if (entry.bytes == 0) {
+            const acct = entry.acct;
+            _ = map.remove(ref);
+            acct.release(self.allocator);
+        }
+    }
+
+    /// Connection died with push bytes unsent: release them.
+    fn pushOutRelease(self: *EpollServer, ref: u64) void {
+        const map = if (self.push_out) |*m| m else return;
+        if (map.fetchRemove(ref)) |entry| {
+            entry.value.acct.releaseBytes(entry.value.bytes);
+            entry.value.acct.release(self.allocator);
+        }
+    }
+
     /// Queue a pub/sub delivery for this reactor (any thread).
     /// Signals the wake eventfd only on empty->non-empty, so
     /// a fan-out burst costs one write syscall per reactor.
@@ -918,14 +1001,12 @@ pub const EpollServer = struct {
             _ = self.inbox_bytes.fetchSub(msg.bytes.len, .monotonic);
             self.inbox_mutex.unlock();
             self.allocator.free(msg.bytes);
-            if (msg.sub) |sub| {
-                _ = sub.queued_bytes.fetchSub(msg.bytes.len, .monotonic);
-                SubCtx.release(sub);
+            if (!msg.close_conn) {
+                if (msg.sub) |sub| sub.acct.releaseBytes(msg.bytes.len);
+                if (msg.v2sub) |sub| sub.acct.releaseBytes(msg.bytes.len);
             }
-            if (msg.v2sub) |sub| {
-                _ = sub.queued_bytes.fetchSub(msg.bytes.len, .monotonic);
-                V2SubCtx.release(sub);
-            }
+            if (msg.sub) |sub| SubCtx.release(sub);
+            if (msg.v2sub) |sub| V2SubCtx.release(sub);
             return;
         };
         self.inbox_mutex.unlock();
@@ -948,32 +1029,71 @@ pub const EpollServer = struct {
         defer msgs.deinit(self.allocator);
         for (msgs.items) |msg| {
             _ = self.inbox_bytes.fetchSub(msg.bytes.len, .monotonic);
+            const acct: ?*PushAcct = if (msg.v2sub) |sub|
+                sub.acct
+            else if (msg.sub) |sub|
+                sub.acct
+            else
+                null;
             // v2 pushes queued before an unsubscribe are dropped
             // here (active flag), never delivered after the ack.
             const deliverable = if (msg.v2sub) |sub|
                 sub.active.load(.acquire)
             else
                 true;
+            var transferred = false; // reservation now in push_out
             if (msg.close_conn) {
-                if (self.validRef(msg.ref)) |id| self.markDead(id);
+                // GAP/error first: append behind everything
+                // already queued, flush, then close. Later
+                // pushes for this conn drop (push_dead).
+                if (self.validRef(msg.ref)) |id| {
+                    const slot = self.slotPtr(id);
+                    if (!slot.flags.push_dead) {
+                        slot.flags.push_dead = true;
+                        slot.flags.close_after_send = true;
+                        if (msg.bytes.len > 0 and
+                            self.appendReplyBytes(id, msg.bytes))
+                        {
+                            self.markDirtyAssumePending(id);
+                        } else if (self.pendingOut(slot) == 0) {
+                            self.markDead(id);
+                        } else {
+                            self.markDirty(id);
+                        }
+                        if (slot.fd >= 0) self.updateInterest(id);
+                    }
+                }
             } else if (deliverable) {
                 if (self.validRef(msg.ref)) |id| {
-                    // Slow-consumer bound on unsent bytes: the
-                    // inbox cap alone resets at drain, so without
-                    // this a non-reading subscriber's out buffer
-                    // grew without bound. Disconnect visibly
-                    // (v2 seq gap / v1 close) instead of dropping
-                    // silently. Pacing keeps fast subscribers'
-                    // pending near zero between flushes.
-                    if (self.pendingOut(self.slotPtr(id)) + msg.bytes.len >
-                        max_sub_pending_bytes)
+                    const slot = self.slotPtr(id);
+                    if (slot.flags.push_dead) {
+                        // Overflow already signalled; drop.
+                    } else if (self.pendingOut(slot) + msg.bytes.len >
+                        acct.?.srv.pushQueueCap())
                     {
-                        self.markDead(id);
+                        // Unsent bound hit at drain (replies +
+                        // pushes): GAP/error flushed before
+                        // close, same as inbox overflow.
+                        acct.?.srv.notePushOverflow();
+                        slot.flags.push_dead = true;
+                        slot.flags.close_after_send = true;
+                        const gap: ?[]u8 = if (msg.v2sub != null)
+                            protocol_v2.Server.buildGapFrame(self.allocator, msg.bytes)
+                        else
+                            self.allocator.dupe(u8, slow_consumer_line) catch null;
+                        if (gap) |g| {
+                            acct.?.srv.notePushGap();
+                            if (self.appendReplyBytes(id, g))
+                                self.markDirtyAssumePending(id);
+                            self.allocator.free(g);
+                        }
+                        if (slot.fd >= 0) self.updateInterest(id);
                     } else if (self.appendReplyBytes(id, msg.bytes)) {
+                        transferred = true;
+                        self.pushOutAdd(msg.ref, acct.?, msg.bytes.len);
                         self.markDirtyAssumePending(id);
                         // Pushes count toward output backpressure:
                         // pause reads until the queue drains.
-                        const slot = self.slotPtr(id);
                         if (self.pendingOut(slot) > read_pause_bytes and
                             !slot.flags.read_paused)
                         {
@@ -983,14 +1103,11 @@ pub const EpollServer = struct {
                     }
                 }
             }
-            if (msg.sub) |sub| {
-                _ = sub.queued_bytes.fetchSub(msg.bytes.len, .monotonic);
-                SubCtx.release(sub);
+            if (!msg.close_conn and !transferred) {
+                if (acct) |a| a.releaseBytes(msg.bytes.len);
             }
-            if (msg.v2sub) |sub| {
-                _ = sub.queued_bytes.fetchSub(msg.bytes.len, .monotonic);
-                V2SubCtx.release(sub);
-            }
+            if (msg.sub) |sub| SubCtx.release(sub);
+            if (msg.v2sub) |sub| V2SubCtx.release(sub);
             self.allocator.free(msg.bytes);
         }
     }
@@ -1043,7 +1160,19 @@ pub const EpollServer = struct {
             self.markDead(id);
             return;
         };
-        sub.* = .{ .server = self, .ref = ref, .channel = owned_channel, .is_pattern = is_pattern, .channel_hash = channel_hash };
+        const acct = if (self.subHead(ref)) |head| blk: {
+            head.acct.retain();
+            break :blk head.acct;
+        } else PushAcct.create(
+            self.allocator,
+            protocol_v2.serverFor(self.store),
+        ) catch {
+            self.allocator.free(owned_channel);
+            self.allocator.destroy(sub);
+            self.markDead(id);
+            return;
+        };
+        sub.* = .{ .server = self, .ref = ref, .channel = owned_channel, .acct = acct, .is_pattern = is_pattern, .channel_hash = channel_hash };
         const subscribed = if (is_pattern)
             self.store.subscribePattern(channel, sub.subscriber())
         else
@@ -1147,6 +1276,7 @@ pub const EpollServer = struct {
     fn markDead(self: *EpollServer, id: u32) void {
         const slot = self.slotPtr(id);
         if (slot.fd < 0) return;
+        self.pushOutRelease(makeRef(id, slot.gen));
         self.unsubscribeConn(id, slot.gen);
         if (slot.flags.v2_mode) self.dropV2Conn(id, slot.gen);
         // Zero-interest connections are already CTL_DELeted (see
@@ -1577,7 +1707,12 @@ pub const EpollServer = struct {
         if (self.v2_conns.?.get(ref)) |state| return state;
         const state = try self.allocator.create(V2ConnState);
         errdefer self.allocator.destroy(state);
-        state.* = .{ .server = self, .ref = ref, .conn = undefined };
+        const acct = try PushAcct.create(
+            self.allocator,
+            protocol_v2.serverFor(self.store),
+        );
+        errdefer acct.release(self.allocator);
+        state.* = .{ .server = self, .ref = ref, .conn = undefined, .acct = acct };
         state.conn = try protocol_v2.Conn.initWithShard(
             self.allocator,
             protocol_v2.serverFor(self.store),
@@ -1594,6 +1729,7 @@ pub const EpollServer = struct {
         if (self.v2_conns) |*conns| {
             if (conns.fetchRemove(makeRef(id, gen))) |entry| {
                 entry.value.conn.deinit();
+                entry.value.acct.release(self.allocator);
                 self.allocator.destroy(entry.value);
             }
         }
@@ -2246,6 +2382,7 @@ pub const EpollServer = struct {
                 sent_total += sent;
             }
             if (slot.fd < 0) continue;
+            self.pushOutSent(self.dirty.items[i], sent_total);
             const pending = data.len - sent_total;
 
             // Fast path: fully drained, still registered read-only,

@@ -50,7 +50,28 @@ pub const max_inflight_bytes: u32 = 16 * 1024 * 1024;
 pub const max_push_payload: u32 = 256 * 1024;
 pub const max_subscriptions: u32 = 10000;
 pub const max_member: u32 = 1024;
-pub const push_queue_bytes: usize = 256 * 1024;
+/// Default per-connection queued+unsent push cap (Config
+/// push_queue_bytes, --push-queue-bytes). Was a fixed 256 KiB
+/// inbox cap + 1 MiB unsent cap: a 50k x 100 B burst is ~6.4 MB
+/// per subscriber, so a JS subscriber draining slower than the
+/// publisher filled the cap and was disconnected mid-burst
+/// (6-15k of 150k delivered in the Socket.IO rerun) while Redis
+/// buffered the burst in broker RAM and delivered all of it.
+/// 16 MiB holds that burst with headroom; the global budget
+/// (Config push_total_bytes, default 256 MiB) bounds total
+/// queued push memory across all connections, so raising the
+/// per-connection cap cannot pin unbounded RAM at 200k held
+/// sockets. Overflow past either cap is a GAP push + close
+/// (buildGapFrame), never a silent drop.
+pub const default_push_queue_bytes: usize = 16 * 1024 * 1024;
+pub const default_push_total_bytes: usize = 256 * 1024 * 1024;
+/// Back-compat name for the default per-connection cap.
+pub const push_queue_bytes: usize = default_push_queue_bytes;
+/// GAP push payload marker: a push whose payload starts with
+/// this is the server's slow-consumer gap signal (seq jumped
+/// past the first dropped message), not application data.
+/// SDKs route it to onGap only, never to push handlers.
+pub const gap_payload_marker = "\x00beat-gap\x00";
 /// Per-channel sequence table bound. Channel names are up to
 /// 1 KiB, so an unbounded table is a memory amplifier (publish
 /// to a fresh channel, repeat). At the cap, sampled
@@ -234,6 +255,77 @@ pub const Config = struct {
     epoch: ?u64 = null,
     server_version: []const u8 = "beat-zig-2.2.1",
     idempotency_window_ms: u32 = 24 * 60 * 60 * 1000,
+    /// Per-connection queued+unsent push cap in bytes
+    /// (--push-queue-bytes). A subscriber past it gets a GAP
+    /// push flushed before close. Minimum one max push frame
+    /// is enforced by main; 0 here means the default.
+    push_queue_bytes: usize = default_push_queue_bytes,
+    /// Global queued+unsent push budget across all
+    /// connections (--push-total-bytes): the memory bound
+    /// that makes the larger per-connection cap safe.
+    push_total_bytes: usize = default_push_total_bytes,
+};
+
+/// Per-connection push accounting, shared by every
+/// subscription on the connection (v1 and v2 alike): queued
+/// counts push bytes accepted but not yet sent (inbox + out
+/// buffer), checked against the per-connection cap at
+/// deliver time and mirrored in the global budget via
+/// reservePush/releasePush. Refcounted: subscriptions, the
+/// v2 conn state, and the reactor's push_out entry each hold
+/// one reference, so accounting outlives any one of them.
+pub const PushAcct = struct {
+    srv: *Server,
+    queued: std.atomic.Value(usize) = .init(0),
+    refs: std.atomic.Value(u32) = .init(1),
+
+    pub fn create(allocator: std.mem.Allocator, srv: *Server) !*PushAcct {
+        const self = try allocator.create(PushAcct);
+        self.* = .{ .srv = srv };
+        return self;
+    }
+    pub fn retain(self: *PushAcct) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+    pub fn release(self: *PushAcct, allocator: std.mem.Allocator) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) allocator.destroy(self);
+    }
+    /// Admit `n` push bytes: per-connection cap first, then
+    /// the global budget. On success queued + inflight both
+    /// include n until releaseBytes.
+    pub fn admit(self: *PushAcct, n: usize) bool {
+        // CAS so racing publishers on one connection cannot
+        // overshoot the per-connection cap.
+        var cur = self.queued.load(.monotonic);
+        while (true) {
+            if (cur + n > self.srv.pushQueueCap()) return false;
+            if (self.queued.cmpxchgWeak(cur, cur + n, .monotonic, .monotonic)) |actual| {
+                cur = actual;
+                continue;
+            }
+            break;
+        }
+        if (!self.srv.reservePush(n)) {
+            self.releaseQueued(n);
+            return false;
+        }
+        return true;
+    }
+    fn releaseQueued(self: *PushAcct, n: usize) void {
+        var cur = self.queued.load(.monotonic);
+        while (true) {
+            if (self.queued.cmpxchgWeak(cur, cur -| n, .monotonic, .monotonic)) |actual| {
+                cur = actual;
+                continue;
+            }
+            return;
+        }
+    }
+    pub fn releaseBytes(self: *PushAcct, n: usize) void {
+        if (n == 0) return;
+        self.releaseQueued(n);
+        self.srv.releasePush(n);
+    }
 };
 
 /// Push delivery sink, one per subscription, created by the
@@ -326,6 +418,15 @@ pub const Server = struct {
     /// ops/errors/pushes never bounce one global atomic between
     /// cores. STATS sums the shards (rare, read-only).
     stats: [stats_shards]StatsShard = @splat(.{}),
+    /// Queued+unsent push bytes reserved against the global
+    /// budget (Config push_total_bytes). Transports reserve at
+    /// enqueue and release as bytes are sent or the connection
+    /// dies, so this is the live push-memory accounting.
+    push_inflight_bytes: std.atomic.Value(usize) = .init(0),
+    /// Slow-consumer overflows (per-connection or global cap)
+    /// and GAP pushes queued for flush-before-close.
+    push_overflows: std.atomic.Value(u64) = .init(0),
+    push_gaps: std.atomic.Value(u64) = .init(0),
 
     const ChannelSeq = struct { seq: u64, tick: u64 };
 
@@ -416,6 +517,70 @@ pub const Server = struct {
         return total;
     }
 
+    /// Per-connection queued+unsent push cap (bytes).
+    pub fn pushQueueCap(self: *const Server) usize {
+        return if (self.config.push_queue_bytes == 0)
+            default_push_queue_bytes
+        else
+            self.config.push_queue_bytes;
+    }
+
+    /// Reserve `n` push bytes against the global budget.
+    /// False = budget exhausted: the caller treats it exactly
+    /// like a per-connection overflow (GAP + close), so total
+    /// queued push memory stays bounded no matter how many
+    /// subscribers lag at once. One frame larger than the
+    /// whole budget is still admitted when nothing is queued,
+    /// so a tiny configured budget cannot wedge delivery.
+    pub fn reservePush(self: *Server, n: usize) bool {
+        const budget = if (self.config.push_total_bytes == 0)
+            default_push_total_bytes
+        else
+            self.config.push_total_bytes;
+        var cur = self.push_inflight_bytes.load(.monotonic);
+        while (true) {
+            if (cur > 0 and cur +| n > budget) return false;
+            if (self.push_inflight_bytes.cmpxchgWeak(
+                cur,
+                cur +| n,
+                .monotonic,
+                .monotonic,
+            )) |actual| {
+                cur = actual;
+                continue;
+            }
+            return true;
+        }
+    }
+
+    pub fn releasePush(self: *Server, n: usize) void {
+        if (n == 0) return;
+        // Saturating: a transport accounting slip must not wrap
+        // the budget to near-infinite.
+        var cur = self.push_inflight_bytes.load(.monotonic);
+        while (true) {
+            const next = cur -| n;
+            if (self.push_inflight_bytes.cmpxchgWeak(
+                cur,
+                next,
+                .monotonic,
+                .monotonic,
+            )) |actual| {
+                cur = actual;
+                continue;
+            }
+            return;
+        }
+    }
+
+    pub fn notePushOverflow(self: *Server) void {
+        _ = self.push_overflows.fetchAdd(1, .monotonic);
+    }
+
+    pub fn notePushGap(self: *Server) void {
+        _ = self.push_gaps.fetchAdd(1, .monotonic);
+    }
+
     pub fn maxDurability(self: *const Server) u8 {
         return if (self.store.walPresent()) 3 else 0;
     }
@@ -482,6 +647,37 @@ pub const Server = struct {
         @memcpy(buf[pos..][0..msg.len], msg);
         pos += msg.len;
         return buf[0..pos];
+    }
+
+    /// Build the GAP push for a slow-consumer overflow: same
+    /// channel/pattern/epoch as the first dropped frame, seq
+    /// one PAST it, marker payload. Queued behind everything
+    /// already accepted for the connection and flushed before
+    /// close, so the client's seq tracking sees prev -> seq+2
+    /// and onGap fires with the loss visible and counted --
+    /// the old behaviour closed the socket with the queue
+    /// undelivered and no gap event ever fired. Null only on
+    /// a malformed frame or OOM (caller closes without gap).
+    pub fn buildGapFrame(allocator: Allocator, frame: []const u8) ?[]u8 {
+        if (frame.len < 8 + 2 + 2 + 16) return null;
+        if (frame[0] != @backingInt(ReplyType.push)) return null;
+        const body = frame[8..];
+        const chan_len = readInt(u16, body);
+        if (2 + chan_len + 2 > body.len) return null;
+        const channel = body[2..][0..chan_len];
+        var pos: usize = 2 + chan_len;
+        const pat_len = readInt(u16, body[pos..]);
+        pos += 2;
+        if (pos + pat_len + 16 > body.len) return null;
+        const pattern = body[pos..][0..pat_len];
+        pos += pat_len;
+        const seq = readInt(u64, body[pos..]);
+        const epoch = readInt(u64, body[pos + 8 ..]);
+        const total = 8 + 2 + chan_len + 2 + pat_len + 16 +
+            gap_payload_marker.len;
+        const buf = allocator.alloc(u8, total) catch return null;
+        _ = buildPushFrame(buf, channel, pattern, seq +% 1, epoch, gap_payload_marker);
+        return buf;
     }
 
     fn deliverPushInner(self: *Server, channel: []const u8, msg: []const u8, given_seq: ?u64, epoch: u64, shard: usize) struct { delivered: usize, seq: u64 } {
@@ -2586,6 +2782,11 @@ pub const Conn = struct {
         try int_entry(&body, allocator, "ops_total", @intCast(self.server.opsTotal()), &count);
         try int_entry(&body, allocator, "errors_total", @intCast(self.server.errorsTotal()), &count);
         try int_entry(&body, allocator, "pushes_total", @intCast(self.server.pushesTotal()), &count);
+        try int_entry(&body, allocator, "push_queue_bytes", @intCast(self.server.pushQueueCap()), &count);
+        try int_entry(&body, allocator, "push_total_bytes", @intCast(self.server.config.push_total_bytes), &count);
+        try int_entry(&body, allocator, "push_inflight_bytes", @intCast(self.server.push_inflight_bytes.load(.monotonic)), &count);
+        try int_entry(&body, allocator, "push_overflows_total", @intCast(self.server.push_overflows.load(.monotonic)), &count);
+        try int_entry(&body, allocator, "push_gaps_total", @intCast(self.server.push_gaps.load(.monotonic)), &count);
         try int_entry(&body, allocator, "wal_pending_records", @intCast(self.store().walPendingRecords()), &count);
         try int_entry(&body, allocator, "idempotency_records", @intCast(self.store().idemCount()), &count);
         try int_entry(&body, allocator, "default_durability", self.server.defaultDurability(), &count);
@@ -2883,6 +3084,7 @@ const QueuedSub = struct {
 
 const PushQueue = struct {
     allocator: Allocator,
+    server: *Server,
     /// Slow-subscriber disconnect hook (spec 8): transport
     /// shuts the socket down, waking the reader thread.
     overflow_ctx: ?*anyopaque = null,
@@ -2893,8 +3095,13 @@ const PushQueue = struct {
     queued_bytes: usize = 0,
     closed: bool = false,
     refs: std.atomic.Value(u32) = .init(1),
+    /// Overflow happened: writer shuts the socket down only
+    /// after draining queued frames + the GAP push.
+    overflow_pending: bool = false,
 
-    const Entry = struct { bytes: []u8, sub: *QueuedSub };
+    /// gap entries bypass the active check in popWait: the GAP
+    /// push must reach the wire before the overflow shutdown.
+    const Entry = struct { bytes: []u8, sub: *QueuedSub, gap: bool = false };
 
     fn retain(self: *PushQueue) void {
         _ = self.refs.fetchAdd(1, .monotonic);
@@ -2902,6 +3109,7 @@ const PushQueue = struct {
     fn release(self: *PushQueue) void {
         if (self.refs.fetchSub(1, .acq_rel) == 1) {
             for (self.frames.items) |entry| {
+                if (!entry.gap) self.server.releasePush(entry.bytes.len);
                 self.allocator.free(entry.bytes);
                 QueuedSub.release(entry.sub);
             }
@@ -2923,27 +3131,53 @@ const PushQueue = struct {
         };
     }
     fn enqueue(self: *PushQueue, sub: *QueuedSub, frame: []const u8) bool {
-        const bytes = self.allocator.dupe(u8, frame) catch return false;
         self.mutex.lock();
-        if (self.closed or self.queued_bytes + frame.len > push_queue_bytes) {
-            const overflow = !self.closed;
-            self.closed = true;
+        if (self.closed) {
             self.mutex.unlock();
-            self.allocator.free(bytes);
-            self.cond.broadcast();
-            if (overflow) {
-                if (self.overflow_fn) |f| f(self.overflow_ctx.?);
-            }
             return false;
         }
-        defer self.mutex.unlock();
+        if (self.queued_bytes + frame.len > self.server.pushQueueCap() or
+            !self.server.reservePush(frame.len))
+        {
+            // Slow subscriber: GAP push queued behind everything
+            // accepted, flushed by the writer, THEN shutdown
+            // (writerMain) -- never a silent drop or a close
+            // that eats the queue. Gap bytes are not reserved
+            // against the budget (one small frame, bounded).
+            self.server.notePushOverflow();
+            self.closed = true;
+            self.overflow_pending = true;
+            if (Server.buildGapFrame(self.allocator, frame)) |gap| {
+                QueuedSub.retain(sub);
+                self.frames.append(self.allocator, .{
+                    .bytes = gap,
+                    .sub = sub,
+                    .gap = true,
+                }) catch {
+                    QueuedSub.release(sub);
+                    self.allocator.free(gap);
+                };
+                self.server.notePushGap();
+            }
+            self.mutex.unlock();
+            self.cond.broadcast();
+            return false;
+        }
+        const bytes = self.allocator.dupe(u8, frame) catch {
+            self.server.releasePush(frame.len);
+            self.mutex.unlock();
+            return false;
+        };
         QueuedSub.retain(sub);
         self.frames.append(self.allocator, .{ .bytes = bytes, .sub = sub }) catch {
             QueuedSub.release(sub);
             self.allocator.free(bytes);
+            self.server.releasePush(frame.len);
+            self.mutex.unlock();
             return false;
         };
         self.queued_bytes += frame.len;
+        self.mutex.unlock();
         self.cond.signal();
         return true;
     }
@@ -2956,8 +3190,11 @@ const PushQueue = struct {
         while (true) {
             while (self.frames.items.len > 0) {
                 const entry = self.frames.orderedRemove(0);
-                self.queued_bytes -= entry.bytes.len;
-                if (entry.sub.active.load(.acquire)) return entry;
+                if (!entry.gap) {
+                    self.queued_bytes -= entry.bytes.len;
+                    self.server.releasePush(entry.bytes.len);
+                }
+                if (entry.gap or entry.sub.active.load(.acquire)) return entry;
                 self.allocator.free(entry.bytes);
                 QueuedSub.release(entry.sub);
             }
@@ -3030,7 +3267,7 @@ pub const ThreadedSession = struct {
     fn writerMain(self: *ThreadedSession) void {
         const queue = self.queue.?;
         while (queue.popWait()) |entry| {
-            const active = entry.sub.active.load(.acquire);
+            const active = entry.gap or entry.sub.active.load(.acquire);
             if (active) {
                 self.write_mutex.lock();
                 _ = self.writeLocked(entry.bytes);
@@ -3039,6 +3276,11 @@ pub const ThreadedSession = struct {
             self.allocator.free(entry.bytes);
             QueuedSub.release(entry.sub);
         }
+        // Queue drained (incl. GAP push): now shut the socket
+        // down so the reader wakes and the client sees gap+FIN.
+        if (queue.overflow_pending) {
+            if (queue.overflow_fn) |f| f(queue.overflow_ctx.?);
+        }
     }
 
     fn ensureV2(self: *ThreadedSession) !void {
@@ -3046,6 +3288,7 @@ pub const ThreadedSession = struct {
         const queue = try self.allocator.create(PushQueue);
         queue.* = .{
             .allocator = self.allocator,
+            .server = serverFor(self.store),
             .overflow_ctx = self.close_ctx,
             .overflow_fn = self.close_fn,
         };

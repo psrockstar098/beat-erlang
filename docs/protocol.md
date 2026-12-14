@@ -106,16 +106,26 @@ its own message. Patterns are globs (`*`, `?`, `[abc]`, `[a-z]`,
 `[^abc]`, `\` escape). Cross-node delivery is at-most-once, no
 persistence. One connection holds at most 10,000 subscriptions.
 
-**Slow subscribers are disconnected, never silently dropped.**
-v1 has no sequence numbers, so when a subscriber's queued
-deliveries exceed 256 KiB (or 1 MiB unsent), the server closes
-that connection; the client sees the close and resubscribes.
-v2 pushes carry per-channel sequence + epoch: overflow
-disconnects the same way, and any gap is visible in the sequence
-(JS/Python SDKs surface it via `onGap`/`on_gap` and a `gap` flag).
-Publishers never block on a slow subscriber; `PUBLISH` counts
-only subscribers actually queued to. Server pacing drains and
-sends deliveries mid-round during publish bursts, so a fast
+**Slow subscribers get a GAP, then disconnect — never a silent
+drop.** Queued+unsent push bytes are capped per connection
+(`--push-queue-bytes`, default 16 MiB) and globally across all
+connections (`--push-total-bytes`, default 256 MiB, the memory
+bound that makes the larger per-connection cap safe at 200k held
+sockets; live accounting in STATS `push_inflight_bytes`,
+`push_overflows_total`, `push_gaps_total`). The old fixed caps
+(256 KiB queued / 1 MiB unsent) disconnected a JS subscriber
+mid-burst — 50k × 100 B is ~6.4 MB per subscriber — while Redis
+buffered the burst in RAM and delivered it; 16 MiB holds that
+burst. On overflow the server queues a GAP push behind
+everything already accepted (v2: same channel/epoch, seq one
+past the first dropped message, payload marker
+`\x00beat-gap\x00`; v1: `-ERR slow consumer...` line), flushes
+it, then closes. JS/Python SDKs route the GAP push to
+`onGap`/`on_gap` only (never push handlers), so loss is visible
+and countable from the seq delta before the close. Publishers
+never block on a slow subscriber; `PUBLISH` counts only
+subscribers actually queued to. Server pacing drains and sends
+deliveries mid-round during publish bursts, so a fast
 subscriber is not overflowed by burst size alone.
 
 ## Errors (v1, exact strings)

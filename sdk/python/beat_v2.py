@@ -2117,13 +2117,18 @@ class _Base:
                             message = _utf8(raw, "PUSH message")
                     else:
                         message = raw if type(raw) is bytes else bytes(raw)
-                    gap = seq != cache[2] + 1
+                    # Server GAP push (slow-consumer overflow):
+                    # marker payload, on_gap only, never handlers.
+                    gap_frame = raw[:10] == b"\x00beat-gap\x00"
+                    gap = gap_frame or seq != cache[2] + 1
                     cache[2] = seq
                     msg = {"channel": cache[3], "pattern": None,
                            "seq": seq, "epoch": epoch,
                            "message": message, "gap": gap}
                     if gap and self.on_gap:
                         self.on_gap(msg)
+                    if gap_frame:
+                        return msg
                     handlers = cache[4]
                     if handlers:
                         for h in handlers:
@@ -2143,10 +2148,15 @@ class _Base:
         if len(self._seq_seen) > 4096:
             self._seq_seen.clear()  # bound growth across channels/epochs
         prev = self._seq_seen.get(seen_key)
-        msg["gap"] = prev is not None and msg["seq"] != prev + 1
+        raw_msg = msg["message"]
+        gap_frame = (raw_msg[:10] == b"\x00beat-gap\x00" if isinstance(raw_msg, (bytes, bytearray))
+                     else raw_msg[:10] == "\x00beat-gap\x00")
+        msg["gap"] = gap_frame or (prev is not None and msg["seq"] != prev + 1)
         self._seq_seen[seen_key] = msg["seq"]
         if msg["gap"] and self.on_gap:
             self.on_gap(msg)
+        if gap_frame:
+            return msg
         delivered = False
         if msg["pattern"]:
             handlers = self._subs.get("p:" + msg["pattern"], ())
@@ -3113,7 +3123,8 @@ class ClientV2(_Base):
                             and buf[p + 2:pat] == cache[0]:
                         seq, epoch = _QQ.unpack_from(buf, pat + 2)
                         if epoch == cache[1]:
-                            gap = seq != cache[2] + 1
+                            gap_frame = buf[pat + 18:pat + 28] == b"\x00beat-gap\x00"
+                            gap = gap_frame or seq != cache[2] + 1
                             cache[2] = seq
                             msg = {"channel": cache[3], "pattern": None,
                                    "seq": seq, "epoch": epoch,
@@ -3123,12 +3134,13 @@ class ClientV2(_Base):
                                    "gap": gap}
                             if gap and self.on_gap:
                                 self.on_gap(msg)
-                            handlers = cache[4]
-                            if handlers:
-                                for h in handlers:
-                                    h(msg)
-                            elif self.on_push:
-                                self.on_push(msg)
+                            if not gap_frame:
+                                handlers = cache[4]
+                                if handlers:
+                                    for h in handlers:
+                                        h(msg)
+                                elif self.on_push:
+                                    self.on_push(msg)
                             cache = self._push_cache
                             continue
                 self._route_push_at(buf, p, frame_end)

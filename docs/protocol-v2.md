@@ -156,9 +156,13 @@ this exact file; there is one copy.
 - VM mode: v1 only (above).
 - AUTH per-source rate limiting not implemented (per-connection
   is).
-- Push queue overflow (256 KiB queued, or 1 MiB unsent on the
-  connection) disconnects the slow subscriber (spec §8) —
-  never a silent drop; a single push larger than a subscriber's
+- Push queue overflow (per-connection queued+unsent cap
+  `--push-queue-bytes`, default 16 MiB; global budget
+  `--push-total-bytes`, default 256 MiB) queues a GAP push
+  (seq past the first dropped message, `\x00beat-gap\x00`
+  marker payload, SDK `onGap`/`on_gap` only), flushes it, then
+  disconnects the slow subscriber (spec §8) — never a silent
+  drop; a single push larger than a subscriber's
   negotiated cap is dropped for that subscriber only (visible
   sequence gap, surfaced by SDK `onGap`/`on_gap`). Publish
   bursts are paced (mid-round drain+send), so burst size alone

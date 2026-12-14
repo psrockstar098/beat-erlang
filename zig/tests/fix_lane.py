@@ -6,8 +6,12 @@
   send cap; now sub-ms on loopback, assert < 20 ms).
 - Burst PUBLISH (50k pipelined) to a fast v1 subscriber:
   delivered == queued, no silent loss.
-- Slow v1 subscriber: server disconnects it (visible close)
+- Slow v1 subscriber: error line flushed, then disconnect
   instead of silently dropping; PUBLISH count falls to 0.
+- Slow v2 subscriber (small --push-queue-bytes): GAP push
+  reaches on_gap before close, loss countable, stats count
+  the overflow/gap. Default cap is 16 MiB/conn + 256 MiB
+  global, so the 50k burst fits without pacing.
 - Kill-9 per durability level: L2/L3 acked writes survive an
   immediate SIGKILL; L0/L1 survive after the ~2 ms WAL sync
   tick (300 ms wait here). L0/L1 immediate-kill loss is allowed
@@ -128,25 +132,85 @@ def check_large_and_burst(port):
         pf = pub.makefile("rb")
         msg = b"PUBLISH slow " + b"y" * 4000 + b"\n"
         last = None
-        for _ in range(3000):
+        # 16 MiB per-connection cap / ~4 KiB lines: overflow
+        # after ~4.2k queued; allow headroom for kernel drain.
+        for _ in range(9000):
             pub.sendall(msg)
             last = int(pf.readline()[1:])
             if last == 0:
                 break
         print(f"slow subscriber: final PUBLISH count={last}")
         assert last == 0, "slow subscriber never disconnected"
-        slow.settimeout(5)
+        slow.settimeout(10)
         closed = False
+        saw_error = False
         try:
             while True:
-                chunk = slow.recv(65536)
+                chunk = slow.recv(262144)
                 if not chunk:
                     closed = True
                     break
+                if b"-ERR slow consumer" in chunk:
+                    saw_error = True
         except (ConnectionResetError, socket.timeout):
             closed = True
+        print(f"slow v1: error_line={saw_error} closed={closed}")
+        assert saw_error, "slow v1 subscriber got no error line before close"
         assert closed, "slow subscriber socket not closed by server"
         slow.close()
+        pub.close()
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def check_v2_gap(port):
+    """Overflow past a small configured cap: GAP push must reach
+    on_gap (flushed before close), with seq past the first drop,
+    and STATS must count overflow+gap. No silent loss."""
+    data = tempfile.mkdtemp(prefix="beat-fixlane-gap-")
+    proc = start(port, data, extra=(
+        "--workers", "2", "--epoll", "--snapshot-secs", "0",
+        "--push-queue-bytes", "300000",
+        "--push-total-bytes", "300000"))
+    try:
+        gaps = []
+        sub = beat_v2.connect_v2("127.0.0.1", port, timeout=10,
+                                 on_gap=lambda m: gaps.append(m))
+        subscription = sub.subscribe("gapchan")
+        pub = beat_v2.connect_v2("127.0.0.1", port, timeout=30)
+        payload = b"z" * 4000
+        queued = 0
+        for _ in range(2000):  # ~8 MB vs 300 KB cap: must overflow
+            queued += pub.publish("gapchan", payload)
+        print(f"gap test: publish queued sum={queued}/2000")
+        assert queued < 2000, "overflow never signalled to publisher"
+        got = 0
+        last_seq = 0
+        deadline = time.time() + 20
+        while time.time() < deadline and not gaps:
+            msg = subscription.poll(timeout=2)
+            if msg is None:
+                if sub.closed:
+                    break
+                continue
+            got += 1
+            last_seq = msg["seq"]
+        print(f"gap test: delivered={got} last_seq={last_seq} "
+              f"gaps={[(g['seq'], g['gap']) for g in gaps]} "
+              f"closed={sub.closed}")
+        assert gaps, "on_gap never fired before close"
+        assert gaps[0]["gap"] is True
+        assert gaps[0]["seq"] > last_seq + 1, "gap seq must skip dropped"
+        stats = pub.stats()
+        print(f"gap stats: overflows={stats.get('push_overflows_total')} "
+              f"gaps={stats.get('push_gaps_total')} "
+              f"cap={stats.get('push_queue_bytes')} "
+              f"inflight={stats.get('push_inflight_bytes')}")
+        assert stats["push_overflows_total"] >= 1
+        assert stats["push_gaps_total"] >= 1
+        assert stats["push_queue_bytes"] == 300000
+        sub.close()
         pub.close()
     finally:
         proc.kill()
@@ -178,6 +242,7 @@ def check_kill9(port, level, wait_ms):
 
 if __name__ == "__main__":
     check_large_and_burst(BASE_PORT)
+    check_v2_gap(BASE_PORT + 5)
     check_kill9(BASE_PORT + 1, 2, 0)
     check_kill9(BASE_PORT + 2, 3, 0)
     check_kill9(BASE_PORT + 3, 1, 300)

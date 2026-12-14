@@ -122,6 +122,10 @@ const Config = struct {
     /// Default off (spec: token forbidden on plaintext); the
     /// token itself comes from BEAT_AUTH_TOKEN, never argv.
     allow_insecure_auth: bool = false,
+    /// Per-connection queued+unsent push cap / global push
+    /// budget (bytes). Defaults: 16 MiB / 256 MiB.
+    push_queue_bytes: usize = protocol_v2.default_push_queue_bytes,
+    push_total_bytes: usize = protocol_v2.default_push_total_bytes,
 };
 
 pub const max_workers = 16;
@@ -135,6 +139,7 @@ fn usage() void {
         \\               [--vm [--vm-admin] [--vm-actors <n>] [--vm-fuel <n>] [--vm-module <file.wasm>]]
         \\               [--lsm] [--no-wal]  (LSM mirror opt-in; --no-wal = ephemeral, no durability)
         \\               [--allow-insecure-auth]  (v2 AUTH token from BEAT_AUTH_TOKEN env; plaintext AUTH only with this flag)
+        \\               [--push-queue-bytes <n>] [--push-total-bytes <n>]  (per-conn / global queued push caps, default 16MiB/256MiB; overflow = GAP push + close)
         \\
     , .{});
 }
@@ -188,6 +193,20 @@ fn parseArgs(allocator: std.mem.Allocator, args: *std.process.Args.Iterator) !Co
             cfg.no_wal = true;
         } else if (std.mem.eql(u8, arg, "--allow-insecure-auth")) {
             cfg.allow_insecure_auth = true;
+        } else if (std.mem.eql(u8, arg, "--push-queue-bytes")) {
+            const v = args.next() orelse return error.MissingValue;
+            cfg.push_queue_bytes = std.fmt.parseInt(usize, v, 10) catch
+                return error.BadPushQueueBytes;
+            // At least one max push frame must fit, or every
+            // large push would GAP its subscriber.
+            if (cfg.push_queue_bytes < protocol_v2.max_push_payload + 4096)
+                return error.BadPushQueueBytes;
+        } else if (std.mem.eql(u8, arg, "--push-total-bytes")) {
+            const v = args.next() orelse return error.MissingValue;
+            cfg.push_total_bytes = std.fmt.parseInt(usize, v, 10) catch
+                return error.BadPushTotalBytes;
+            if (cfg.push_total_bytes < cfg.push_queue_bytes)
+                return error.BadPushTotalBytes;
         } else if (std.mem.eql(u8, arg, "--vm")) {
             cfg.vm = true;
         } else if (std.mem.eql(u8, arg, "--vm-admin")) {
@@ -357,6 +376,11 @@ pub fn main(init: std.process.Init) !void {
         _ = try protocol_v2.configure(&store, .{
             .auth_token = if (token != null and token.?.len > 0) token else null,
             .allow_insecure_auth = cfg.allow_insecure_auth,
+            .push_queue_bytes = cfg.push_queue_bytes,
+            .push_total_bytes = cfg.push_total_bytes,
+        });
+        std.debug.print("beat-zig: push queue cap {d} B/conn, global budget {d} B (overflow = GAP + close)\n", .{
+            cfg.push_queue_bytes, cfg.push_total_bytes,
         });
         if (token != null and token.?.len > 0)
             std.debug.print("beat-zig: protocol v2 AUTH required (token from BEAT_AUTH_TOKEN{s})\n", .{
