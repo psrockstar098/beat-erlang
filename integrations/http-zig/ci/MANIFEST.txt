@@ -1,0 +1,89 @@
+http.zig lane — minimal bundle to copy into the PR branch
+=========================================================
+Target layout in psrockstar098/beat-erlang (PR branch only):
+  integrations/http-zig/...
+
+COPY (own code, ~90 KB total):
+  integrations/http-zig/build.zig            1,507 B
+  integrations/http-zig/build.zig.zon          554 B
+  integrations/http-zig/README.md            3,409 B
+  integrations/http-zig/src/main.zig        16,687 B  example app
+  integrations/http-zig/src/middleware.zig   6,838 B  Cache/RateLimit/Session
+  integrations/http-zig/src/store.zig       29,625 B  raw BEAT v2.2.1 client (+RESP baseline lane)
+  integrations/http-zig/bench/bench.py      11,078 B  load/check/fanout client (driver imports it)
+  integrations/http-zig/ci/run-ci.sh        28,579 B  self-contained CI runner (driver embedded)
+  integrations/http-zig/ci/MANIFEST.txt     this file
+  integrations/http-zig/ci/PR-REPORT.md     PR body draft
+
+DO NOT COPY:
+  zig-out/            build output (app binary rebuilt in CI)
+  .zig-cache/         build cache
+  results/            local contended-VM runs (7.3 MB, logs+data dirs)
+  beat-server/        local lab-server checkout copy (42 MB incl. its
+                      zig-out/bin/beat-zig and zwasm zig-pkg) — CI uses
+                      the workflow-built zig/zig-out/bin/beat-zig
+  bench/run_all.py    local orchestrator (hardcoded ~/workspace paths);
+                      ci/run-ci.sh embeds the CI driver instead
+  bench/large_value.py  depends on the Python SDK (beat_v2) to seed;
+                      CI driver seeds with a raw v2.2.1 SETEX frame
+  bench/kill_durability.py  folded into the CI driver (kill/restart +
+                      L1 tick-kill check)
+  deps/redis-root/, deps/beat-root/  extracted .deb trees for the VM
+                      (~19 MB); CI apt-installs redis-server
+  REPORT.md           local phase report; PR-REPORT.md is the PR text
+
+THIRD-PARTY http.zig — FETCH IN CI, DO NOT VENDOR (preferred):
+  build.zig.zon points .httpz at path "upstream", and
+  upstream/build.zig.zon points metrics/websocket at ../deps/*.
+  Locally upstream/ (647,057 B) + deps/metrics (116,674 B) +
+  deps/websocket (376,721 B) are vendored clones because this VM's
+  egress proxy blocks zig tarball fetch. All three are MIT
+  (Copyright Karl Seguin; LICENSE in each tree).
+  ci/run-ci.sh fetches them at pinned commits when upstream/src is
+  absent, so the PR does not need to vendor ~1.1 MB of third-party
+  source:
+    karlseguin/http.zig      0e7d52126def9a59882f7d12d44b2d535ded2162
+    karlseguin/metrics.zig   ac16729   (short pin, from REPORT.md)
+    karlseguin/websocket.zig b37e0e5   (short pin, from REPORT.md)
+  It then writes upstream/build.zig.zon with path deps (identical to
+  the vendored copy) and verifies each HEAD matches its pin.
+  Caveats:
+   - Fetch path is UNTESTED locally (proxy blocks it here); first CI
+     run is its proof. Short pins for metrics/websocket should be
+     expanded to full SHAs once a fetch succeeds (script prints the
+     full HEADs).
+   - Alternative `zig fetch --save git+https://github.com/karlseguin/http.zig#0e7d521...`
+     would need the resulting url+hash committed in build.zig.zon;
+     hash cannot be computed on this VM (fetch blocked), so the
+     clone-and-patch route above is used instead. It keeps the exact
+     source the local numbers were built against.
+   - Vendoring fallback: copy upstream/ + deps/metrics +
+     deps/websocket as-is (1,140,452 B total, LICENSEs included,
+     MIT) and run-ci.sh skips the fetch. Only if CI fetch proves
+     flaky; not preferred for PR size/review.
+
+WORKFLOW CHANGE (PR branch only, parent assembles):
+  In .github/workflows/bench.yml after "Build Zig library + server"
+  (zig/zig-out/bin/beat-zig exists, Zig 0.17.1 on PATH), add:
+      - name: http.zig integration bench
+        run: bash integrations/http-zig/ci/run-ci.sh
+  Results land in bench/results/http-zig-{results.json,summary.md},
+  already covered by the existing upload-artifact step
+  (path: bench/results/). Estimated added time: ~4-7 min
+  (apt redis ~30s, fetch ~10s, app build ~1-2 min, bench ~2-4 min)
+  inside the existing 45 min timeout.
+
+ENV (defaults suit CI; overrides for local):
+  BEAT_BIN     default $REPO_ROOT/zig/zig-out/bin/beat-zig
+               (fallback bundle beat-server/zig-out/bin/beat-zig)
+  RESULTS_DIR  default $REPO_ROOT/bench/results
+  REPO_ROOT    default $PWD (run from repo root)
+  REDIS_BIN    default redis-server on PATH, apt-installed if missing
+  ZIG          default zig on PATH
+
+ZWASM NOTE:
+  The lab server build's zwasm hash mismatch (build.zig.zon) does not
+  affect this lane: http-zig/build.zig.zon has exactly one dependency
+  (httpz, path), whose deps are metrics+websocket (path). No zwasm
+  anywhere in the app graph. The workflow already builds the lab zig
+  server successfully, and run-ci.sh consumes that binary.

@@ -67,6 +67,51 @@ if [[ "$IS_CI_COMPARE" != "1" ]]; then
   exec "$BIN" "$@"
 fi
 
+# Integrations rerun (PR branch only, 2026-12-14): when the checkout
+# carries integrations/, this CI job runs ONLY the Socket.IO /
+# Celery / http.zig integration lanes vs Redis on the quiet runner
+# instead of the headline ramp. Results land in bench/results/ for
+# the existing artifact upload (no if: always(), so exit 0 when
+# summaries exist even if a lane failed; failures are logged in
+# integrations-summary.md, never hidden).
+if [[ -d "$ROOT/integrations/socketio" ]]; then
+  mkdir -p "$HERE/results"
+  SUM="$HERE/results/integrations-summary.md"
+  { echo "# Integrations CI rerun"; echo; echo "runner: $(uname -a)"; echo "cpus: $(nproc)"; free -m | head -2; echo; } > "$SUM"
+  run_lane() {
+    local name="$1" cap="$2"; shift 2
+    echo "== integration lane: $name (cap ${cap}s) ==" >&2
+    local t0=$SECONDS
+    timeout --signal=TERM --kill-after=30 "$cap" "$@" > "$HERE/results/$name-ci.log" 2>&1
+    local rc=$?
+    echo "- $name rc=$rc elapsed=$((SECONDS-t0))s log=$name-ci.log" >> "$SUM"
+    tail -n 5 "$HERE/results/$name-ci.log" >&2 || true
+    # kill any orphaned brokers/servers between lanes
+    pkill -9 -f 'beat-zig|redis-server' 2>/dev/null || true
+    sleep 2
+  }
+  cd "$ROOT"
+  if [[ -d "$ROOT/integrations/lightpanda" ]]; then
+    # Lightpanda own CI run first (Dominic approved 2026-12-14): release
+    # build dominates (est. 20-30 min lane), so it runs ALONE in this job;
+    # other lanes skipped this run. Job timeout 45 min, pre-steps ~5 min,
+    # so lane budget 33 min / cap 2040s leaves artifact-upload room.
+    export BEAT_BIN="$ROOT/zig/zig-out/bin/beat-zig"
+    export BUILD_MODE=release LIGHTPANDA_BUDGET_MIN=33
+    export RESULTS_DIR="$HERE/results/lightpanda"
+    run_lane lightpanda 2040 bash integrations/lightpanda/ci/run-ci.sh
+    cp "$HERE/results/lightpanda/lightpanda-summary.md" "$HERE/results/" 2>/dev/null || true
+    cp "$HERE/results/lightpanda/lightpanda-results.json" "$HERE/results/" 2>/dev/null || true
+  else
+    export RESULTS_DIR="$HERE/results/socketio"; run_lane socketio 900 bash integrations/socketio/ci/run-ci.sh
+    export RESULTS_DIR="$HERE/results/celery"; run_lane celery 900 bash integrations/celery/ci/run-ci.sh
+    export RESULTS_DIR="$HERE/results"; run_lane http-zig 700 bash integrations/http-zig/ci/run-ci.sh
+  fi
+  cat "$SUM"
+  if ls "$HERE/results"/*summary.md >/dev/null 2>&1; then exit 0; fi
+  echo "no integration summaries produced; failing" >&2; exit 1
+fi
+
 # Quiet open-loop trigger (no workflow edit possible): when the
 # checkout carries bench/quiet-open-loop.marker (or the env var
 # is set), this CI job runs ONLY bench/run-quiet-open-loop.sh —
