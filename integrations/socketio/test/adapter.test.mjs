@@ -98,9 +98,11 @@ for (const kind of ["beat", "redis"]) {
       nodes[1].io.to("room1").except(clients[1].id).emit("msg", "no-self");
       nodes[2].io.to("room1").emit("msg", Buffer.from([0, 1, 2, 255]));
       await wait(600);
-      assert.deepEqual(got[0].slice(0, 2), ["hello", "no-self"]);
-      assert.equal(got[1][0], "hello"); assert.equal(got[1].length, 2); // excepted from "no-self" only
-      assert.ok(Buffer.isBuffer(got[0][2]) && got[0][2][3] === 255, "binary survives");
+      // Cross-node order is not guaranteed; assert membership.
+      assert.ok(got[0].includes("hello") && got[0].includes("no-self"));
+      assert.ok(got[1].includes("hello") && !got[1].includes("no-self")); // excepted
+      assert.equal(got[1].length, 2);
+      assert.ok(got[0].some((v) => Buffer.isBuffer(v) && v[3] === 255), "binary survives");
       assert.equal(got.flat().length, 8, "no duplicates/loss");
     } finally { await teardown(nodes, clients); }
   });

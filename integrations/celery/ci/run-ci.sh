@@ -388,6 +388,9 @@ else
   done
 fi
 
+mkdir -p "$RESULTS_DIR/logs/run"
+cp "$CELERY_DIR"/run/*.log "$RESULTS_DIR/logs/run/" 2>/dev/null || true
+
 # ---------------------------------------------------------------- aggregate
 SMOKE="$SMOKE" FAILURES="$FAILURES" ELAPSED_S="$(elapsed)" \
 RECORDS="$RECORDS" RESULTS_DIR="$RESULTS_DIR" BEAT_BIN="$BEAT_BIN" \

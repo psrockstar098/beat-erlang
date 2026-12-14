@@ -106,10 +106,12 @@ def main():
             chan = conn.default_channel
             # Reaper runs on poll paths; nudge via basic_get loop.
             deadline = time.time() + 20
-            while len(seen) < 40 and time.time() < deadline:
+            while time.time() < deadline:
                 chan._restore_visible()
                 msg = chan.basic_get(qname)
                 if msg is None:
+                    if chan._size(qname) == 0 and len(seen) >= 40:
+                        break
                     time.sleep(0.3)
                     continue
                 seen.append(msg.payload['n'])

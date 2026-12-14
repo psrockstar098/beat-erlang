@@ -144,22 +144,24 @@ def start_worker(broker, backend, workers, pool, tag, visibility=3600,
     return Proc(argv, env=env, logname='worker-' + tag)
 
 
-def wait_worker_ready(broker, backend, timeout=30):
+def wait_worker_ready(broker, backend, timeout=90):
     os.environ['BENCH_BROKER'] = broker_url(broker)
     os.environ['BENCH_BACKEND'] = backend_url(backend)
     import importlib
     import bench_app
     importlib.reload(bench_app)
     deadline = time.time() + timeout
+    last = 'no attempt'
     while time.time() < deadline:
         try:
-            pong = bench_app.app.control.ping(timeout=1)
+            pong = bench_app.app.control.ping(timeout=2)
             if pong:
                 return bench_app
-        except Exception:
-            pass
+            last = 'empty pong'
+        except Exception as exc:  # noqa: BLE001
+            last = '%s: %s' % (type(exc).__name__, exc)
         time.sleep(0.25)
-    raise RuntimeError('worker did not answer ping')
+    raise RuntimeError('worker did not answer ping: %s' % last)
 
 
 class Sampler(threading.Thread):
