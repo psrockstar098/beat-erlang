@@ -11,6 +11,18 @@
 // executionState="MAYBE_COMMITTED" (maybeCommitted=true); before flush it
 // is "NOT_EXECUTED". Reconnect redials + HELLO + resubscribes only; it
 // never replays writes. BATCH is an envelope, not a transaction (9A).
+//
+// Ownership and bounds (public contract): the caller owns every
+// descriptor/BatchV2 and may mutate it between calls — cached plans
+// are snapshot-compared field by field, never trusted by identity
+// or version, so a mutation is always seen. Returned Buffers are
+// caller-owned copies (never views into a receive chunk). In-flight
+// work is bounded by maxPending slots (default 16384; pipeline,
+// batch, and auto-batch sub-ops each count one slot): excess calls
+// reject immediately, kind "overloaded", code OVERLOADED,
+// executionState NOT_EXECUTED, retryable — nothing is queued or
+// sent. maxPending: 0 opts out explicitly. Subscription iterator
+// queues are bounded by maxQueue (default 1024).
 import net from "node:net";
 import tls from "node:tls";
 import { randomBytes } from "node:crypto";
@@ -656,15 +668,18 @@ function makeEntry(frame, resolve, reject, expect, name, mutation) {
     written: false, settled: false, timer: null, meta: false,
     batch: false, batchExt: null, results: null, slots: null,
     expectCodes: null, next: 0, id: null, fast: false, auto: null,
-    cleanup: null, deadline: 0 };
+    cleanup: null, deadline: 0, held: 0 };
 }
+const overloadedErr = (max) => new BeatV2Error("overloaded",
+  `beat v2: maxPending ${max} reached; call rejected, nothing sent (retry after in-flight work settles, or raise maxPending)`,
+  { code: 11, executionState: "NOT_EXECUTED", retryable: true });
 // Slim sub-entry for hot ops (auto-batch/burst members): no
 // timer/meta/id/results state exists to preserve. Readers treat
 // the absent fields as falsy; `written` is present from birth so
 // flush marking it causes no hidden-class transition.
-function slimEntry(frame, resolve, reject, expect, name, mutation) {
-  return { frame, resolve, reject, expect, name, mutation,
-    written: false, settled: false, fast: true, cleanup: null, deadline: 0 };
+function slimEntry(frame, resolve, reject, expect, mutation) {
+  return { frame, resolve, reject, expect, mutation,
+    written: false, settled: false, fast: true, cleanup: null, deadline: 0, held: 0 };
 }
 // Convert a plain reply body at buf[off..off+len) per expect code.
 // Throws protoErr on type mismatch. Caller guarantees flags==0.
@@ -744,7 +759,92 @@ function resultsFail(results, err) {
     if (results[i] === undefined) results[i] = { ok: false, error: err };
 }
 
-/** Reusable batch/pipeline builder. BATCH is not a transaction (spec 9A). */
+
+// BatchV2 plan snapshot: the fields that determine each op's frame,
+// copied at plan time (Buffers/arrays deep-copied) so any later
+// caller mutation — descriptor field, nested keys/pairs, opts, or
+// Buffer contents — is detected by compare before a cached plan is
+// replayed. Only frame-relevant fields per op name are snapshotted:
+// the compare stays a short flat walk on the batch hot path.
+const SNAP_FIELDS = {
+  ping: ["payload"], get: ["key"], del: ["key"], incr: ["key"],
+  card: ["key"], ttl: ["key"], hgetall: ["key"], hlen: ["key"],
+  set: ["key", "value"], incrby: ["key", "delta", "value"],
+  decrby: ["key", "delta", "value"], setctr: ["key", "delta", "value"],
+  addset: ["key", "member"], delset: ["key", "member"], hasset: ["key", "member"],
+  members: ["key", "cursor", "count"], scan: ["key", "cursor", "count"],
+  expire: ["key", "ttlMs"], setex: ["key", "ttlMs", "value"],
+  addsetex: ["key", "ttlMs", "member"], publish: ["channel", "message"],
+  subscribe: ["channel"], psubscribe: ["pattern"], unsubscribe: ["channel"],
+  channels: ["pattern"], stats: [], quit: [], auth: ["token"],
+  cancel: ["targetId"], hset: ["key", "field", "value"],
+  hget: ["key", "field"], hdel: ["key", "field"],
+  hincrby: ["key", "field", "delta"], mget: ["keys"], mset: ["pairs"],
+};
+function snapVal(v) {
+  if (Buffer.isBuffer(v)) return copyRange(v, 0, v.length);
+  if (v instanceof Uint8Array) return Buffer.from(v);
+  if (Array.isArray(v)) return v.map(snapVal);
+  return v;
+}
+function snapEqual(a, b) {
+  if (a === b) return true;
+  if (Buffer.isBuffer(a))
+    return (Buffer.isBuffer(b) || b instanceof Uint8Array) &&
+      a.length === b.length && a.equals(b);
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!snapEqual(a[i], b[i])) return false;
+    return true;
+  }
+  return false;
+}
+function snapOpts(o) {
+  if (!o) return null;
+  const keys = Object.keys(o);
+  if (!keys.length) return null;
+  const out = new Array(keys.length * 2);
+  for (let i = 0; i < keys.length; i++) {
+    out[i * 2] = keys[i];
+    out[i * 2 + 1] = snapVal(o[keys[i]]);
+  }
+  return out;
+}
+function snapshotOps(list) {
+  const out = [];
+  for (const d of list) {
+    out.push(d.name);
+    const fields = SNAP_FIELDS[d.name] ?? [];
+    for (const f of fields) out.push(snapVal(d[f]));
+    out.push(snapOpts(d.opts));
+  }
+  return out;
+}
+function snapshotMatches(snap, list) {
+  let i = 0;
+  for (let n = 0; n < list.length; n++) {
+    const d = list[n];
+    if (snap[i++] !== d.name) return false;
+    const fields = SNAP_FIELDS[d.name] ?? [];
+    for (const f of fields) if (!snapEqual(snap[i++], d[f])) return false;
+    const so = snap[i++];
+    const co = snapOpts(d.opts);
+    if (so === null || co === null) { if (so !== co) return false; }
+    else {
+      if (so.length !== co.length) return false;
+      for (let j = 0; j < so.length; j++)
+        if (!snapEqual(so[j], co[j])) return false;
+    }
+  }
+  return i === snap.length;
+}
+
+/** Reusable batch/pipeline builder. BATCH is not a transaction (spec 9A).
+ * Caller-owned and freely mutable, including ops[i] fields, nested
+ * keys/pairs arrays, opts, and Buffer contents: cached plans are
+ * snapshot-compared against the current descriptors on every call,
+ * so no mutation can replay a stale plan. version bumps on
+ * add/reset as a change hint; it is never trusted alone. */
 export class BatchV2 {
   constructor() { this.ops = []; this.version = 0; }
   add(d) { this.ops.push(d); this.version++; return this; }
@@ -813,6 +913,12 @@ function normalizeOpts(o = {}) {
     throw localErr("helloTimeoutMs must be a number >= 0");
   if (o.decode !== undefined && o.decode !== "buffer" && o.decode !== "utf8")
     throw localErr(`decode must be "buffer" or "utf8", got ${JSON.stringify(o.decode)}`);
+  const maxPending = o.maxPending ?? 16384;
+  if (!Number.isInteger(maxPending) || maxPending < 0)
+    throw localErr("maxPending must be an integer >= 0 (0 = unlimited)");
+  const maxQueue = o.maxQueue ?? 1024;
+  if (!Number.isInteger(maxQueue) || maxQueue < 0)
+    throw localErr("maxQueue must be an integer >= 0 (0 = unlimited)");
   return { host, port, timeoutMs, helloTimeoutMs,
     tls: o.tls ?? null, localAddress: o.localAddress, decode: o.decode ?? "buffer",
     featuresRequired: o.featuresRequired ?? 0, clientId: o.clientId ?? null,
@@ -820,6 +926,7 @@ function normalizeOpts(o = {}) {
     allowInsecureAuth: !!o.allowInsecureAuth, authAlways: !!o.authAlways,
     allowV1Fallback: !!o.allowV1Fallback,
     autoReconnect: !!o.autoReconnect, autoBatch: o.autoBatch !== false,
+    maxPending, maxQueue,
     signal: o.signal ?? null,
     onPush: o.onPush ?? null, onGap: o.onGap ?? null,
     onPushError: o.onPushError ?? null,
@@ -882,10 +989,12 @@ const byteLen = (v) => typeof v === "string" ? Buffer.byteLength(v) : -1;
 // timer/meta/id/quiet/signal state to preserve, legal inside BATCH.
 const AUTO_BATCH_MIN = 16; // below this BATCH envelope overhead loses to frames
 // Envelope cap: larger envelopes cut per-op wire/server work at
-// high concurrency (concurrent-1024); the negotiated
-// maxBatchOps/maxFrameBody still gate every envelope, and a
-// 512-op reply stays a few tens of KB for hot-op frames.
-const AUTO_BATCH_MAX = 512;
+// high concurrency. 1024 matches the server's max_inflight_frames
+// and halves envelope count vs 512 at concurrent-1024 (measured
+// 0.80x -> 0.93x of competent batched raw, real server, median of
+// 5 interleaved reps); the negotiated maxBatchOps/maxFrameBody
+// still gate every envelope.
+const AUTO_BATCH_MAX = 1024;
 const NO_AUTO = new Set(["hello", "quit", "subscribe", "psubscribe",
   "unsubscribe", "auth", "batch", "cancel"]);
 
@@ -906,13 +1015,33 @@ export class ClientV2 {
   #sharedTimer = null; #sharedAt = 0; // one deadline timer for slim/collector ops
   #dialing = null; #closePromise = null; // concurrent dial/close share one flight
   #quietPending = null; // Set of flushed quiet entries awaiting write callback
+  #pendingSlots = 0; // admitted in-flight slots vs opts.maxPending
   #seqSeen = null; #nextId = 1;
   hello = null; protocolVersion = 2; lastMeta = null;
 
   constructor(opts) { this.#opts = normalizeOpts(opts); }
   get closed() { return this.#closed; }
   get addr() { return `${this.#opts.host}:${this.#opts.port}`; }
-  get pendingCount() { return (this.#pending?.count ?? 0) + (this.#outbox?.length ?? 0) + (this.#sResolve ? 1 : 0); }
+  /** In-flight op slots admitted against maxPending: pipeline,
+   * batch, and auto-batch sub-ops each count one (0 when idle). */
+  get pendingCount() { return this.#pendingSlots; }
+  // Admission is the backpressure gate: reserve n slots or reject
+  // before anything is queued or written. Release is idempotent
+  // per holder (held zeroed) so settle/teardown races cannot
+  // double-release and silently raise the effective cap.
+  #admit(n) {
+    const max = this.#opts.maxPending;
+    if (max > 0 && this.#pendingSlots + n > max) return false;
+    this.#pendingSlots += n;
+    return true;
+  }
+  #wouldExceed(n) {
+    const max = this.#opts.maxPending;
+    return max > 0 && this.#pendingSlots + n > max;
+  }
+  #release(en) {
+    if (en?.held) { this.#pendingSlots -= en.held; en.held = 0; }
+  }
   get #idle() { return !this.#sResolve && !this.#outbox?.length && !this.#pending?.count; }
   #ring() { return this.#pending ??= new Ring(); }
   // One limits object per client, refreshed when HELLO lands:
@@ -1088,6 +1217,7 @@ export class ClientV2 {
     if (this.#sResolve) {
       const reject = this.#sReject, mutation = this.#sMutation;
       this.#sResolve = this.#sReject = null;
+      this.#pendingSlots--; // the single-flight slot
       if (this.#sTimer) { clearTimeout(this.#sTimer); this.#sTimer = null; }
       reject(new BeatV2Error(e.kind, e.message,
         { code: e.code, executionState: mutation ? "MAYBE_COMMITTED" : "NOT_EXECUTED", cause: e.cause }));
@@ -1105,6 +1235,7 @@ export class ClientV2 {
     }
     this.#buf = null; this.#parts = null; this.#partsLen = 0;
     this.#pushCache = null;
+    this.#pendingSlots = 0; // every holder above was settled here
   }
   #onDead(e) {
     if (this.#closed) return;
@@ -1112,6 +1243,7 @@ export class ClientV2 {
     this.#sock?.destroy();
   }
   #failEntry(en, e, written = en.written) {
+    this.#release(en);
     if (en.timer) { clearTimeout(en.timer); en.timer = null; }
     if (en.cleanup) { en.cleanup(); en.cleanup = null; }
     if (en.settled) return; en.settled = true;
@@ -1226,8 +1358,34 @@ export class ClientV2 {
     if (next !== Infinity) this.#armShared(next);
   }
   #clearEntry(en) {
+    this.#release(en);
     if (en.timer) { clearTimeout(en.timer); en.timer = null; }
     if (en.cleanup) { en.cleanup(); en.cleanup = null; }
+  }
+  #burstEntry(frame, expect, mutation) {
+    return new Promise((resolve, reject) => {
+      const en = slimEntry(frame, resolve, reject, expect, mutation);
+      en.held = 1;
+      if (this.#opts.timeoutMs) {
+        en.deadline = Date.now() + this.#opts.timeoutMs;
+        this.#armShared(en.deadline);
+      }
+      this.#pushOutBurst(en);
+    });
+  }
+  // Burst-lane outbox push: peak is already learned (>= 8) and its
+  // exact value is never read past that threshold, so skip the
+  // idle/peak bookkeeping #pushOut does for the general path.
+  #pushOutBurst(en) {
+    if (this.#closed && !this.#dialing) {
+      this.#failEntry(en, new BeatV2Error("closed", "beat v2: client is closed"), false);
+      return;
+    }
+    (this.#outbox ??= []).push(en);
+    if (!this.#flushQueued) {
+      this.#flushQueued = true;
+      queueMicrotask(() => { this.#flushQueued = false; this.#flush(); });
+    }
   }
   // Hot op with prepared frame. Idle connection (in-flight 0):
   // single-flight fields + eager write, no queue/entry allocation —
@@ -1235,6 +1393,21 @@ export class ClientV2 {
   // Busy: entry, direct write at low concurrency, coalescing
   // outbox under real concurrency. Caller checked !closed && !opts.
   #fastOp(frame, expect, mutation, name) {
+    if (!this.#admit(1))
+      return Promise.reject(overloadedErr(this.#opts.maxPending));
+    if (this.#peak >= 8) {
+      // Learned-concurrency lane: coalescing is on, so go straight
+      // to slim entry + outbox. A sequential caller after a burst
+      // still decays the peak via the idle streak and returns to
+      // single-flight instead of paying a microtask per op forever.
+      if (this.#idle) {
+        if (++this.#idleStreak < 4) return this.#burstEntry(frame, expect, mutation);
+        this.#peak = 0; // decayed: fall through to single-flight
+      } else {
+        this.#idleStreak = 0;
+        return this.#burstEntry(frame, expect, mutation);
+      }
+    }
     // A burst teaches peak>=8 and coalescing stays on for the
     // next burst round (its first op is the only idle-issued
     // one, so the streak never builds). A sequential caller
@@ -1255,6 +1428,7 @@ export class ClientV2 {
             const e = new BeatV2Error("timeout", `beat v2: ${name} timed out after ${t}ms`);
             const rej = this.#sReject, mut = this.#sMutation;
             this.#sResolve = this.#sReject = null; this.#sTimer = null;
+            this.#pendingSlots--;
             rej(new BeatV2Error("timeout", e.message,
               { executionState: mut ? "MAYBE_COMMITTED" : "NOT_EXECUTED" }));
             this.#onDead(e);
@@ -1265,7 +1439,8 @@ export class ClientV2 {
       });
     }
     return new Promise((resolve, reject) => {
-      const en = slimEntry(frame, resolve, reject, expect, name, mutation);
+      const en = slimEntry(frame, resolve, reject, expect, mutation);
+      en.held = 1;
       if (this.#opts.timeoutMs) {
         en.deadline = Date.now() + this.#opts.timeoutMs;
         this.#armShared(en.deadline);
@@ -1285,6 +1460,13 @@ export class ClientV2 {
   #enqueue(d) {
     const opts = d.opts ?? {};
     featureGate(d, this.hello?.features ?? ALL_FEATURES);
+    const control = d.name === "auth" || d.name === "quit" ||
+      d.name === "subscribe" || d.name === "psubscribe" || d.name === "unsubscribe";
+    // Shed before encoding; the slot is reserved at entry creation
+    // below in the same tick, so this check cannot go stale. Hot
+    // descriptor ops reserve inside #fastOp instead.
+    if (!control && this.#wouldExceed(1))
+      return Promise.reject(overloadedErr(this.#opts.maxPending));
     if (!d.opts) {
       // descriptor form of a hot op: reuse prepared frame + fast path
       if (d.name === "get" && this.#hotGetFrame && this.#hotGetKey === d.key)
@@ -1296,7 +1478,9 @@ export class ClientV2 {
         return this.#fastOp(this.#hotSetFrame, EXP.ok, true, "set");
     }
     const frame = encodeOp(d, this.#lim);
-    if (!d.opts && (d.name === "get" || d.name === "incr" || d.name === "set")) {
+    if (!d.opts && typeof d.key === "string" &&
+        (d.name !== "set" || typeof d.value === "string") &&
+        (d.name === "get" || d.name === "incr" || d.name === "set")) {
       if (d.name === "get") { this.#hotGetKey = d.key; this.#hotGetFrame = frame; }
       else if (d.name === "incr") { this.#hotIncrKey = d.key; this.#hotIncrFrame = frame; }
       else { this.#hotSetKey = d.key; this.#hotSetVal = d.value; this.#hotSetFrame = frame; }
@@ -1305,20 +1489,24 @@ export class ClientV2 {
     if (opts.quiet) { // no reply slot; resolve once flushed to the socket
       if (opts.signal?.aborted)
         return Promise.reject(new BeatV2Error("canceled", "beat v2: aborted before send"));
+      if (!control && !this.#admit(1))
+        return Promise.reject(overloadedErr(this.#opts.maxPending));
       return new Promise((resolve, reject) => {
         const en = makeEntry(frame, resolve, reject, EXP.ok, d.name, true);
-        en.quiet = true;
+        en.quiet = true; en.held = control ? 0 : 1;
         this.#wireTimer(en, opts.timeoutMs ?? this.#opts.timeoutMs, d.name);
         this.#wireSignal(en, opts.signal);
         this.#pushOut(en);
       });
     }
+    if (opts.signal?.aborted)
+      return Promise.reject(new BeatV2Error("canceled", "beat v2: aborted before send"));
+    if (!control && !this.#admit(1))
+      return Promise.reject(overloadedErr(this.#opts.maxPending));
     return new Promise((resolve, reject) => {
       const en = makeEntry(frame, resolve, reject, EXP[EXPECT[d.name] ?? "any"],
         d.name, WRITE_OPS.has(d.name) || d.name === "publish");
-      en.meta = !!opts.meta; en.id = opts.id ?? null;
-      if (opts.signal?.aborted)
-        throw new BeatV2Error("canceled", "beat v2: aborted before send");
+      en.meta = !!opts.meta; en.id = opts.id ?? null; en.held = control ? 0 : 1;
       this.#wireTimer(en, opts.timeoutMs ?? this.#opts.timeoutMs, d.name);
       this.#wireSignal(en, opts.signal);
       this.#pushOut(en);
@@ -1369,12 +1557,16 @@ export class ClientV2 {
   // batch=true: one BATCH envelope. batch=false: frames as-is,
   // replies settle sub-entries in order (bursts below the floor).
   #collector(entries, batch, from, to, mutation) {
+    // Slot ownership transfers from sub-entries to the collector:
+    // one release settles the whole envelope's admission.
+    let held = 0;
+    for (let i = from; i < to; i++) { held += entries[i].held; entries[i].held = 0; }
     return { frame: null, resolve: null, reject: null, quiet: false,
       mutation, expect: 0, name: batch ? "auto-batch" : "burst",
       written: false, settled: false, timer: null, meta: false,
       batch, batchExt: null, results: null, id: null, fast: false,
       auto: entries, autoFrom: from, autoTo: to, next: from,
-      cleanup: null, deadline: 0 };
+      cleanup: null, deadline: 0, held };
   }
   // TX slab ring: reusable envelope buffers, recycled ONLY from
   // the socket.write callback (the point Node/Bun guarantee the
@@ -1507,7 +1699,9 @@ export class ClientV2 {
         if (!e.fast && !this.#eligible(e)) { allEligible = false; break; }
       }
       if (allEligible) {
-        const collectors = [];
+        // Common case is one envelope for the whole burst: no
+        // collectors array unless the burst actually splits.
+        let first = null, collectors = null;
         let i = 0;
         while (i < entries.length) {
           let j = i, bytes = 0;
@@ -1517,15 +1711,24 @@ export class ClientV2 {
             bytes += entries[j].frame.length; j++;
           }
           if (j === i) j = i + 1; // single frame over maxBody: send alone, server judges
-          if (j - i >= AUTO_BATCH_MIN || collectors.length === 0 && j === entries.length)
-            collectors.push(this.#collector(entries, j - i >= AUTO_BATCH_MIN, i, j, mutation));
-          else
-            for (let k = i; k < j; k++) collectors.push(entries[k]);
+          const grouped = j - i >= AUTO_BATCH_MIN || (!first && !collectors && j === entries.length);
+          if (grouped) {
+            const en = this.#collector(entries, j - i >= AUTO_BATCH_MIN, i, j, mutation);
+            if (!first && !collectors) first = en;
+            else (collectors ??= [first]).push(en);
+          } else {
+            for (let k = i; k < j; k++) {
+              if (!first && !collectors) first = entries[k];
+              else (collectors ??= [first]).push(entries[k]);
+            }
+          }
           i = j;
         }
-        for (const en of collectors) { en.written = true; ring.push(en); }
-        if (collectors.length === 1) this.#writeEntry(collectors[0]);
-        else {
+        if (!collectors) {
+          first.written = true; ring.push(first);
+          this.#writeEntry(first);
+        } else {
+          for (const en of collectors) { en.written = true; ring.push(en); }
           sock.cork();
           for (const en of collectors) this.#writeEntry(en);
           sock.uncork();
@@ -1599,10 +1802,23 @@ export class ClientV2 {
         const mut = WRITE_OPS.has(name) || name === "publish";
         if (mut) mutation = true;
         entries.push(slimEntry(frame, flat[i + 4], flat[i + 5],
-          EXP[EXPECT[name]], name, mut));
+          EXP[EXPECT[name]], mut));
       } catch (e) { flat[i + 5](e); } // invalid op rejects alone; rest proceed
     }
     if (!entries.length) return;
+    // Backpressure per sub-op: admit what fits, reject the excess
+    // alone with OVERLOADED (nothing sent for those), rest proceed.
+    let admitted = entries.length;
+    const max = this.#opts.maxPending;
+    if (max > 0) admitted = Math.max(0, Math.min(entries.length, max - this.#pendingSlots));
+    for (let i = admitted; i < entries.length; i++) {
+      entries[i].settled = true;
+      entries[i].reject(overloadedErr(max));
+    }
+    entries.length = admitted;
+    if (!entries.length) return;
+    this.#pendingSlots += admitted;
+    for (const en of entries) en.held = 1;
     if (this.#opts.timeoutMs) {
       const at = Date.now() + this.#opts.timeoutMs;
       for (const en of entries) en.deadline = at;
@@ -1618,6 +1834,12 @@ export class ClientV2 {
   // Prepared frame for a hot op: per-client cache, then the shared
   // cross-client cache (limit-gated), then encode + populate both.
   #hotFrame(name, key, value, message) {
+    const cacheable = typeof key === "string" &&
+      (name !== "set" || typeof value === "string") &&
+      (name !== "publish" || typeof message === "string");
+    if (!cacheable)
+      return encodeOp(name === "publish" ? { name, channel: key, message }
+        : name === "set" ? { name, key, value } : { name, key }, this.#lim);
     if (name === "get" && this.#hotGetFrame && this.#hotGetKey === key) return this.#hotGetFrame;
     if (name === "set" && this.#hotSetFrame && this.#hotSetKey === key && this.#hotSetVal === value) return this.#hotSetFrame;
     if (name === "incr" && this.#hotIncrFrame && this.#hotIncrKey === key) return this.#hotIncrFrame;
@@ -1760,6 +1982,7 @@ export class ClientV2 {
             const resolve = this.#sResolve, reject = this.#sReject;
             const expect = this.#sExpect;
             this.#sResolve = this.#sReject = null;
+            this.#pendingSlots--;
             if (this.#sTimer) { clearTimeout(this.#sTimer); this.#sTimer = null; }
             this.lastMeta = null;
             try { resolve(convertFast(expect, type, buf, bodyOff, bodyLen, decode)); }
@@ -1776,7 +1999,7 @@ export class ClientV2 {
               try { sub.resolve(convertFast(sub.expect, type, buf, bodyOff, bodyLen, decode)); }
               catch (e) { sub.reject(e); this.#onDead(e); }
             }
-            if (en.next === en.autoTo) ring.pop();
+            if (en.next === en.autoTo) { ring.pop(); this.#release(en); }
             continue;
           }
           if (en.results && !en.batch) { // pipeline collector
@@ -1820,6 +2043,7 @@ export class ClientV2 {
           const resolve = this.#sResolve, reject = this.#sReject;
           const expect = this.#sExpect;
           this.#sResolve = this.#sReject = null;
+          this.#pendingSlots--;
           if (this.#sTimer) { clearTimeout(this.#sTimer); this.#sTimer = null; }
           this.lastMeta = frame.ext;
           if (frame.type === REPLY.ERROR)
@@ -1852,7 +2076,7 @@ export class ClientV2 {
               catch (e) { sub.reject(e); this.#onDead(e); }
             }
           }
-          if (en.next === en.autoTo) ring.pop();
+          if (en.next === en.autoTo) { ring.pop(); this.#release(en); }
           continue;
         }
         if (en.results && !en.batch) {
@@ -1883,6 +2107,7 @@ export class ClientV2 {
           if (en.auto) { // whole-envelope error: reject every sub-op
             const err = parseErrorBody(frame.body, frame.ext);
             en.settled = true;
+            this.#release(en);
             for (let i = en.next; i < en.autoTo; i++) {
               const sub = en.auto[i];
               if (!sub.settled) { sub.settled = true; sub.reject(err); }
@@ -1931,6 +2156,7 @@ export class ClientV2 {
     const body = frame.body, decode = this.#decode;
     const maxBody = this.hello?.maxFrameBody ?? MAX_FRAME;
     const subs = en.auto, results = en.results, slots = en.slots;
+    const expectCodes = en.expectCodes;
     const totalSlots = subs ? en.autoTo : (slots ? slots.length : results.length);
     // Local cursor, written back at the end: on a protocol error
     // the teardown path re-walks from the stale cursor, where the
@@ -1942,12 +2168,12 @@ export class ClientV2 {
       const bodyLen = readU32(body, off + 4);
       if (bodyLen > maxBody)
         throw protoErr(`reply body_len ${bodyLen} exceeds negotiated cap`);
+      if (type === REPLY.BATCH_REPLY || type === REPLY.PUSH)
+        throw protoErr("nested BATCH_REPLY/PUSH inside batch");
       let p, total;
       if (flags === 0) { // plain sub-reply: the hot shape
         p = off + 8; total = 8 + bodyLen;
       } else {
-        if (type === REPLY.BATCH_REPLY || type === REPLY.PUSH)
-          throw protoErr("nested BATCH_REPLY/PUSH inside batch");
         if (flags & ~0x16) throw protoErr(`reserved reply flag bits set (0x${flags.toString(16)})`);
         total = 8 + ((flags & FLAG.HAS_ID) ? 4 : 0) + bodyLen;
         p = off + 8 + ((flags & FLAG.HAS_ID) ? 4 : 0);
@@ -1960,8 +2186,6 @@ export class ClientV2 {
           p += extLen;
         }
       }
-      if (type === REPLY.BATCH_REPLY || type === REPLY.PUSH)
-        throw protoErr("nested BATCH_REPLY/PUSH inside batch");
       if (off + total > body.length) throw protoErr("BATCH_REPLY sub-frames do not tile body");
       if (next >= totalSlots) throw protoErr("more batch reply slots than sub-ops");
       const len = off + total - p;
@@ -1981,7 +2205,7 @@ export class ClientV2 {
         if (type === REPLY.ERROR)
           results[i] = { ok: false, error: parseErrorBody(copyRange(body, p, len), null) };
         else {
-          try { results[i] = { ok: true, value: convertFast(en.expectCodes[i], type, body, p, len, decode) }; }
+          try { results[i] = { ok: true, value: convertFast(expectCodes[i], type, body, p, len, decode) }; }
           catch (e) { results[i] = { ok: false, error: e }; }
         }
       }
@@ -2183,11 +2407,13 @@ export class ClientV2 {
     // feature-gated against that client's negotiated limits, so a
     // BatchV2 reused on another client (or after reconnect with
     // different limits) must re-plan, not replay stale frames.
-    // Mutating ops[i] fields directly bypasses version — don't
-    // (same rule as v1 Batch.cmds).
+    // The cached plan is also snapshot-compared against the
+    // current descriptors: mutating ops, ops[i] fields, nested
+    // arrays, opts, or Buffer contents between calls is detected
+    // and re-planned, never replayed stale.
     const cached = isBatch ? ops[cacheKey] : null;
-    if (cached && cached.version === ops.version && cached.client === this &&
-        cached.hello === this.hello)
+    if (cached && cached.client === this && cached.hello === this.hello &&
+        cached.n === list.length && snapshotMatches(cached.snapshot, list))
       return cached;
     const n = list.length;
     const frames = new Array(n);
@@ -2252,7 +2478,8 @@ export class ClientV2 {
     }
     const plan = { version: isBatch ? ops.version : -1, payload,
       slots, replyCount: n - quietCount, expectCodes,
-      quietMask, mutation, n, client: this, hello: this.hello };
+      quietMask, mutation, n, client: this, hello: this.hello,
+      snapshot: isBatch ? snapshotOps(list) : null };
     if (isBatch && (!batchOpts || (!batchOpts.id && !batchOpts.durability &&
         !batchOpts.deadlineMs && !batchOpts.idempotencyKey && !batchOpts.traceId)))
       ops[cacheKey] = plan;
@@ -2269,14 +2496,19 @@ export class ClientV2 {
         opts.traceId !== undefined || opts.id != null || opts.meta))
       return Promise.reject(localErr(
         "pipeline opts support timeoutMs/signal only; put durability/deadline/idempotency on sub-ops"));
+    const listLen = ops instanceof BatchV2 ? ops.ops.length : ops.length;
+    if (listLen && this.#wouldExceed(listLen))
+      return Promise.reject(overloadedErr(this.#opts.maxPending));
     let plan;
     try { plan = this.#plan(ops, null); } catch (e) { return Promise.reject(e); }
     if (plan.n === 0) return Promise.resolve([]); // nothing to send
+    if (!this.#admit(plan.n))
+      return Promise.reject(overloadedErr(this.#opts.maxPending));
     const results = makeResults(plan);
     if (!plan.replyCount) { // all quiet: flush and resolve
       return new Promise((resolve, reject) => {
         const en = makeEntry(plan.payload, () => resolve(results), reject, EXP.ok, "pipeline", true);
-        en.quiet = true;
+        en.quiet = true; en.held = plan.n;
         this.#wireTimer(en, opts?.timeoutMs ?? this.#opts.timeoutMs, "pipeline");
         this.#wireSignal(en, opts?.signal);
         this.#pushOut(en);
@@ -2284,6 +2516,7 @@ export class ClientV2 {
     }
     return new Promise((resolve, reject) => {
       const en = makeEntry(plan.payload, resolve, reject, 0, "pipeline", plan.mutation);
+      en.held = plan.n;
       en.results = results; en.slots = plan.slots; en.expectCodes = plan.expectCodes;
       this.#wireTimer(en, opts?.timeoutMs ?? this.#opts.timeoutMs, "pipeline");
       this.#wireSignal(en, opts?.signal);
@@ -2310,11 +2543,16 @@ export class ClientV2 {
     if (opts.signal?.aborted)
       return Promise.reject(new BeatV2Error("canceled", "beat v2: aborted before send"));
     if (list.length === 0) return Promise.resolve([]); // no empty envelope
+    if (this.#wouldExceed(list.length))
+      return Promise.reject(overloadedErr(this.#opts.maxPending));
     let plan;
     try { plan = this.#plan(ops, opts); } catch (e) { return Promise.reject(e); }
+    if (!this.#admit(plan.n))
+      return Promise.reject(overloadedErr(this.#opts.maxPending));
     const results = makeResults(plan);
     return new Promise((resolve, reject) => {
       const en = makeEntry(plan.payload, resolve, reject, 0, "batch", plan.mutation);
+      en.held = plan.n;
       en.meta = !!opts.meta; en.batch = true;
       en.results = results; en.slots = plan.slots; en.expectCodes = plan.expectCodes;
       this.#wireTimer(en, opts.timeoutMs ?? this.#opts.timeoutMs, "batch");
@@ -2327,12 +2565,18 @@ export class ClientV2 {
    * Subscribe on this connection (PUSH_SAME_CONN) or a dedicated one when
    * the server did not negotiate it. Handler gets {channel, pattern, seq,
    * epoch, message, gap}. Returns {close(), async iterator}.
+   * opts.maxQueue bounds the iterator queue (default client maxQueue);
+   * overflow closes the subscription and rejects the iterator with
+   * OVERLOADED. Breaking out of for-await closes the subscription.
    */
-  async subscribe(channel, onMessage, { pattern = false } = {}) {
+  async subscribe(channel, onMessage, { pattern = false, maxQueue } = {}) {
+    if (maxQueue !== undefined && (!Number.isInteger(maxQueue) || maxQueue < 0))
+      throw localErr("maxQueue must be an integer >= 0 (0 = unlimited)");
+    const queueCap = maxQueue ?? this.#opts.maxQueue;
     await this.#ensure();
     if (!(this.hello.features & FEATURE.PUSH_SAME_CONN)) {
       const dedicated = await ClientV2.connect({ ...this.#opts, allowV1Fallback: false });
-      const sub = await dedicated.subscribe(channel, onMessage, { pattern });
+      const sub = await dedicated.subscribe(channel, onMessage, { pattern, maxQueue });
       const innerClose = sub.close.bind(sub);
       sub.close = async () => { await innerClose(); await dedicated.close(); };
       return sub;
@@ -2343,9 +2587,30 @@ export class ClientV2 {
     // handler): queueing every message for a handler-only subscriber
     // is an unbounded leak and per-push array work. An iterator
     // created later receives messages from its creation onward.
+    // The queue is bounded by maxQueue (default: client maxQueue,
+    // 1024; 0 = unlimited): a consumer slower than the publisher
+    // overflows explicitly — the subscription closes and the
+    // iterator rejects OVERLOADED (a visible gap) instead of
+    // growing memory without bound. Concurrent next() waiters are
+    // bounded by the same cap.
     const queue = []; let qHead = 0, done = false, iterStarted = false;
+    let overflowError = null;
     const waiters = []; let wHead = 0; // concurrent next() calls queue FIFO
+    const self = this;
+    const detach = () => {
+      self.#pushCache = null;
+      self.#subs?.get(key)?.delete(handler);
+      if (self.#subs?.get(key)?.size === 0) {
+        self.#subs.delete(key);
+        // UNSUBSCRIBE key matches the subscription name (the
+        // pattern itself for pattern subs, per server semantics).
+        // Sending no key would unsubscribe everything.
+        if (!self.closed) return self.#op({ name: "unsubscribe", channel }).catch(() => {});
+      }
+      return null;
+    };
     const handler = (msg) => {
+      if (done) return;
       if (onMessage) this.#callHandler(onMessage, msg);
       if (wHead < waiters.length) {
         const w = waiters[wHead];
@@ -2353,7 +2618,18 @@ export class ClientV2 {
         if (wHead === waiters.length) { waiters.length = 0; wHead = 0; }
         w({ value: msg, done: false });
       }
-      else if (iterStarted || !onMessage) queue.push(msg);
+      else if (iterStarted || !onMessage) {
+        if (queueCap > 0 && queue.length - qHead >= queueCap) {
+          overflowError = new BeatV2Error("overloaded",
+            `beat v2: subscription iterator queue full (maxQueue ${queueCap}); subscription closed, messages were dropped`,
+            { code: 11, executionState: "NOT_EXECUTED", retryable: true });
+          done = true; // buffered queue still drains, then next() rejects
+          try { this.#opts.onPushError?.(overflowError, msg); } catch {}
+          detach();
+          return;
+        }
+        queue.push(msg);
+      }
     };
     this.#subs ??= new Map();
     if (!this.#subs.has(key)) this.#subs.set(key, new Set());
@@ -2361,38 +2637,45 @@ export class ClientV2 {
     try {
       await this.#op(pattern ? { name: "psubscribe", pattern: channel } : { name: "subscribe", channel });
     } catch (e) { this.#subs.get(key)?.delete(handler); throw e; }
-    const self = this;
-    return {
+    const sub = {
       channel, pattern,
       async close() {
+        if (done) return;
         done = true;
         for (let i = wHead; i < waiters.length; i++)
           waiters[i]({ value: undefined, done: true });
         waiters.length = 0; wHead = 0;
-        self.#pushCache = null;
-        self.#subs?.get(key)?.delete(handler);
-        if (self.#subs?.get(key)?.size === 0) {
-          self.#subs.delete(key);
-          // UNSUBSCRIBE key matches the subscription name (the
-          // pattern itself for pattern subs, per server semantics).
-          // Sending no key would unsubscribe everything.
-          if (!self.closed) await self.#op({ name: "unsubscribe", channel }).catch(() => {});
-        }
+        queue.length = 0; qHead = 0;
+        await detach();
       },
       [Symbol.asyncIterator]() {
         iterStarted = true;
-        return { next: () => {
-          if (qHead < queue.length) {
-            const value = queue[qHead];
-            queue[qHead++] = undefined; // drop the delivered ref
-            if (qHead === queue.length) { queue.length = 0; qHead = 0; }
-            return Promise.resolve({ value, done: false });
-          }
-          return done ? Promise.resolve({ value: undefined, done: true })
-            : new Promise((r) => { waiters.push(r); });
-        } };
+        return {
+          next: () => {
+            if (qHead < queue.length) {
+              const value = queue[qHead];
+              queue[qHead++] = undefined; // drop the delivered ref
+              if (qHead === queue.length) { queue.length = 0; qHead = 0; }
+              else if (qHead >= 1024 && qHead * 2 >= queue.length) {
+                queue.splice(0, qHead); qHead = 0;
+              }
+              return Promise.resolve({ value, done: false });
+            }
+            if (overflowError) return Promise.reject(overflowError);
+            if (done) return Promise.resolve({ value: undefined, done: true });
+            if (queueCap > 0 && waiters.length - wHead >= queueCap)
+              return Promise.reject(new BeatV2Error("overloaded",
+                `beat v2: too many concurrent iterator next() calls (maxQueue ${queueCap})`,
+                { code: 11, executionState: "NOT_EXECUTED", retryable: true }));
+            return new Promise((r) => { waiters.push(r); });
+          },
+          // for-await break/return closes the subscription instead
+          // of leaving it subscribed with a queue nobody drains.
+          return: async () => { await sub.close(); return { value: undefined, done: true }; },
+        };
       },
     };
+    return sub;
   }
   pSubscribe(pattern, onMessage) { return this.subscribe(pattern, onMessage, { pattern: true }); }
   async unsubscribe(channel) {
@@ -2410,6 +2693,7 @@ export class PoolV2 {
   constructor(opts = {}) {
     if (opts.size !== undefined && (!Number.isInteger(opts.size) || opts.size < 1))
       throw localErr("pool size must be an integer >= 1");
+    normalizeOpts(opts); // validate shared client opts (maxPending etc.) up front
     this.#opts = opts; this.#size = opts.size ?? 8;
     this.#autoBatch = opts.autoBatch !== false;
   }
@@ -2487,6 +2771,12 @@ export class PoolV2 {
       return name === "publish" ? c.publish(key, message, opts)
         : name === "set" ? c.set(key, value, opts) : c[name](key, opts);
     }
+    // The pool queue is pending work too: bound it by maxPending
+    // (same option the clients get) instead of queueing promises
+    // without limit behind a saturated pool.
+    const maxPending = this.#opts.maxPending ?? 16384;
+    if (maxPending > 0 && this.#queue.length / 6 >= maxPending)
+      return Promise.reject(overloadedErr(maxPending));
     return new Promise((resolve, reject) => {
       // Flat stride-6 queue: one array, no per-op item object.
       this.#queue.push(name, key, value, message, resolve, reject);
@@ -2583,7 +2873,7 @@ export async function connectAuto(opts = {}) {
     if (o.authToken) throw e; // never silent downgrade with auth (spec 6/23)
     const c = await ClientV1.connect({ host: o.host, port: o.port,
       timeoutMs: o.timeoutMs, tls: o.tls, localAddress: o.localAddress,
-      signal: o.signal });
+      signal: o.signal, maxPending: o.maxPending, maxQueue: o.maxQueue });
     c.protocolVersion = 1;
     return c;
   }

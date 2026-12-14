@@ -7,6 +7,13 @@ import type { TLSSocketOptions } from "node:tls";
  * before flush, NOT_EXECUTED. Reconnect redials + HELLO +
  * resubscribes only. BATCH is an envelope, not a transaction.
  * Values are binary-safe to 1 MiB; Buffer unless decode:"utf8".
+ *
+ * Ownership and bounds: caller-owned descriptors/BatchV2 may be
+ * mutated between calls, Buffer contents included (cached plans
+ * are snapshot-compared). Returned Buffers are caller-owned
+ * copies. In-flight work is bounded by maxPending slots and
+ * subscription iterator queues by maxQueue; excess work rejects
+ * OVERLOADED / NOT_EXECUTED / retryable, nothing sent.
  */
 /** Wire constants. Values are spec-frozen; do not renumber. */
 export const OP: Readonly<Record<string, number>>;
@@ -113,8 +120,10 @@ export type PipelineResult<T = unknown> =
   | { ok: false; error: BeatV2Error };
 
 /** Reusable BATCH envelope; one WAL barrier for all sub-ops, not a
- *  transaction. Plans are cached per (client, HELLO) by version:
- *  mutating ops[i] fields directly bypasses the cache key — don't. */
+ *  transaction. Caller-owned and freely mutable — ops, ops[i]
+ *  fields, nested keys/pairs, opts, Buffer contents: cached plans
+ *  (per client + HELLO) are snapshot-compared per call, so no
+ *  mutation can replay a stale plan. */
 export class BatchV2 {
   ops: OpDescriptor[];
   readonly version: number;
@@ -175,6 +184,16 @@ export interface ConnectV2Options {
   onPushError?: (err: unknown, msg: PushMessage) => void;
   /** Auto-batch concurrent bursts into one BATCH envelope (default true). */
   autoBatch?: boolean;
+  /** Max in-flight op slots (pipeline/batch/auto-batch sub-ops
+   * count each; PoolV2 queue shares the cap). Excess calls reject
+   * kind "overloaded", code OVERLOADED, NOT_EXECUTED, retryable.
+   * Default 16384; 0 = unlimited (explicit opt-out). */
+  maxPending?: number;
+  /** Default subscription iterator queue cap (per-subscribe
+   * opts.maxQueue overrides). Overflow closes the subscription
+   * and rejects the iterator OVERLOADED. Default 1024; 0 =
+   * unlimited. */
+  maxQueue?: number;
   onPush?: (msg: PushMessage) => void;
   onGap?: (msg: PushMessage) => void;
   maxFrameBodyRecv?: number; maxValueRecv?: number;
@@ -195,6 +214,7 @@ export class ClientV2 {
   private constructor(opts?: ConnectV2Options | string);
   readonly closed: boolean;
   readonly addr: string;
+  /** In-flight op slots admitted against maxPending (0 when idle). */
   readonly pendingCount: number;
   hello: HelloInfo | null;
   protocolVersion: 2;
@@ -246,7 +266,7 @@ export class ClientV2 {
   batch(ops: BatchV2 | OpDescriptor[], opts?: OpOptions):
     Promise<PipelineResult[]>;
   subscribe(channel: string, onMessage?: (msg: PushMessage) => void,
-    opts?: { pattern?: boolean }): Promise<Subscription>;
+    opts?: { pattern?: boolean; maxQueue?: number }): Promise<Subscription>;
   pSubscribe(pattern: string, onMessage?: (msg: PushMessage) => void):
     Promise<Subscription>;
   unsubscribe(channel?: string): Promise<undefined>;

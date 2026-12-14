@@ -7,11 +7,17 @@ import type { TLSSocketOptions } from "node:tls";
  * not have applied; reconnect redials only, never replays an op.
  * Tokens are printable ASCII 0x21..0x7e, 1-256 bytes, validated
  * client-side before anything is sent.
+ *
+ * Ownership and bounds: caller-owned command/Batch objects may be
+ * mutated between calls (cached payloads are snapshot-compared).
+ * In-flight work is bounded by maxPending slots and subscription
+ * iterator queues by maxQueue; excess work rejects explicitly
+ * (kind "overloaded") instead of queueing without bound.
  */
 /** Stable error taxonomy; same kind strings as the Python SDK. */
 export type ErrorKind =
   | "ok" | "invalid_token" | "server" | "io" | "timeout" | "closed"
-  | "protocol" | "pool_exhausted" | "tls" | "canceled" | "unknown";
+  | "protocol" | "pool_exhausted" | "overloaded" | "tls" | "canceled" | "unknown";
 
 /** Every SDK failure. Branch on `kind`, not on the message. */
 export class BeatError extends Error {
@@ -46,6 +52,14 @@ export interface ConnectOptions {
   protocol?: 1;
   pattern?: boolean; // subscribe(): PSUBSCRIBE glob instead of SUBSCRIBE
   onError?: (err: unknown) => void; // subscribe(): handler-throw sink
+  /** Max in-flight op slots (pipeline sub-commands count each).
+   * Excess calls reject kind "overloaded", nothing sent.
+   * Default 16384; 0 = unlimited (explicit opt-out). */
+  maxPending?: number;
+  /** subscribe(): max queued iterator messages (and concurrent
+   * next() waiters). Overflow closes the subscription and the
+   * iterator rejects "overloaded". Default 1024; 0 = unlimited. */
+  maxQueue?: number;
 }
 /** Per-operation bound; mid-op abort/timeout kills the connection (reply-stream desync). A pre-aborted signal sends nothing. */
 export interface OpOptions { signal?: AbortSignal; timeoutMs?: number }
@@ -89,9 +103,10 @@ export type PipelineResult =
   | { ok: false; error: BeatError };
 
 /**
- * Reusable pipeline. `version` bumps on add/reset so pipelineBatch
- * can reuse the prebuilt payload; mutating `cmds` directly bypasses
- * that cache key — don't.
+ * Reusable pipeline, caller-owned and freely mutable: mutating
+ * `cmds`, a cmd object, or `cmds[i].args` between calls is always
+ * honored (the cached payload is snapshot-compared per call).
+ * `version` bumps on add/reset as a change hint only.
  */
 export class Batch {
   cmds: Cmd[];
@@ -126,6 +141,8 @@ export class Client {
   private constructor();
   readonly closed: boolean;
   readonly addr: string;
+  /** In-flight slots admitted against maxPending (0 when idle). */
+  readonly pendingCount: number;
   static connect(opts?: ConnectOptions | string): Promise<Client>;
   reconnect(backoff?: Backoff): Promise<Client>;
   close(): Promise<void>;
@@ -159,6 +176,9 @@ export class Client {
 /** Pool dial options plus bounds. `dial` overrides how clients are created (tests, custom TLS). */
 export interface PoolOptions extends ConnectOptions {
   size?: number; // default 8
+  /** Max queued acquire waiters; excess rejects pool_exhausted.
+   * Default 1024; 0 = unlimited. */
+  maxWaiters?: number;
   prewarm?: boolean;
   pingOnAcquire?: boolean;
   dial?: () => Promise<Client>;
@@ -189,8 +209,10 @@ export interface Subscription extends AsyncIterable<PubSubMessage> {
 }
 /**
  * Subscribe on a dedicated connection (pushes would desync a
- * request/response client). Deliveries go to onMessage and/or the
- * async iterator; close() ends both.
+ * request/response client). Deliveries go to onMessage and to the
+ * async iterator (queued from subscribe time, bounded by
+ * opts.maxQueue; overflow closes and rejects "overloaded").
+ * close() ends both.
  */
 export function subscribe(
   opts: ConnectOptions | string,

@@ -39,7 +39,8 @@ Same patterns and `kind` strings as the Python SDK
 | Deadlines | `timeoutMs` (connect + per-op) and per-op `{signal, timeoutMs}`; pre-aborted sends nothing, mid-op abort/timeout kills the connection (stream desync) |
 | Pipeline | `client.pipeline([setCmd(...), getCmd(...)])`, reusable `Batch` + `pipelineBatch`; invalid token anywhere ⇒ nothing sent; per-command `{ok, value\|error}` |
 | mTLS | `connect({tls: {ca, cert, key, servername}})` for a server started with `--tls-cert/--tls-key/--tls-ca` |
-| Errors | `BeatError.kind`: `invalid_token`, `server` (`ServerError.serverMessage`), `io`, `timeout`, `closed`, `protocol`, `pool_exhausted`, `tls`, `canceled`; classify with `kind(err)`, redial decision with `dialRetryable(err)` |
+| Errors | `BeatError.kind`: `invalid_token`, `server` (`ServerError.serverMessage`), `io`, `timeout`, `closed`, `protocol`, `pool_exhausted`, `overloaded`, `tls`, `canceled`; classify with `kind(err)`, redial decision with `dialRetryable(err)` |
+| Bounds | `maxPending` in-flight slots (default 16384, pipeline sub-commands count each; excess rejects `overloaded`, nothing sent; `0` = unlimited), `maxQueue` iterator messages (default 1024), pool `maxWaiters` (default 1024); `client.pendingCount` reads current slots |
 
 Tokens (key/member/channel): printable ASCII `0x21..0x7e`, 1–256
 bytes; values (`SET` value, `PUBLISH` message) 1–4096 bytes.
@@ -51,6 +52,28 @@ interim HELLO 2 verb-frame protocol) is superseded, not served by
 the server, and rejects immediately — binary values live in
 `beat-js/v2` below. A throwing pub/sub handler never kills the
 subscription; it is routed to `onError` in the subscribe options.
+
+**Ownership.** Command and `Batch`/`BatchV2` objects are
+caller-owned and may be mutated between calls — fields, nested
+arrays, opts, even `Buffer` contents. Cached payloads/plans are
+snapshot-compared on every call, so a mutation is always honored
+and a stale payload is never replayed. Returned `Buffer`s are
+caller-owned copies, never views into a receive chunk.
+
+**Backpressure.** In-flight work is bounded, never queued without
+limit: `maxPending` slots per client (default 16384; a pipeline,
+batch, or auto-batch counts one slot per sub-op, and the `PoolV2`
+burst queue shares the cap). Excess calls reject immediately —
+v1 kind `overloaded`; v2 kind `overloaded`, code `OVERLOADED`,
+`executionState: "NOT_EXECUTED"`, `retryable: true` — and send
+nothing, so retrying after in-flight work settles is safe even
+for writes. `maxPending: 0` opts out explicitly. Subscription
+iterator queues are bounded by `maxQueue` (default 1024): a
+consumer slower than the publisher gets its buffered messages,
+then an `overloaded` rejection, and the subscription closes —
+a visible gap instead of unbounded memory. Pool acquire waiters
+(v1 `maxWaiters`, default 1024) reject `pool_exhausted` past
+the cap.
 
 ## Extensible commands
 
@@ -86,14 +109,13 @@ hoisted reply mappers, `setNoDelay`. Two fast paths on an idle
 connection: a sequential op is one write with no queue/outbox/entry
 allocation, and a pipeline is one bulk collector that parses
 replies straight into the results array (no per-command
-entry/closure/promise). Pipelines queued behind in-flight ops, with
-an abort `signal`, or framed (HELLO 2) are still one pending entry
-filling results in place. Repeated pipeline shapes reuse the
-prebuilt payload after a flat snapshot compare (plain loop, no
-closures — snapshot, never array identity, so in-place mutation
-can't resend stale lines); a reused `Batch` skips even that compare
-(`batch.version` bumps on `add`/`reset`; mutating `batch.cmds`
-directly bypasses it — don't). One shared deadline timer per
+entry/closure/promise). Pipelines queued behind in-flight ops or
+with an abort `signal` are still one pending entry filling
+results in place. Repeated pipeline shapes reuse the prebuilt
+payload only after a flat snapshot compare against the current
+commands (plain loop, no closures — snapshot, never identity or
+version, so in-place `Batch` mutation can't resend stale lines).
+One shared deadline timer per
 client covers every in-flight op (single, bulk, pending entries):
 no `setTimeout`/`clearTimeout` pair per operation, so sequential
 ops with `timeoutMs` armed pay no timer syscalls in the common
@@ -244,21 +266,14 @@ Bun — each measured faster on its runtime). Pipeline/batch
 results are a plain array of plain `{ok, value}` entries converted
 as replies arrive. A handler-only subscription does not queue
 messages; an async iterator receives messages from its creation
-onward (create it before publishing if you need every message).
+onward (create it before publishing if you need every message),
+bounded by `maxQueue`; breaking out of `for await` closes the
+subscription.
 
-Ultra pass (2026-12-14): varying-key hot ops encode straight
-into the frame buffer (one allocation, no intermediate key/value
-Buffers); array-form pipelines/batches of plain hot descriptors
-reuse prepared frames instead of re-encoding per call; a
-sequential caller after a burst decays the coalescing peak after
-a short idle streak and returns to single-flight; drained
-pending rings, oversize TX slabs, and burst-sized queue arrays
-release their capacity so idle clients do not retain burst
-memory; v1 pub/sub delivery parses without regex and small
-values carved from large reply chunks are flattened so they
-cannot pin the chunk. Numbers vs both raw baselines (per-op and
-competent same-shape batched), Node + Bun:
-`bench/RESULTS-ultra.md`.
+Numbers vs both raw baselines (per-op and competent same-shape
+batched), Node + Bun, with memory/CPU/scale and the losses kept
+in: `bench/RESULTS-audit2-2026-12-14.md` (latest),
+`bench/RESULTS-audit-2026-12-14.md`, `bench/RESULTS-ultra.md`.
 
 Scale proof is a CI job against the real server, not a laptop
 number: with limits raised (`ulimit -n`, `ip_local_port_range`,
@@ -267,7 +282,7 @@ number: with limits raised (`ulimit -n`, `ip_local_port_range`,
 Every level holds all connections open at once; the bench exits
 nonzero if any level is not fully held with zero errors.
 
-Tests: `npm test` (v1 + v2 + audit regressions, mocks) or
+Tests: `npm test` (86 tests: v1 + v2 + audit regressions, mocks) or
 `npm run test:v2` (golden vectors + mock). Real server:
 `BEAT_ADDR=127.0.0.1:5555 node test/real-v2.mjs`. Bench vs raw:
 `npm run bench:v2` (see `bench/RESULTS-v2.md`).
