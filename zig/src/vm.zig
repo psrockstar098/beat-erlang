@@ -1133,8 +1133,8 @@ fn hostKvCard(caller: *Caller, kp: i32, kl: i32) i32 {
 
 /// Writes the MEMBERS reply body (`*n\n$m\n...`) into guest
 /// memory. Returns its length, -2 bad key, -3 reply larger
-/// than the guest out buffer (documented VM edge: raw path
-/// has no such cap), -1 error.
+/// than the guest out buffer or the store array cap, -4 a
+/// member requires HELLO 2, -1 error.
 fn hostKvMembers(caller: *Caller, kp: i32, kl: i32, op: i32, oc: i32) i32 {
     const vm = caller.data(Vm);
     const mem = guestMem(caller) orelse return -1;
@@ -1146,7 +1146,13 @@ fn hostKvMembers(caller: *Caller, kp: i32, kl: i32, op: i32, oc: i32) i32 {
     const out = outFrom(mem, op, oc) orelse return -1;
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(vm.allocator);
-    vm.store.membersInto(key, &buf) catch return -1;
+    vm.store.membersInto(key, &buf) catch |err| {
+        return switch (err) {
+            error.ValueRequiresHello2 => -4,
+            error.ReplyTooLarge => -3,
+            else => -1,
+        };
+    };
     if (buf.items.len > out.len) return -3;
     @memcpy(out[0..buf.items.len], buf.items);
     return @intCast(buf.items.len);
@@ -1208,7 +1214,6 @@ fn hostKvPublish(caller: *Caller, cp: i32, cl: i32, mp: i32, ml: i32) i32 {
     };
     return @intCast(@min(vm.store.publish(channel, msg), std.math.maxInt(i32)));
 }
-
 
 fn hostKvHSet(caller: *Caller, kp: i32, kl: i32, fp: i32, fl: i32, vp: i32, vl: i32) i32 {
     const vm = caller.data(Vm);
@@ -1330,7 +1335,11 @@ fn hostKvHGetAll(caller: *Caller, kp: i32, kl: i32, op: i32, oc: i32) i32 {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(vm.allocator);
     vm.store.hgetAllInto(key, false, &buf) catch |err| {
-        return if (err == error.ValueRequiresHello2) -4 else -1;
+        return switch (err) {
+            error.ValueRequiresHello2 => -4,
+            error.ReplyTooLarge => -3,
+            else => -1,
+        };
     };
     if (buf.items.len > out.len) return -3;
     @memcpy(out[0..buf.items.len], buf.items);
@@ -1355,7 +1364,9 @@ fn hostKvChannels(caller: *Caller, pp: i32, pl: i32, op: i32, oc: i32) i32 {
     const out = outFrom(mem, op, oc) orelse return -1;
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(vm.allocator);
-    vm.store.channelsInto(pattern, false, &buf) catch return -1;
+    vm.store.channelsInto(pattern, false, &buf) catch |err| {
+        return if (err == error.ReplyTooLarge) -3 else -1;
+    };
     if (buf.items.len > out.len) return -3;
     @memcpy(out[0..buf.items.len], buf.items);
     return @intCast(buf.items.len);

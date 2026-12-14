@@ -128,6 +128,11 @@ const wake_ref: u64 = std.math.maxInt(u64) - 1;
 /// drops further messages instead of pinning unbounded memory
 /// (PUBLISH counts only subscribers actually queued to).
 const max_sub_queued_bytes: usize = 64 * 1024;
+/// Per-connection v1 subscription cap, matching protocol v2's
+/// max_subscriptions. Without it one connection could register
+/// unbounded channels/patterns (memory + pattern fan-out +
+/// O(n^2) duplicate walks on its reactor).
+pub const max_v1_subscriptions: usize = 10_000;
 const Flags = packed struct(u9) {
     close_after_send: bool = false,
     read_paused: bool = false,
@@ -236,6 +241,10 @@ const SubCtx = struct {
     /// registry list; see EpollServer.subs).
     next: ?*SubCtx = null,
     is_pattern: bool = false,
+    /// Wyhash of (is_pattern, channel): duplicate-subscribe
+    /// walks compare this first, so reaching the subscription
+    /// cap does not cost O(n^2) string compares.
+    channel_hash: u64 = 0,
     refs: std.atomic.Value(u32) = .init(1),
     queued_bytes: std.atomic.Value(usize) = .init(0),
 
@@ -959,11 +968,18 @@ pub const EpollServer = struct {
     fn subscribeConn(self: *EpollServer, id: u32, channel: []const u8, is_pattern: bool) void {
         const slot = self.slotPtr(id);
         const ref = makeRef(id, slot.gen);
+        const channel_hash = blk: {
+            var hasher = std.hash.Wyhash.init(@intFromBool(is_pattern));
+            hasher.update(channel);
+            break :blk hasher.final();
+        };
         var count: usize = 0;
         var cur = self.subHead(ref);
         while (cur) |sub| : (cur = sub.next) {
             count += 1;
-            if (sub.is_pattern == is_pattern and std.mem.eql(u8, sub.channel, channel)) {
+            if (sub.channel_hash == channel_hash and
+                sub.is_pattern == is_pattern and std.mem.eql(u8, sub.channel, channel))
+            {
                 // Idempotent re-subscribe: reply the total
                 // count, so finish the walk first.
                 var rest = sub.next;
@@ -971,6 +987,11 @@ pub const EpollServer = struct {
                 self.replyOkCount(id, count);
                 return;
             }
+        }
+        if (count >= max_v1_subscriptions) {
+            if (self.appendReplyBytes(id, "-ERR too many subscriptions\n"))
+                self.markDirtyAssumePending(id);
+            return;
         }
         const sub = self.allocator.create(SubCtx) catch {
             self.markDead(id);
@@ -981,7 +1002,7 @@ pub const EpollServer = struct {
             self.markDead(id);
             return;
         };
-        sub.* = .{ .server = self, .ref = ref, .channel = owned_channel, .is_pattern = is_pattern };
+        sub.* = .{ .server = self, .ref = ref, .channel = owned_channel, .is_pattern = is_pattern, .channel_hash = channel_hash };
         const subscribed = if (is_pattern)
             self.store.subscribePattern(channel, sub.subscriber())
         else

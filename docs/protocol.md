@@ -235,7 +235,10 @@ subscribers and does not count them; v2 subscribers receive it
 verbatim. `CHANNELS` merges this node's channels with peers'
 announced channels (announced periodically, expiring ~15 s after
 a peer goes silent), so process discovery works across nodes;
-pattern-only subscriptions do not create channels.
+pattern-only subscriptions do not create channels. Channel
+names v1 cannot represent (announced by a peer) are omitted
+from `CHANNELS` rather than emitted raw. One connection holds
+at most 10,000 subscriptions (exact + pattern, matching v2).
 
 ## Errors
 
@@ -252,7 +255,9 @@ frame (`ERR ...`).
 | Key/channel/member/field/pattern not printable ASCII 1–256 bytes | `-ERR key must be printable ASCII, 1-256 bytes` |
 | Value/message not printable ASCII 1–4096 bytes (v1) | `-ERR value must be printable ASCII, 1-4096 bytes` |
 | Value/message over 1048576 bytes (v2) | `-ERR value must be 0-1048576 bytes` |
-| Value not representable in v1 on `GET`/`HGET`/`HGETALL` | `-ERR value requires HELLO 2` |
+| Value/member not representable in v1 on `GET`/`HGET`/`HGETALL`/`MEMBERS` | `-ERR value requires HELLO 2` (whole command fails, no partial reply) |
+| `MEMBERS`/`HGETALL`/`CHANNELS` reply over 4 MiB | `-ERR reply too large` (use v2 paging / negotiated frame cap) |
+| 10,001st subscription on one v1 connection | `-ERR too many subscriptions` |
 | Integer argument malformed or outside signed 64-bit | `-ERR value is not an integer or out of range` |
 | `DECR` with a negative delta | `-ERR decrement delta must not be negative` |
 | `EXPIRE` seconds negative or above 2147483647 | `-ERR invalid expire time` |
