@@ -115,6 +115,10 @@ def dial_retryable(err):
 _TOKEN_RE = re.compile(rb"[!-~]{1,256}\Z")
 _VALUE_RE = re.compile(rb"[!-~]{1,4096}\Z")
 _CACHE_MAX = 8192
+# A reply line is bounded by the protocol (values <= 4096 bytes);
+# cap buffered partial lines so a peer that never sends \n cannot
+# grow client memory without bound.
+_MAX_LINE = 1 << 20
 
 def _as_bytes(v):
     if type(v) is bytes:
@@ -469,6 +473,8 @@ class Client:
                 if line.endswith(b"\r"):
                     line = line[:-1]
                 return line
+            if len(buf) > _MAX_LINE:
+                self._fail(ProtocolError("reply line exceeds cap"))
             try:
                 n = self._sock.recv_into(self._rbuf)
             except socket.timeout as e:
@@ -509,6 +515,8 @@ class Client:
                 except ProtocolError as e:
                     self._fail(e)
                 continue
+            if len(buf) > _MAX_LINE:
+                self._fail(ProtocolError("reply line exceeds cap"))
             try:
                 n = sock.recv_into(self._rbuf)
             except socket.timeout as e:
@@ -617,6 +625,8 @@ class Client:
                 except ProtocolError as e:
                     self._fail(e)
                 continue
+            if len(buf) > _MAX_LINE:
+                self._fail(ProtocolError("reply line exceeds cap"))
             try:
                 n = sock.recv_into(self._rbuf)
             except socket.timeout as e:
@@ -810,6 +820,8 @@ class Client:
         newlines = buf.count(b"\n")
         try:
             while newlines < n:
+                if len(buf) > (n + 1) * _MAX_LINE:
+                    self._fail(ProtocolError("pipeline replies exceed cap"))
                 try:
                     got = self._sock.recv_into(self._rbuf)
                 except socket.timeout as e:
@@ -826,9 +838,14 @@ class Client:
             # Replies already buffered still count as received.
             done = bytes(buf).split(b"\n")[:-1]
             results = []
-            for line, k in zip(done, kinds):
+            ki = 0
+            for line in done:
                 if line[:1] == b"!":
-                    continue
+                    continue  # push lines do not consume a kind slot
+                if ki >= len(kinds):
+                    break
+                k = kinds[ki]
+                ki += 1
                 try:
                     results.append(_coerce(_parse_reply(line, k, self._decode), k))
                 except ServerError as se:
@@ -869,13 +886,24 @@ class Client:
         # by C scans so -ERR/:int replies take the exact path below.
         if not self._decode and all(k in (_OK, _BULK) for k in kinds):
             joined = b"\n".join(lines)
+            # $-1 (null) is fine; any other $- line is off-spec and
+            # must take the exact path below.
+            stripped = joined.replace(b"$-1\n", b"\n")
+            if stripped.endswith(b"$-1"):
+                stripped = stripped[:-3]
             if b"\n-" not in joined and b"\n:" not in joined \
                     and b"\n*" not in joined and b"\n\n" not in joined \
+                    and b"$-" not in stripped \
                     and joined[:1] not in (b"-", b":", b"*", b"\n") \
                     and not joined.endswith(b"\n"):
-                return [True if line == b"+OK" or line == b"+PONG"
+                # +OK is True only for OK-kind ops; a bulk op that
+                # somehow got +OK keeps the payload (sequential path
+                # parity). $-2 etc. fall through to exact parsing.
+                return [True if k == _OK
+                        and line in (b"+OK", b"+PONG")
                         else None if line == b"$-1"
-                        else line[1:] for line in lines]
+                        else line[1:]
+                        for line, k in zip(lines, kinds)]
         decode = self._decode
         results = []
         append = results.append
@@ -888,6 +916,10 @@ class Client:
             elif p == b"$":
                 if line == b"$-1":
                     append(None)
+                elif line[1:2] == b"-":
+                    self._close_sock()
+                    raise PipelineError(f"bad bulk reply: {line!r}",
+                                        results) from None
                 else:
                     v = line[1:]
                     append(v.decode() if decode else v)
@@ -1146,12 +1178,17 @@ class Subscription:
             raise
 
     def recv(self, timeout=None):
-        """Next (channel, message); raises BeatTimeout on expiry, Closed when ended."""
+        """Next (channel, message); raises BeatTimeout on expiry, Closed when ended.
+        timeout=0 polls once without blocking."""
+        if timeout is not None:
+            _check_timeout(timeout, allow_zero=True)
         if self._queue:
             return self._queue.popleft()
         c = self._client
+        if timeout == 0 and b"\n" not in c._buf:
+            raise BeatTimeout("recv timed out")
         old = c._timeout
-        if timeout is not None:
+        if timeout:
             c.set_timeout(timeout)
         try:
             while True:
@@ -1172,7 +1209,7 @@ class Subscription:
                 if line[:1] != b"+":
                     raise ProtocolError(f"unexpected line: {line[:64]!r}")
         finally:
-            if timeout is not None:
+            if timeout:
                 c.set_timeout(old)
 
     def __iter__(self):
@@ -1308,6 +1345,9 @@ class AsyncClient:
     def _on_data(self, data):
         buf = self._buf
         buf += data
+        if len(buf) > _MAX_LINE and buf.find(b"\n") < 0:
+            self._kill(ProtocolError("reply line exceeds cap"))
+            return
         pending = self._pending
         decode = self._decode
         start = 0
@@ -1325,6 +1365,13 @@ class AsyncClient:
                 except ProtocolError as e:
                     self._kill(e)
                     return
+                except Exception as e:
+                    # Handler raised on the loop: no caller to
+                    # propagate to, and the unadvanced buffer would
+                    # re-deliver forever. Kill, naming the handler.
+                    self._kill(BeatError(
+                        f"on_message handler raised: {e!r}"))
+                    return
                 continue
             if not pending:
                 self._kill(ProtocolError(f"unsolicited reply: {line[:64]!r}"))
@@ -1338,7 +1385,14 @@ class AsyncClient:
                         fut.set_exception(ProtocolError("bad MEMBERS item"))
                     continue
                 v = line[1:]
-                entry[3].append(v.decode() if decode else v)
+                if decode:
+                    try:
+                        v = v.decode()
+                    except UnicodeDecodeError:
+                        self._kill(ProtocolError(
+                            "member is not valid UTF-8"))
+                        return
+                entry[3].append(v)
                 entry[2] -= 1
                 if entry[2] == 0:
                     pending.popleft()
@@ -1777,6 +1831,8 @@ class AsyncSubscription:
         return self
 
     async def recv(self, timeout=None):
+        if timeout is not None:
+            _check_timeout(timeout, allow_zero=True)
         if timeout is None:
             item = await self._queue.get()
         else:

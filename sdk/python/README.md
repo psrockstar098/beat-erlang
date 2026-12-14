@@ -180,7 +180,22 @@ Connection ramp / scale proof, CI-gated on errors:
 One Python client process is itself the ceiling at 50k+
 connections — see the limits in `bench/bench_ramp.py`.
 
-Tests: `python3 -m unittest test_beat_v2 test_audit_regressions`.
+Backpressure is opt-in: `AsyncClientV2(max_pending=, max_write_buffer=)`
+bounds queued ops / unsent bytes (overload raises
+`BeatV2Error(kind="overloaded")`), and
+`subscribe(..., max_queue=)` bounds a subscription queue (oldest
+dropped, counted on `sub.dropped`); defaults are unbounded.
+Channels may be `str` or UTF-8 `bytes`. A sync push-handler
+exception propagates to the poll/op caller with the stream kept
+aligned; an async handler exception tears the connection down and
+names the handler in the error. A `write_pipeline` whose barrier
+ack never arrives raises instead of reporting QUIET success.
+Repeated identical `get_many`/`set_many` key/pair sets reuse a
+snapshot-validated prepared frame (cleared on HELLO renegotiation).
+
+Tests: `python3 -m unittest test_beat_v2 test_audit_regressions
+test_audit2_regressions`.
 Real server: `BEAT_ADDR=127.0.0.1:5555 python3 test_real_v2.py`.
-Full-SDK audit (2026-12-14) with both raw baselines, ramp and
-memory numbers: `bench/RESULTS-audit-2026-12-14.md`.
+Full-SDK audits (2026-12-14) with both raw baselines, ramp and
+memory numbers: `bench/RESULTS-audit-2026-12-14.md`,
+`bench/RESULTS-audit2-2026-12-14.md`.
