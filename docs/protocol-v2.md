@@ -153,8 +153,17 @@ this exact file; there is one copy.
   subscriber (spec §8); a single push larger than a subscriber's
   negotiated cap is dropped for that subscriber only (visible
   sequence gap).
-- Channel sequence map caps at 1,000,000 channels; beyond that a
-  new channel's sequence restarts at 1 without being stored.
+- Channel sequence map is bounded at 65,536 channels with
+  sampled least-recently-published eviction; an evicted
+  channel's sequence restarts at 1 (a visible reset, like an
+  epoch change, never a shared seq 1 for every new channel).
+- One BATCH reply is bounded by the 16 MiB inflight cap: once
+  slots pass it, remaining non-QUIET sub-ops are shed as
+  OVERLOADED / NOT_EXECUTED / retryable slots (QUIET writes
+  still execute; they produce no reply bytes). SCAN collects
+  at most 100,000 keys (TOO_LARGE past that — narrow the
+  prefix); HGETALL over the negotiated frame cap is TOO_LARGE
+  without duping the hash. MEMBERS dupes only the page.
 - io_uring push delivery polls its inbox on a 2 ms timeout SQE
   while v2 connections exist (no eventfd poll SQE yet).
 - A BATCH counts as one frame against the epoll per-connection

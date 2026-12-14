@@ -70,6 +70,24 @@ pub const max_token_len = 256;
 /// 1..4096 bytes (docs/protocol.md). Keys/channels/members
 /// stay at max_token_len. The 8192-byte line cap bounds both.
 pub const max_value_len = 4096;
+/// Largest v1 array reply (MEMBERS/HGETALL/CHANNELS) the store
+/// will materialize into a connection buffer. A single command
+/// must not pin unbounded output behind a slow reader: the
+/// transport's read-pause threshold only binds between commands,
+/// so the reply itself needs a bound. Larger collections remain
+/// readable through protocol v2 paging (MEMBERS/SCAN) or, for
+/// hashes, a negotiated v2 frame cap.
+pub const max_array_reply_bytes: usize = 4 * 1024 * 1024;
+/// Largest REMSETB record applyBin emits for one DELSET. A member
+/// with more observed tags is tombstoned by several records, each
+/// well under the WAL/gossip payload caps, instead of one record
+/// that replay validation would reject once it grew past them.
+pub const max_remset_record_bytes: usize = 64 * 1024;
+/// SCAN collection bound: matching keys are duped and sorted, so
+/// an unbounded prefix scan is an allocation amplifier. Past this
+/// many matches the caller gets error.ReplyTooLarge and must
+/// narrow the prefix (cursor paging cannot resume past the cap).
+pub const max_scan_keys: usize = 100_000;
 
 pub const ReplicateFn = *const fn (ctx: *anyopaque, op_payload: []const u8) void;
 pub const PublishHookFn = *const fn (ctx: *anyopaque, channel: []const u8, msg: []const u8) usize;
@@ -1528,18 +1546,18 @@ pub const Store = struct {
             try chunk.append(allocator, ' ');
             const chunk_prefix_len = chunk.items.len;
             var chunk_tags: usize = 0;
+            // Already-tombstoned tags hashed once (per-add linear
+            // scan over removes was O(adds x removes)).
+            var dead_tags = std.StringHashMap(void).init(allocator);
+            defer dead_tags.deinit();
+            for (set_ptr.removesItems()) |*rem| {
+                if (rem.member.eql(member))
+                    try dead_tags.put(rem.tag.slice(), {});
+            }
             for (set_ptr.adds.items) |*pair| {
                 if (!pair.member.eql(member)) continue;
                 const tag = pair.tag.slice();
-                // Tombstone pair, unless already tombstoned.
-                var already = false;
-                for (set_ptr.removesItems()) |*rem| {
-                    if (rem.member.eql(member) and rem.tag.eql(tag)) {
-                        already = true;
-                        break;
-                    }
-                }
-                if (!already) {
+                if (!dead_tags.contains(tag)) {
                     var tomb = crdt.OrSet.Pair{
                         .member = try crdt.InlineStr.init(allocator, member),
                         .tag = undefined,
@@ -1549,7 +1567,11 @@ pub const Store = struct {
                     try tombstones.append(allocator, tomb);
                 }
                 if (chunk_tags > 0 and chunk.items.len + 1 + tag.len > 900) {
-                    try payloads.append(allocator, try allocator.dupe(u8, chunk.items));
+                    const owned_chunk = try allocator.dupe(u8, chunk.items);
+                    payloads.append(allocator, owned_chunk) catch |err| {
+                        allocator.free(owned_chunk);
+                        return err;
+                    };
                     chunk.shrinkRetainingCapacity(chunk_prefix_len);
                     chunk_tags = 0;
                 }
@@ -1557,8 +1579,13 @@ pub const Store = struct {
                 try chunk.appendSlice(allocator, tag);
                 chunk_tags += 1;
             }
-            if (chunk_tags > 0)
-                try payloads.append(allocator, try allocator.dupe(u8, chunk.items));
+            if (chunk_tags > 0) {
+                const owned_chunk = try allocator.dupe(u8, chunk.items);
+                payloads.append(allocator, owned_chunk) catch |err| {
+                    allocator.free(owned_chunk);
+                    return err;
+                };
+            }
             // Reserve removes capacity for the commit.
             if (tombstones.items.len > 0) {
                 if (set_ptr.removes == null) {
@@ -1569,10 +1596,21 @@ pub const Store = struct {
                 try set_ptr.removes.?.ensureUnusedCapacity(allocator, tombstones.items.len);
             }
             if (self.replicate_fn != null) {
-                for (payloads.items) |payload|
-                    try repl_payloads.append(allocator, try allocator.dupe(u8, payload));
+                for (payloads.items) |payload| {
+                    const owned = try allocator.dupe(u8, payload);
+                    repl_payloads.append(allocator, owned) catch |err| {
+                        allocator.free(owned);
+                        return err;
+                    };
+                }
             }
             if (self.wal) |w| {
+                // Chunked append: a failure mid-sequence leaves
+                // earlier tombstone chunks durable with the live
+                // member still present. That state is safe to
+                // retry (chunks are idempotent unions and the
+                // retry re-emits every tag), and strictly better
+                // than one oversize record replay would reject.
                 for (payloads.items) |payload|
                     try w.appendStripe(wal_mod.stripeForHash(hash), payload);
             }
@@ -1646,12 +1684,22 @@ pub const Store = struct {
         }.lt);
         // Count distinct live members first (header precedes
         // the items): dedupe adjacent, presence via contains.
+        // Validate v1 representability and the reply-size bound
+        // in the same pass, before appending anything: a binary
+        // member (protocol v2) or an unbounded array must fail
+        // the whole command, never emit a partial/corrupt reply.
         var live: usize = 0;
+        var reply_bytes: usize = 16;
         var prev: ?[]const u8 = null;
         for (members.items) |member| {
             if (prev != null and std.mem.eql(u8, prev.?, member)) continue;
             prev = member;
-            if (set_ptr.contains(member)) live += 1;
+            if (!set_ptr.contains(member)) continue;
+            if (!validToken(member)) return error.ValueRequiresHello2;
+            live += 1;
+            reply_bytes += member.len + 2;
+            if (reply_bytes > max_array_reply_bytes)
+                return error.ReplyTooLarge;
         }
         var num_buf: [24]u8 = undefined;
         num_buf[0] = '*';
@@ -1901,6 +1949,11 @@ pub const Store = struct {
         _ = self.expireIfDueLocked(shard, key, hash);
         if (shard.values.getPtrAdapted(key, PrehashedKey{ .hash_value = hash })) |v| {
             const value = v.slice();
+            // v1 framing contract: a binary/empty/oversize value
+            // (written via protocol v2) must never reach a v1
+            // line reply raw — it would corrupt framing for every
+            // following reply. Nothing is appended on this error.
+            if (!validValueToken(value)) return error.ValueRequiresHello2;
             // One capacity reservation for the whole reply, then
             // infallible appends (was append + appendSlice, each
             // with its own capacity check).
@@ -2300,6 +2353,15 @@ pub const Store = struct {
     };
 
     fn parseBinRecord(payload: []const u8) error{InvalidBinRecord}!BinRecord {
+        return parseBinRecordDepth(payload, 0);
+    }
+
+    /// Depth-bounded parser: an IDEMB inner record may not itself
+    /// be an IDEMB. The kind byte is checked BEFORE recursing —
+    /// a peer-crafted payload nesting IDEMB ~450k deep inside the
+    /// 32 MiB WAL cap must be rejected, not stack-overflow the
+    /// process through recursive descent.
+    fn parseBinRecordDepth(payload: []const u8, depth: u8) error{InvalidBinRecord}!BinRecord {
         var cur = BinCursor{ .data = payload };
         var rec = BinRecord{ .kind = try cur.int(u8) };
         switch (rec.kind) {
@@ -2399,8 +2461,9 @@ pub const Store = struct {
                 const inner_len = try cur.int(u32);
                 if (rec.reply_kind > 2 or inner_len == 0) return error.InvalidBinRecord;
                 rec.inner = try cur.take(inner_len);
-                const inner = try parseBinRecord(rec.inner);
-                if (inner.kind == 0x0b) return error.InvalidBinRecord;
+                if (depth != 0 or rec.inner.len == 0 or rec.inner[0] == 0x0b)
+                    return error.InvalidBinRecord;
+                const inner = try parseBinRecordDepth(rec.inner, depth + 1);
                 rec.key = inner.key;
             },
             else => return error.InvalidBinRecord,
@@ -2670,7 +2733,7 @@ pub const Store = struct {
         none,
         set_value: PreparedValuePut,
         counter_replace: struct { slot: PreparedSlot(crdt.PNCounter), counter: crdt.PNCounter },
-        incr_entry: struct { entry: *i64, value: i64 },
+        incr_entry: struct { entry: *i64, value: i64, created_counter: bool = false },
         addset: PreparedSetAdd,
         delset: struct {
             member: []const u8,
@@ -2699,8 +2762,26 @@ pub const Store = struct {
         const hash = keyHash(key);
         const shard = &self.shards[self.ownerIndexHash(hash)];
 
-        var repl_payload: ?[]u8 = null;
-        defer if (repl_payload) |p| allocator.free(p);
+        // Replication payloads are materialized BEFORE the WAL
+        // append (see below): allocating them after it could fail
+        // with the record already durable but the mutation never
+        // committed in memory — replay would then diverge from
+        // live state. DELSET may need several chunk payloads.
+        var repl_payloads: std.ArrayList([]u8) = .empty;
+        defer {
+            for (repl_payloads.items) |payload| allocator.free(payload);
+            repl_payloads.deinit(allocator);
+        }
+        // Extra WAL records preceding the main record (DELSET
+        // tombstone chunks); the main record is last so an
+        // idempotency wrapper on it only becomes durable once
+        // every chunk is — a retry after a crash mid-chunks
+        // re-executes and completes the removal.
+        var extra_records: std.ArrayList([]u8) = .empty;
+        defer {
+            for (extra_records.items) |record| allocator.free(record);
+            extra_records.deinit(allocator);
+        }
         var lsm_action: enum { none, put, delete } = .none;
         var result = BinResult{};
 
@@ -2768,7 +2849,7 @@ pub const Store = struct {
             defer record.deinit(allocator);
             var commit: BinCommit = .none;
             var committed = false;
-            defer if (!committed) discardBinCommit(self, shard, &commit);
+            defer if (!committed) discardBinCommit(self, shard, key, hash, &commit);
             var expiry_action: enum { leave, clear, set } = .leave;
             var expiry_deadline: i64 = 0;
             var expiry_slot: ?PreparedSlot(i64) = null;
@@ -2828,8 +2909,14 @@ pub const Store = struct {
                     const node_value: i64 = @intCast(new_entry_wide);
 
                     // Single probe: reuse `existing` (see incrShard).
+                    // A counter created here is rolled back by
+                    // discardBinCommit if the WAL append fails:
+                    // otherwise a failed INCRBY would leave a
+                    // live $0 key with no WAL record behind it.
+                    var created_counter = false;
                     const counter: *crdt.PNCounter = if (existing) |c| c else blk: {
                         var slot = try prepareSlotHash(crdt.PNCounter, &shard.counters, allocator, key, hash);
+                        created_counter = slot.existing == null;
                         break :blk slot.commit(crdt.PNCounter.init());
                     };
                     const half: *crdt.GCounter = if (negative) blk: {
@@ -2866,7 +2953,7 @@ pub const Store = struct {
                     }
                     const abs_pos = if (negative) counter.pos.getEntry(self.node_id) else node_value;
                     const abs_neg = if (negative) node_value else if (counter.neg) |neg| neg.getEntry(self.node_id) else 0;
-                    commit = .{ .incr_entry = .{ .entry = entry_ptr.?, .value = node_value } };
+                    commit = .{ .incr_entry = .{ .entry = entry_ptr.?, .value = node_value, .created_counter = created_counter } };
                     try record.ensure(allocator, 20 + key.len + self.node_id.len);
                     record.appendByteUnchecked(0x03);
                     record.appendIntUnchecked(u16, @intCast(key.len));
@@ -2880,7 +2967,13 @@ pub const Store = struct {
                 .setctr => |o| {
                     if (o.value == std.math.minInt(i64)) return error.Overflow;
                     var fresh = crdt.PNCounter.init();
-                    errdefer fresh.deinit(allocator);
+                    // Ownership moves into `commit` below, whose
+                    // discard path deinits the counter. An armed
+                    // errdefer here would deinit the same counter
+                    // a second time on a later WAL failure
+                    // (double-free), so it disarms on the move.
+                    var fresh_moved = false;
+                    errdefer if (!fresh_moved) fresh.deinit(allocator);
                     if (o.value >= 0) {
                         try fresh.pos.setEntry(allocator, self.node_id, o.value);
                     } else {
@@ -2891,6 +2984,7 @@ pub const Store = struct {
                     }
                     const slot = try prepareSlotHash(crdt.PNCounter, &shard.counters, allocator, key, hash);
                     commit = .{ .counter_replace = .{ .slot = slot, .counter = fresh } };
+                    fresh_moved = true;
                     try record.ensure(allocator, 12 + key.len + self.node_id.len);
                     record.appendByteUnchecked(0x04);
                     record.appendIntUnchecked(u16, @intCast(key.len));
@@ -2947,26 +3041,33 @@ pub const Store = struct {
                     } else {
                         const s = set_ptr.?;
                         var tombstones: std.ArrayList(crdt.OrSet.Pair) = .empty;
-                        errdefer {
+                        // Disarms once ownership moves into
+                        // `commit` (its discard path frees the
+                        // pairs); an armed errdefer would
+                        // double-free on a later WAL failure.
+                        var tombstones_moved = false;
+                        errdefer if (!tombstones_moved) {
                             for (tombstones.items) |*pair| {
                                 pair.member.deinit(allocator);
                                 pair.tag.deinit(allocator);
                             }
                             tombstones.deinit(allocator);
-                        }
+                        };
                         var tags: std.ArrayList([]const u8) = .empty;
                         defer tags.deinit(allocator);
+                        // Already-tombstoned tags for this member,
+                        // hashed once: the per-add linear scan over
+                        // removes made DELSET O(adds x removes).
+                        var dead_tags = std.StringHashMap(void).init(allocator);
+                        defer dead_tags.deinit();
+                        for (s.removesItems()) |*rem| {
+                            if (rem.member.eql(o.member))
+                                try dead_tags.put(rem.tag.slice(), {});
+                        }
                         for (s.adds.items) |*pair| {
                             if (!pair.member.eql(o.member)) continue;
                             try tags.append(allocator, pair.tag.slice());
-                            var already = false;
-                            for (s.removesItems()) |*rem| {
-                                if (rem.member.eql(o.member) and rem.tag.eql(pair.tag.slice())) {
-                                    already = true;
-                                    break;
-                                }
-                            }
-                            if (!already) {
+                            if (!dead_tags.contains(pair.tag.slice())) {
                                 var tomb = crdt.OrSet.Pair{
                                     .member = try crdt.InlineStr.init(allocator, o.member),
                                     .tag = undefined,
@@ -2984,17 +3085,71 @@ pub const Store = struct {
                             }
                             try s.removes.?.ensureUnusedCapacity(allocator, tombstones.items.len);
                         }
-                        try record.append(allocator, 0x06);
-                        try binAppendInt(&record, allocator, u16, @intCast(key.len));
-                        try binAppendInt(&record, allocator, u16, @intCast(o.member.len));
-                        try binAppendInt(&record, allocator, u32, @intCast(tags.items.len));
-                        try record.appendSlice(allocator, key);
-                        try record.appendSlice(allocator, o.member);
-                        for (tags.items) |tag| {
-                            try binAppendInt(&record, allocator, u16, @intCast(tag.len));
-                            try record.appendSlice(allocator, tag);
+                        // Chunk the tombstone list into records
+                        // of at most max_remset_record_bytes: one
+                        // unbounded REMSETB would eventually cross
+                        // the WAL payload cap and the parse cap on
+                        // tag_count, making the removal durable
+                        // nowhere and replicable nowhere. Earlier
+                        // chunks ride extra_records; the last chunk
+                        // is the main record (idempotency wrapper
+                        // included), so dedup only persists once
+                        // the whole removal is durable.
+                        const header_len = 9 + key.len + o.member.len;
+                        var chunk_start: usize = 0;
+                        while (chunk_start < tags.items.len) {
+                            var chunk_end = chunk_start;
+                            var chunk_bytes = header_len;
+                            while (chunk_end < tags.items.len) {
+                                const tag_bytes = 2 + tags.items[chunk_end].len;
+                                if (chunk_end > chunk_start and
+                                    chunk_bytes + tag_bytes > max_remset_record_bytes) break;
+                                chunk_bytes += tag_bytes;
+                                chunk_end += 1;
+                            }
+                            const is_last = chunk_end == tags.items.len;
+                            if (is_last) {
+                                try record.ensure(allocator, chunk_bytes);
+                                record.appendByteUnchecked(0x06);
+                                record.appendIntUnchecked(u16, @intCast(key.len));
+                                record.appendIntUnchecked(u16, @intCast(o.member.len));
+                                record.appendIntUnchecked(u32, @intCast(chunk_end - chunk_start));
+                                record.appendSliceUnchecked(key);
+                                record.appendSliceUnchecked(o.member);
+                                for (tags.items[chunk_start..chunk_end]) |tag| {
+                                    record.appendIntUnchecked(u16, @intCast(tag.len));
+                                    record.appendSliceUnchecked(tag);
+                                }
+                            } else if (!record.disabled) {
+                                const chunk = try allocator.alloc(u8, chunk_bytes);
+                                var pos: usize = 0;
+                                chunk[pos] = 0x06;
+                                pos += 1;
+                                std.mem.writeInt(u16, chunk[pos..][0..2], @intCast(key.len), .little);
+                                pos += 2;
+                                std.mem.writeInt(u16, chunk[pos..][0..2], @intCast(o.member.len), .little);
+                                pos += 2;
+                                std.mem.writeInt(u32, chunk[pos..][0..4], @intCast(chunk_end - chunk_start), .little);
+                                pos += 4;
+                                @memcpy(chunk[pos..][0..key.len], key);
+                                pos += key.len;
+                                @memcpy(chunk[pos..][0..o.member.len], o.member);
+                                pos += o.member.len;
+                                for (tags.items[chunk_start..chunk_end]) |tag| {
+                                    std.mem.writeInt(u16, chunk[pos..][0..2], @intCast(tag.len), .little);
+                                    pos += 2;
+                                    @memcpy(chunk[pos..][0..tag.len], tag);
+                                    pos += tag.len;
+                                }
+                                extra_records.append(allocator, chunk) catch |err| {
+                                    allocator.free(chunk);
+                                    return err;
+                                };
+                            }
+                            chunk_start = chunk_end;
                         }
                         commit = .{ .delset = .{ .member = o.member, .tombstones = tombstones } };
+                        tombstones_moved = true;
                         result = .{ .kind = .int, .int = 1 };
                     }
                 },
@@ -3016,6 +3171,7 @@ pub const Store = struct {
                 },
                 .hset => |o| {
                     commit = .{ .hash_set = try self.prepareHashSetLocked(shard, key, hash, o.field, o.value) };
+                    const is_new = commit.hash_set.field_owned != null;
                     try record.ensure(allocator, 15 + key.len + o.field.len + o.value.len);
                     record.appendByteUnchecked(0x08);
                     record.appendIntUnchecked(u16, @intCast(key.len));
@@ -3024,7 +3180,11 @@ pub const Store = struct {
                     record.appendSliceUnchecked(key);
                     record.appendSliceUnchecked(o.field);
                     record.appendSliceUnchecked(o.value);
-                    result = .{ .kind = .ok };
+                    // kind stays .ok (v2 HSET reply); int carries
+                    // is-new, decided under the shard lock here so
+                    // v1/VM callers never race a separate HGET
+                    // existence check against a concurrent HSET.
+                    result = .{ .kind = .ok, .int = if (is_new) 1 else 0 };
                 },
                 .hdel => |o| {
                     const removed = blk: {
@@ -3067,16 +3227,18 @@ pub const Store = struct {
                 },
             }
 
-            // One WAL record: the mutation, wrapped with its dedup
-            // record when idempotent. No-op mutations skip the WAL
-            // unless a dedup record must persist.
+            // WAL records: extra DELSET chunks first, then the
+            // main record (wrapped with its dedup record when
+            // idempotent). No-op mutations skip the WAL unless a
+            // dedup record must persist. Every replication payload
+            // is materialized before the first WAL append: an
+            // allocation failure after the append would leave a
+            // durable record whose mutation never committed in
+            // memory, and replay would diverge from live state.
             if (!skip_wal or idem != null) {
-                // The WAL takes the record as parts (no contiguous
-                // payload copy); a heap payload is materialized
-                // only when a replicator actually consumes it.
+                var prefix: SmallBuf = .{};
+                defer prefix.deinit(allocator);
                 if (idem) |req| {
-                    var prefix: SmallBuf = .{};
-                    defer prefix.deinit(allocator);
                     try prefix.append(allocator, 0x0b);
                     try binAppendInt(&prefix, allocator, u16, @intCast(req.principal.len));
                     try prefix.appendSlice(allocator, req.principal);
@@ -3091,14 +3253,31 @@ pub const Store = struct {
                     try binAppendInt(&prefix, allocator, i64, result.int);
                     try binAppendInt(&prefix, allocator, i64, req.expires_ms);
                     try binAppendInt(&prefix, allocator, u32, @intCast(record.items().len));
-                    if (self.wal) |w| try w.appendBinaryPartsStripe(wal_mod.stripeForHash(hash), &.{ prefix.items(), record.items() });
-                    if (self.replicate_fn != null) {
-                        repl_payload = try std.mem.concat(allocator, u8, &.{ prefix.items(), record.items() });
+                }
+                if (self.replicate_fn != null) {
+                    for (extra_records.items) |extra| {
+                        const payload = try allocator.dupe(u8, extra);
+                        repl_payloads.append(allocator, payload) catch |err| {
+                            allocator.free(payload);
+                            return err;
+                        };
                     }
-                } else {
-                    if (self.wal) |w| try w.appendBinaryStripe(wal_mod.stripeForHash(hash), record.items());
-                    if (self.replicate_fn != null) {
-                        repl_payload = try allocator.dupe(u8, record.items());
+                    const payload = if (idem != null)
+                        try std.mem.concat(allocator, u8, &.{ prefix.items(), record.items() })
+                    else
+                        try allocator.dupe(u8, record.items());
+                    repl_payloads.append(allocator, payload) catch |err| {
+                        allocator.free(payload);
+                        return err;
+                    };
+                }
+                if (self.wal) |w| {
+                    for (extra_records.items) |extra|
+                        try w.appendBinaryStripe(wal_mod.stripeForHash(hash), extra);
+                    if (idem != null) {
+                        try w.appendBinaryPartsStripe(wal_mod.stripeForHash(hash), &.{ prefix.items(), record.items() });
+                    } else {
+                        try w.appendBinaryStripe(wal_mod.stripeForHash(hash), record.items());
                     }
                 }
             }
@@ -3134,8 +3313,8 @@ pub const Store = struct {
             .put => self.lsmPut(key, op.set.value),
             .delete => self.lsmDelete(key),
         }
-        if (repl_payload) |payload| {
-            if (self.replicate_fn != null) self.replicate(payload);
+        if (self.replicate_fn != null) {
+            for (repl_payloads.items) |payload| self.replicate(payload);
         }
         return result;
     }
@@ -3231,10 +3410,15 @@ pub const Store = struct {
         }
     }
 
-    fn discardBinCommit(self: *Store, shard: *Shard, commit: *BinCommit) void {
+    fn discardBinCommit(self: *Store, shard: *Shard, key: []const u8, hash: u64, commit: *BinCommit) void {
         const allocator = self.allocator;
         switch (commit.*) {
-            .none, .incr_entry, .purge, .hdel => {},
+            .none, .purge, .hdel => {},
+            .incr_entry => |c| {
+                // Roll back a counter this op created before the
+                // WAL append failed (see incrby arm).
+                if (c.created_counter) self.removeCounterLocked(shard, key, hash);
+            },
             .set_value => |*prepared| prepared.discard(allocator, shard),
             .counter_replace => |*c| {
                 c.slot.discard(&shard.counters, allocator);
@@ -3371,6 +3555,67 @@ pub const Store = struct {
         return out.toOwnedSlice(allocator);
     }
 
+    pub const MembersPage = struct {
+        /// Duped members in [cursor, cursor+count) of the sorted
+        /// distinct live set. Caller frees each item and the slice
+        /// with the same allocator passed to membersPage.
+        items: [][]u8,
+        /// Total distinct live members (for next-cursor math).
+        total: usize,
+    };
+
+    /// One sorted page of distinct live members. Only the page
+    /// is duped: the previous membersList duped every member of
+    /// an arbitrarily large set to serve a count<=10000 page,
+    /// so one MEMBERS frame could allocate the whole set.
+    /// Sorting still walks borrowed member slices under the
+    /// shard lock (pointer array only, no byte copies).
+    pub fn membersPage(
+        self: *Store,
+        key: []const u8,
+        cursor: u64,
+        count: usize,
+        allocator: std.mem.Allocator,
+    ) !MembersPage {
+        const shard = self.shardFor(key);
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
+        const hash = keyHash(key);
+        _ = self.expireIfDueLocked(shard, key, hash);
+        const set_ptr = shard.sets.getPtrAdapted(key, PrehashedKey{ .hash_value = hash }) orelse
+            return .{ .items = try allocator.alloc([]u8, 0), .total = 0 };
+        var members: std.ArrayList([]const u8) = .empty;
+        defer members.deinit(allocator);
+        try members.ensureTotalCapacity(allocator, set_ptr.adds.items.len);
+        for (set_ptr.adds.items) |*pair| members.appendAssumeCapacity(pair.member.slice());
+        std.mem.sort([]const u8, members.items, {}, struct {
+            fn lt(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lt);
+        var out: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (out.items) |m| allocator.free(m);
+            out.deinit(allocator);
+        }
+        var total: usize = 0;
+        var prev: ?[]const u8 = null;
+        for (members.items) |member| {
+            if (prev != null and std.mem.eql(u8, prev.?, member)) continue;
+            prev = member;
+            if (!set_ptr.contains(member)) continue;
+            if (total >= cursor and out.items.len < count) {
+                const owned = try allocator.dupe(u8, member);
+                out.append(allocator, owned) catch |err| {
+                    allocator.free(owned);
+                    return err;
+                };
+            }
+            total += 1;
+        }
+        return .{ .items = try out.toOwnedSlice(allocator), .total = total };
+    }
+
     pub const HashPair = struct { field: []u8, value: []u8 };
 
     pub fn hget(self: *Store, key: []const u8, field: []const u8, allocator: std.mem.Allocator) !?[]u8 {
@@ -3411,8 +3656,18 @@ pub const Store = struct {
         return @intCast(hash_ptr.map.count());
     }
 
-    /// All field/value pairs, duped, order unspecified.
+    /// All field/value pairs, duped, order unspecified. Caller
+    /// frees each field/value and the slice with `allocator`.
     pub fn hgetall(self: *Store, key: []const u8, allocator: std.mem.Allocator) ![]HashPair {
+        return self.hgetallCapped(key, allocator, std.math.maxInt(usize));
+    }
+
+    /// hgetall with a byte budget over field+value bytes (plus
+    /// per-pair framing allowance): error.ReplyTooLarge before
+    /// duping past the budget, so a huge hash cannot make one
+    /// HGETALL allocate its whole contents only for the caller
+    /// to reject the reply as over its frame cap afterwards.
+    pub fn hgetallCapped(self: *Store, key: []const u8, allocator: std.mem.Allocator, max_bytes: usize) ![]HashPair {
         const shard = self.shardFor(key);
         shard.mutex.lock();
         defer shard.mutex.unlock();
@@ -3429,11 +3684,20 @@ pub const Store = struct {
         if (shard.hashes.count() > 0) {
             if (shard.hashes.getPtrAdapted(key, PrehashedKey{ .hash_value = hash })) |hash_ptr| {
                 var it = hash_ptr.map.iterator();
+                var bytes: usize = 0;
                 while (it.next()) |e| {
+                    bytes += e.key_ptr.*.len + e.value_ptr.*.len + 16;
+                    if (bytes > max_bytes) return error.ReplyTooLarge;
                     const field = try allocator.dupe(u8, e.key_ptr.*);
-                    errdefer allocator.free(field);
-                    const value = try allocator.dupe(u8, e.value_ptr.*);
-                    try out.append(allocator, .{ .field = field, .value = value });
+                    const value = allocator.dupe(u8, e.value_ptr.*) catch |err| {
+                        allocator.free(field);
+                        return err;
+                    };
+                    out.append(allocator, .{ .field = field, .value = value }) catch |err| {
+                        allocator.free(field);
+                        allocator.free(value);
+                        return err;
+                    };
                 }
             }
         }
@@ -3444,19 +3708,21 @@ pub const Store = struct {
     // Same namespace/WAL/replication as the v2 binary ops: every
     // mutation goes through applyBin (OPB records).
 
+    /// HSET returning true iff the field is new. The existence
+    /// decision is made inside applyBin under the shard lock;
+    /// a separate HGET check here raced concurrent HSET/HDEL
+    /// (two callers could both report new, or HDEL could delete
+    /// a value written after its check).
     pub fn hset(self: *Store, key: []const u8, field: []const u8, value: []const u8) !bool {
-        const existing = try self.hget(key, field, self.allocator);
-        if (existing) |v| self.allocator.free(v);
-        _ = try self.applyBin(.{ .hset = .{ .key = key, .field = field, .value = value } }, null);
-        return existing == null;
+        const result = try self.applyBin(.{ .hset = .{ .key = key, .field = field, .value = value } }, null);
+        return result.int != 0;
     }
 
+    /// HDEL returning true iff the field existed and was removed
+    /// by this call (atomic under the shard lock, as hset).
     pub fn hdel(self: *Store, key: []const u8, field: []const u8) !bool {
-        const existing = try self.hget(key, field, self.allocator);
-        if (existing) |v| self.allocator.free(v);
-        if (existing == null) return false;
-        _ = try self.applyBin(.{ .hdel = .{ .key = key, .field = field } }, null);
-        return true;
+        const result = try self.applyBin(.{ .hdel = .{ .key = key, .field = field } }, null);
+        return result.int != 0;
     }
 
     pub fn hincrby(self: *Store, key: []const u8, field: []const u8, delta: i64) !i64 {
@@ -3491,7 +3757,10 @@ pub const Store = struct {
     /// fields sorted bytewise. binary=false validates every
     /// value before appending anything.
     pub fn hgetAllInto(self: *Store, key: []const u8, binary: bool, out: *std.ArrayList(u8)) !void {
-        const pairs = try self.hgetall(key, self.allocator);
+        // Bounded materialization (max_array_reply_bytes): a
+        // huge hash fails with error.ReplyTooLarge instead of
+        // pinning an unbounded reply behind a slow v1 reader.
+        const pairs = try self.hgetallCapped(key, self.allocator, max_array_reply_bytes);
         defer {
             for (pairs) |pair| {
                 self.allocator.free(pair.field);
@@ -3528,19 +3797,35 @@ pub const Store = struct {
     /// CHANNELS reply appended to `out`: `*n\n$chan\n...`
     /// (local + peers' announced channels, sorted).
     pub fn channelsInto(self: *Store, pattern: ?[]const u8, binary: bool, out: *std.ArrayList(u8)) !void {
-        _ = binary;
         var chans: std.ArrayList([]u8) = .empty;
         defer {
             for (chans.items) |ch| self.allocator.free(ch);
             chans.deinit(self.allocator);
         }
         try self.broker.channelsInto(self.allocator, pattern, sys.wallMilliNow(), &chans);
+        // v1 framing: a channel name the line format cannot carry
+        // (announced by a peer, or binary) is omitted rather than
+        // emitted raw; the reply is also byte-bounded like the
+        // other v1 arrays. Two passes with the same predicate
+        // instead of in-place
+        // compaction: compacting would duplicate pointers in the
+        // tail and the deferred free would double-free them.
+        var kept: usize = 0;
+        var reply_bytes: usize = 16;
+        for (chans.items) |ch| {
+            if (!binary and !validToken(ch)) continue;
+            reply_bytes += ch.len + 2;
+            if (reply_bytes > max_array_reply_bytes)
+                return error.ReplyTooLarge;
+            kept += 1;
+        }
         var buf: [32]u8 = undefined;
         buf[0] = '*';
-        const num = wal_mod.Wal.formatI64(buf[1..], @intCast(chans.items.len));
+        const num = wal_mod.Wal.formatI64(buf[1..], @intCast(kept));
         try out.appendSlice(self.allocator, buf[0 .. 1 + num.len]);
         try out.append(self.allocator, '\n');
         for (chans.items) |ch| {
+            if (!binary and !validToken(ch)) continue;
             try out.append(self.allocator, '$');
             try out.appendSlice(self.allocator, ch);
             try out.append(self.allocator, '\n');
@@ -3548,7 +3833,10 @@ pub const Store = struct {
     }
 
     /// Keys with `prefix` across every namespace, deduped, sorted,
-    /// duped. ADMIN SCAN path: O(store) collection, caller pages.
+    /// duped. Caller frees each key and the slice with
+    /// `allocator`. ADMIN SCAN path: O(store) collection, caller
+    /// pages; error.ReplyTooLarge past max_scan_keys matches so
+    /// one scan cannot allocate the whole keyspace.
     pub fn scanKeys(self: *Store, prefix: []const u8, allocator: std.mem.Allocator) ![][]u8 {
         var seen = std.StringHashMap(void).init(allocator);
         defer {
@@ -3574,7 +3862,13 @@ pub const Store = struct {
                         if (deadline <= now_ms) return;
                     }
                     if (seen_map.contains(key)) return;
-                    try seen_map.put(try alloc.dupe(u8, key), {});
+                    if (seen_map.count() >= max_scan_keys)
+                        return error.ReplyTooLarge;
+                    const owned = try alloc.dupe(u8, key);
+                    seen_map.put(owned, {}) catch |err| {
+                        alloc.free(owned);
+                        return err;
+                    };
                 }
             }.call;
             var vit = shard.values.keyIterator();
@@ -4044,6 +4338,8 @@ pub const Store = struct {
         const err_key = "-ERR key must be printable ASCII, 1-256 bytes\n";
         const err_value = "-ERR value must be printable ASCII, 1-4096 bytes\n";
         const err_int = "-ERR value is not an integer or out of range\n";
+        const err_hello2 = "-ERR value requires HELLO 2\n";
+        const err_too_large = "-ERR reply too large\n";
 
         switch (parsed.kind) {
             .set => {
@@ -4064,7 +4360,13 @@ pub const Store = struct {
                     out.appendSliceAssumeCapacity(err_key);
                     return .replied;
                 }
-                try self.getIntoShard(shard.?, args[0], parsed.key_hash, out);
+                self.getIntoShard(shard.?, args[0], parsed.key_hash, out) catch |err| {
+                    if (err == error.ValueRequiresHello2) {
+                        out.appendSliceAssumeCapacity(err_hello2);
+                        return .replied;
+                    }
+                    return err;
+                };
                 try out.append(allocator, '\n');
                 return .replied;
             },
@@ -4164,7 +4466,11 @@ pub const Store = struct {
                     out.appendSliceAssumeCapacity(err_key);
                     return .replied;
                 }
-                try self.membersIntoShard(shard.?, args[0], parsed.key_hash, out);
+                self.membersIntoShard(shard.?, args[0], parsed.key_hash, out) catch |err| switch (err) {
+                    error.ValueRequiresHello2 => out.appendSliceAssumeCapacity(err_hello2),
+                    error.ReplyTooLarge => out.appendSliceAssumeCapacity(err_too_large),
+                    else => return err,
+                };
                 return .replied;
             },
             .expire => {
@@ -4236,14 +4542,8 @@ pub const Store = struct {
                     out.appendSliceAssumeCapacity(err_value);
                     return .replied;
                 }
-                const existing = try self.hget(args[0], args[1], allocator);
-                if (existing) |v| allocator.free(v);
-                _ = try self.applyBin(.{ .hset = .{
-                    .key = args[0],
-                    .field = args[1],
-                    .value = args[2],
-                } }, null);
-                out.appendSliceAssumeCapacity(if (existing == null) ":1\n" else ":0\n");
+                const is_new = try self.hset(args[0], args[1], args[2]);
+                out.appendSliceAssumeCapacity(if (is_new) ":1\n" else ":0\n");
                 return .replied;
             },
             .hget => {
@@ -4251,15 +4551,14 @@ pub const Store = struct {
                     out.appendSliceAssumeCapacity(err_key);
                     return .replied;
                 }
-                const value = try self.hget(args[0], args[1], allocator);
-                if (value) |v| {
-                    defer allocator.free(v);
-                    try out.append(allocator, '$');
-                    try out.appendSlice(allocator, v);
-                    try out.append(allocator, '\n');
-                } else {
-                    out.appendSliceAssumeCapacity("$-1\n");
-                }
+                self.hgetInto(args[0], args[1], false, out) catch |err| {
+                    if (err == error.ValueRequiresHello2) {
+                        out.appendSliceAssumeCapacity(err_hello2);
+                        return .replied;
+                    }
+                    return err;
+                };
+                try out.append(allocator, '\n');
                 return .replied;
             },
             .hdel => {
@@ -4267,15 +4566,8 @@ pub const Store = struct {
                     out.appendSliceAssumeCapacity(err_key);
                     return .replied;
                 }
-                const existing = try self.hget(args[0], args[1], allocator);
-                if (existing) |v| allocator.free(v);
-                if (existing != null) {
-                    _ = try self.applyBin(.{ .hdel = .{
-                        .key = args[0],
-                        .field = args[1],
-                    } }, null);
-                }
-                out.appendSliceAssumeCapacity(if (existing != null) ":1\n" else ":0\n");
+                const removed = try self.hdel(args[0], args[1]);
+                out.appendSliceAssumeCapacity(if (removed) ":1\n" else ":0\n");
                 return .replied;
             },
             .hlen => {
@@ -4295,32 +4587,11 @@ pub const Store = struct {
                     out.appendSliceAssumeCapacity(err_key);
                     return .replied;
                 }
-                const pairs = try self.hgetall(args[0], allocator);
-                defer {
-                    for (pairs) |pair| {
-                        allocator.free(pair.field);
-                        allocator.free(pair.value);
-                    }
-                    allocator.free(pairs);
-                }
-                std.mem.sort(HashPair, pairs, {}, struct {
-                    fn lt(_: void, a: HashPair, b: HashPair) bool {
-                        return std.mem.lessThan(u8, a.field, b.field);
-                    }
-                }.lt);
-                var buf: [32]u8 = undefined;
-                buf[0] = '*';
-                const num = wal_mod.Wal.formatI64(buf[1..], @intCast(pairs.len * 2));
-                try out.appendSlice(allocator, buf[0 .. 1 + num.len]);
-                try out.append(allocator, '\n');
-                for (pairs) |pair| {
-                    try out.append(allocator, '$');
-                    try out.appendSlice(allocator, pair.field);
-                    try out.append(allocator, '\n');
-                    try out.append(allocator, '$');
-                    try out.appendSlice(allocator, pair.value);
-                    try out.append(allocator, '\n');
-                }
+                self.hgetAllInto(args[0], false, out) catch |err| switch (err) {
+                    error.ValueRequiresHello2 => out.appendSliceAssumeCapacity(err_hello2),
+                    error.ReplyTooLarge => out.appendSliceAssumeCapacity(err_too_large),
+                    else => return err,
+                };
                 return .replied;
             },
             .hincrby => {
@@ -4356,28 +4627,13 @@ pub const Store = struct {
             },
             .channels => {
                 // Local exact channels plus peers' unexpired
-                // announced channels (gossip SUBS), sorted.
-                var names: std.ArrayList([]u8) = .empty;
-                defer {
-                    for (names.items) |name| allocator.free(name);
-                    names.deinit(allocator);
-                }
-                try self.broker.channelsInto(
-                    allocator,
-                    if (args.len == 1) args[0] else null,
-                    sys.wallMilliNow(),
-                    &names,
-                );
-                var buf: [32]u8 = undefined;
-                buf[0] = '*';
-                const num = wal_mod.Wal.formatI64(buf[1..], @intCast(names.items.len));
-                try out.appendSlice(allocator, buf[0 .. 1 + num.len]);
-                try out.append(allocator, '\n');
-                for (names.items) |name| {
-                    try out.append(allocator, '$');
-                    try out.appendSlice(allocator, name);
-                    try out.append(allocator, '\n');
-                }
+                // announced channels (gossip SUBS), sorted;
+                // channelsInto omits names v1 cannot frame and
+                // bounds the reply size.
+                self.channelsInto(if (args.len == 1) args[0] else null, false, out) catch |err| switch (err) {
+                    error.ReplyTooLarge => out.appendSliceAssumeCapacity(err_too_large),
+                    else => return err,
+                };
                 return .replied;
             },
             .psubscribe, .unsubscribe, .punsubscribe => {
@@ -5194,4 +5450,150 @@ test "kv: wire spec errors and limits" {
     try testing.expect(!Store.validNodeId("bad,node"));
     try testing.expect(!Store.validNodeId("bad;node"));
     try testing.expect(!Store.validNodeId("bad\nnode"));
+}
+
+test "kv: v1 reads reject binary values instead of breaking framing" {
+    const alloc = testing.allocator;
+    var store = Store.init(alloc, "node-a", null, null);
+    defer store.deinit();
+    const check = struct {
+        fn call(s: *Store, line: []const u8, expected: []const u8) !void {
+            const r = try s.execute(line, testing.allocator);
+            defer testing.allocator.free(r);
+            try testing.expectEqualStrings(expected, r);
+        }
+    }.call;
+    // Binary, empty, and >4096-byte values written via v2 (applyBin)
+    // must fail v1 GET whole, never emit raw bytes into the line.
+    _ = try store.applyBin(.{ .set = .{ .key = "bin", .value = "a\x00b\nc" } }, null);
+    try check(&store, "GET bin", "-ERR value requires HELLO 2");
+    _ = try store.applyBin(.{ .set = .{ .key = "empty", .value = "" } }, null);
+    try check(&store, "GET empty", "-ERR value requires HELLO 2");
+    const big = try alloc.alloc(u8, 5000);
+    defer alloc.free(big);
+    @memset(big, 'v');
+    _ = try store.applyBin(.{ .set = .{ .key = "big", .value = big } }, null);
+    try check(&store, "GET big", "-ERR value requires HELLO 2");
+    // The binary value itself is untouched.
+    const got = (try store.get("bin", alloc)).?;
+    defer alloc.free(got);
+    try testing.expectEqualStrings("a\x00b\nc", got);
+    // Hash: binary value fails HGET and HGETALL whole (no partial).
+    _ = try store.applyBin(.{ .hset = .{ .key = "h", .field = "f", .value = "x\ny" } }, null);
+    try check(&store, "HGET h f", "-ERR value requires HELLO 2");
+    try check(&store, "HGETALL h", "-ERR value requires HELLO 2");
+    // Set: binary member fails MEMBERS whole.
+    _ = try store.applyBin(.{ .addset = .{ .key = "s", .member = "m\x01" } }, null);
+    try check(&store, "MEMBERS s", "-ERR value requires HELLO 2");
+    // Plain values still read normally on v1.
+    try check(&store, "SET plain ok", "+OK");
+    try check(&store, "GET plain", "$ok");
+}
+
+test "kv: hset/hdel report atomically, membersPage and hgetallCapped bound work" {
+    const alloc = testing.allocator;
+    var store = Store.init(alloc, "node-a", null, null);
+    defer store.deinit();
+    try testing.expect(try store.hset("h", "f", "v1"));
+    try testing.expect(!try store.hset("h", "f", "v2"));
+    try testing.expect(try store.hdel("h", "f"));
+    try testing.expect(!try store.hdel("h", "f"));
+    // membersPage: sorted page + total, cursor past end is empty.
+    for ([_][]const u8{ "c", "a", "b", "d" }) |m| {
+        _ = try store.applyBin(.{ .addset = .{ .key = "s", .member = m } }, null);
+    }
+    const page = try store.membersPage("s", 1, 2, alloc);
+    defer {
+        for (page.items) |item| alloc.free(item);
+        alloc.free(page.items);
+    }
+    try testing.expectEqual(@as(usize, 4), page.total);
+    try testing.expectEqual(@as(usize, 2), page.items.len);
+    try testing.expectEqualStrings("b", page.items[0]);
+    try testing.expectEqualStrings("c", page.items[1]);
+    const past = try store.membersPage("s", 99, 2, alloc);
+    defer alloc.free(past.items);
+    try testing.expectEqual(@as(usize, 4), past.total);
+    try testing.expectEqual(@as(usize, 0), past.items.len);
+    // hgetallCapped: over budget is ReplyTooLarge, no partial dupes.
+    _ = try store.hset("h2", "field", "value");
+    try testing.expectError(error.ReplyTooLarge, store.hgetallCapped("h2", alloc, 4));
+    const pairs = try store.hgetallCapped("h2", alloc, 1024);
+    defer {
+        for (pairs) |pair| {
+            alloc.free(pair.field);
+            alloc.free(pair.value);
+        }
+        alloc.free(pairs);
+    }
+    try testing.expectEqual(@as(usize, 1), pairs.len);
+}
+
+test "kv: nested IDEMB payload is rejected without recursion" {
+    const alloc = testing.allocator;
+    // One valid IDEMB (NOPB inner) built by hand.
+    const wrap = struct {
+        fn call(a: std.mem.Allocator, inner: []const u8) ![]u8 {
+            var list: std.ArrayList(u8) = .empty;
+            errdefer list.deinit(a);
+            try list.append(a, 0x0b);
+            try Store.binAppendInt(&list, a, u16, 1);
+            try list.appendSlice(a, "p");
+            try list.appendSlice(a, &@as([16]u8, @splat(1)));
+            try list.appendSlice(a, &@as([16]u8, @splat(2)));
+            try list.appendSlice(a, &@as([16]u8, @splat(3)));
+            try list.append(a, 0);
+            try Store.binAppendInt(&list, a, i64, 0);
+            try Store.binAppendInt(&list, a, i64, 0);
+            try Store.binAppendInt(&list, a, u32, @intCast(inner.len));
+            try list.appendSlice(a, inner);
+            return list.toOwnedSlice(a);
+        }
+    }.call;
+    const nopb = [_]u8{ 0x0c, 1, 0, 'k' };
+    const once = try wrap(alloc, &nopb);
+    defer alloc.free(once);
+    try testing.expect(Store.validateBinPayload(once));
+    // Nest it: IDEMB inside IDEMB must be rejected, and deep
+    // nesting must terminate (kind checked before recursing).
+    var payload = try wrap(alloc, once);
+    try testing.expect(!Store.validateBinPayload(payload));
+    for (0..200) |_| {
+        const next = try wrap(alloc, payload);
+        alloc.free(payload);
+        payload = next;
+    }
+    defer alloc.free(payload);
+    try testing.expect(!Store.validateBinPayload(payload));
+}
+
+test "kv: DELSET chunks tombstones into bounded records" {
+    const alloc = testing.allocator;
+    var store = Store.init(alloc, "node-a", null, null);
+    defer store.deinit();
+    const Capture = struct {
+        count: usize = 0,
+        max_len: usize = 0,
+        all_valid: bool = true,
+        fn replicate(ctx: *anyopaque, payload: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.count += 1;
+            self.max_len = @max(self.max_len, payload.len);
+            if (!Store.validateBinPayload(payload)) self.all_valid = false;
+        }
+    };
+    var capture = Capture{};
+    store.setReplicator(Capture.replicate, &capture);
+    // Enough tags for one member to exceed one REMSETB chunk.
+    for (0..6000) |_| {
+        _ = try store.applyBin(.{ .addset = .{ .key = "s", .member = "m" } }, null);
+    }
+    capture = .{};
+    _ = try store.applyBin(.{ .delset = .{ .key = "s", .member = "m" } }, null);
+    try testing.expect(capture.count >= 2);
+    try testing.expect(capture.all_valid);
+    try testing.expect(capture.max_len <= max_remset_record_bytes + 64);
+    const page = try store.membersPage("s", 0, 10, alloc);
+    defer alloc.free(page.items);
+    try testing.expectEqual(@as(usize, 0), page.total);
 }

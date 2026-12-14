@@ -51,6 +51,20 @@ pub const max_push_payload: u32 = 256 * 1024;
 pub const max_subscriptions: u32 = 10000;
 pub const max_member: u32 = 1024;
 pub const push_queue_bytes: usize = 256 * 1024;
+/// Per-channel sequence table bound. Channel names are up to
+/// 1 KiB, so an unbounded table is a memory amplifier (publish
+/// to a fresh channel, repeat). At the cap, sampled
+/// least-recently-published entries are evicted; an evicted
+/// channel's sequence restarts at 1, which subscribers already
+/// tolerate as a gap/reset under the epoch contract — strictly
+/// better than every new channel sharing seq 1 forever, which
+/// is what a hard stop at the cap produced.
+pub const max_channel_seq_entries: usize = 65_536;
+/// Literal-prefix bucket width for pattern subscriptions.
+/// Wider than 4 so patterns sharing a short prefix
+/// ("news:tech:*" vs "news:sport:*") land in different buckets;
+/// publish checks channel[0..k] for k=0..width.
+pub const pattern_prefix_bytes: usize = 16;
 /// HELLO body cap: fixed part is 40 B and every defined TLV is
 /// <=64 B, so 4 KiB is generous headroom. Enforced from the
 /// frame header before the body is buffered/parsed, so a
@@ -295,13 +309,15 @@ pub const Server = struct {
     /// owned dupes, removed with their last subscriber.
     exact_subs: std.StringHashMap(std.ArrayList(*Sub)),
     /// Pattern subscriptions bucketed by literal prefix
-    /// (first up-to-4 bytes before `*`/`?`; empty key =
+    /// (first up-to-16 bytes before `*`/`?`; empty key =
     /// wildcard-led, always a candidate). Publish checks
-    /// buckets channel[0..k], k=0..4, instead of glob-scanning
+    /// buckets channel[0..k], k=0..16, instead of glob-scanning
     /// every pattern subscription on the node.
     pattern_subs: std.StringHashMap(std.ArrayList(*Sub)),
     sub_count: std.atomic.Value(usize) = .init(0),
-    channel_seq: std.StringHashMap(u64),
+    channel_seq: std.StringHashMap(ChannelSeq),
+    /// Monotonic publish tick for channel_seq LRU eviction.
+    seq_tick: u64 = 0,
     next_sub_id: std.atomic.Value(u64) = .init(1),
     next_conn_id: std.atomic.Value(u64) = .init(1),
     conn_count: std.atomic.Value(u64) = .init(0),
@@ -310,6 +326,8 @@ pub const Server = struct {
     /// ops/errors/pushes never bounce one global atomic between
     /// cores. STATS sums the shards (rare, read-only).
     stats: [stats_shards]StatsShard = @splat(.{}),
+
+    const ChannelSeq = struct { seq: u64, tick: u64 };
 
     pub fn init(allocator: Allocator, store: *Store, config: Config) !*Server {
         const self = try allocator.create(Server);
@@ -338,7 +356,7 @@ pub const Server = struct {
             .started_ms = sys.milliNow(),
             .exact_subs = std.StringHashMap(std.ArrayList(*Sub)).init(allocator),
             .pattern_subs = std.StringHashMap(std.ArrayList(*Sub)).init(allocator),
-            .channel_seq = std.StringHashMap(u64).init(allocator),
+            .channel_seq = std.StringHashMap(ChannelSeq).init(allocator),
         };
         // v1 PUBLISH also reaches v2 subscribers.
         store.setPublishHook(publishHook, self);
@@ -471,13 +489,16 @@ pub const Server = struct {
         defer self.mutex.unlock();
         // Assign seq under the sequencer lock (local origin only).
         const seq: u64 = given_seq orelse blk: {
-            if (self.channel_seq.getPtr(channel)) |ptr| {
-                ptr.* += 1;
-                break :blk ptr.*;
+            self.seq_tick += 1;
+            if (self.channel_seq.getPtr(channel)) |entry| {
+                entry.seq += 1;
+                entry.tick = self.seq_tick;
+                break :blk entry.seq;
             }
-            if (self.channel_seq.count() >= 1_000_000) break :blk 1;
+            if (self.channel_seq.count() >= max_channel_seq_entries)
+                self.evictChannelSeq();
             const owned = self.allocator.dupe(u8, channel) catch break :blk 1;
-            self.channel_seq.put(owned, 1) catch {
+            self.channel_seq.put(owned, .{ .seq = 1, .tick = self.seq_tick }) catch {
                 self.allocator.free(owned);
                 break :blk 1;
             };
@@ -525,9 +546,18 @@ pub const Server = struct {
             }
         }
         // Pattern subscriptions: literal-prefix buckets only
-        // (channel[0..k], k=0..4); patterns whose literal
-        // prefix cannot match this channel are never touched.
-        const max_k = @min(4, channel.len);
+        // (channel[0..k], k=0..pattern_prefix_bytes); patterns
+        // whose literal prefix cannot match this channel are
+        // never touched.
+        const max_k = @min(pattern_prefix_bytes, channel.len);
+        // Last-pattern frame cache: subscribers sharing one
+        // pattern (the common fan-out shape) reuse the built
+        // frame instead of rebuilding/copying the payload per
+        // subscriber. Dedicated buffer so frameFor's scratch
+        // reuse for a different pattern cannot overwrite it.
+        var cached_pattern: []const u8 = &.{};
+        var cached_frame: std.ArrayList(u8) = .empty;
+        defer cached_frame.deinit(self.allocator);
         var k: usize = 0;
         while (k <= max_k) : (k += 1) {
             const bucket = self.pattern_subs.get(channel[0..k]) orelse continue;
@@ -537,7 +567,16 @@ pub const Server = struct {
                 if (msg.len > sub.max_push_payload) continue;
                 const body_len = 2 + channel.len + 2 + pattern.len + 8 + 8 + msg.len;
                 if (body_len > sub.max_frame_body) continue;
-                const frame = frameFor(&stack_frame, &heap_frame, self.allocator, channel, pattern, seq, epoch, msg) orelse continue;
+                const frame: []u8 = if (cached_frame.items.len > 0 and
+                    std.mem.eql(u8, cached_pattern, pattern))
+                    cached_frame.items
+                else blk: {
+                    const built = frameFor(&stack_frame, &heap_frame, self.allocator, channel, pattern, seq, epoch, msg) orelse continue;
+                    cached_frame.clearRetainingCapacity();
+                    cached_frame.appendSlice(self.allocator, built) catch break :blk built;
+                    cached_pattern = pattern;
+                    break :blk cached_frame.items;
+                };
                 sub.sink.retain();
                 const queued = sub.sink.deliver(frame);
                 sub.sink.release();
@@ -549,11 +588,48 @@ pub const Server = struct {
         return .{ .delivered = delivered, .seq = seq };
     }
 
+    /// Evict roughly 1/16 of the sequence table, choosing the
+    /// least-recently-published entries among a bounded sample
+    /// of the map (hash iteration order is arbitrary, so the
+    /// sample is representative; a full sort under the sequencer
+    /// lock would stall every publish). Caller holds self.mutex.
+    fn evictChannelSeq(self: *Server) void {
+        // Stack-bounded sample: 2048 x 24 B = 48 KiB, safe on
+        // reactor thread stacks; evicting 256 per pass still
+        // amortizes to one pass per 256 fresh channels.
+        const sample_cap = 2048;
+        const evict_cap = 256;
+        var sample: [sample_cap]struct { key: []const u8, tick: u64 } = undefined;
+        var sample_len: usize = 0;
+        var it = self.channel_seq.iterator();
+        while (it.next()) |entry| {
+            if (sample_len == sample_cap) break;
+            sample[sample_len] = .{ .key = entry.key_ptr.*, .tick = entry.value_ptr.tick };
+            sample_len += 1;
+        }
+        const sampled = sample[0..sample_len];
+        std.mem.sort(@TypeOf(sampled[0]), sampled, {}, struct {
+            fn lt(_: void, a: @TypeOf(sampled[0]), b: @TypeOf(sampled[0])) bool {
+                return a.tick < b.tick;
+            }
+        }.lt);
+        const evict_n = @min(evict_cap, sampled.len);
+        // Collect keys first: fetchRemove during iteration over
+        // `sampled` is fine (it is a stack copy), but freeing a
+        // key must not happen while a later sampled entry could
+        // alias it — keys are distinct map entries, so removal
+        // in sampled order is safe.
+        for (sampled[0..evict_n]) |victim| {
+            if (self.channel_seq.fetchRemove(victim.key)) |kv|
+                self.allocator.free(kv.key);
+        }
+    }
+
     fn addSub(self: *Server, sub: *Sub) !void {
         self.mutex.lock();
         defer self.mutex.unlock();
         if (sub.pattern) |pattern| {
-            var buf: [4]u8 = undefined;
+            var buf: [pattern_prefix_bytes]u8 = undefined;
             const key = patternBucketKey(pattern, &buf);
             const gop = try self.pattern_subs.getOrPut(key);
             if (!gop.found_existing) {
@@ -600,7 +676,7 @@ pub const Server = struct {
             self.mutex.lock();
             defer self.mutex.unlock();
             if (is_pattern) {
-                var buf: [4]u8 = undefined;
+                var buf: [pattern_prefix_bytes]u8 = undefined;
                 const key = patternBucketKey(channel, &buf);
                 if (self.pattern_subs.getPtr(key)) |bucket| {
                     for (bucket.items, 0..) |sub, i| {
@@ -684,11 +760,12 @@ pub fn serverFor(store: *Store) *Server {
     return configure(store, .{}) catch @panic("protocol_v2: out of memory creating server");
 }
 
-/// Literal-prefix bucket key for a pattern: first up-to-4
-/// bytes before `*`/`?` (v2 glob has no escapes/classes).
-fn patternBucketKey(pattern: []const u8, buf: *[4]u8) []const u8 {
+/// Literal-prefix bucket key for a pattern: first
+/// up-to-pattern_prefix_bytes bytes before `*`/`?` (v2 glob
+/// has no escapes/classes).
+fn patternBucketKey(pattern: []const u8, buf: *[pattern_prefix_bytes]u8) []const u8 {
     var n: usize = 0;
-    while (n < pattern.len and n < 4) : (n += 1) {
+    while (n < pattern.len and n < pattern_prefix_bytes) : (n += 1) {
         if (pattern[n] == '*' or pattern[n] == '?') break;
         buf[n] = pattern[n];
     }
@@ -2054,6 +2131,32 @@ pub const Conn = struct {
             const sub_bytes = subs_bytes[pos..][0..sub_total];
             pos += sub_total;
             const before = out.items.len;
+            // Backpressure: one BATCH frame must not materialize
+            // unbounded reply bytes behind a slow reader (10000
+            // sub-ops x 1 MiB values). Once slots pass the
+            // inflight byte cap, remaining non-QUIET sub-ops are
+            // shed as OVERLOADED/NOT_EXECUTED slots the client
+            // can retry; QUIET sub-ops (writes/publish, no reply
+            // bytes) still execute so a quiet write is never
+            // silently dropped.
+            if (out.items.len - batch_start > max_inflight_bytes and
+                sub_flags & flag_quiet == 0)
+            {
+                const sub_id: ?u32 = if (sub_flags & flag_has_id != 0)
+                    readInt(u32, sub_bytes[header_len..])
+                else
+                    null;
+                try self.appendError(out, sub_id, .overloaded, .not_executed, true, "batch reply budget exceeded", null, &.{}, &.{});
+                if (slot_count < stack_starts.len) {
+                    stack_starts[slot_count] = before - slots_start;
+                } else {
+                    if (heap_starts.items.len == 0)
+                        try heap_starts.appendSlice(allocator, stack_starts[0..slot_count]);
+                    try heap_starts.append(allocator, before - slots_start);
+                }
+                slot_count += 1;
+                continue;
+            }
             const sub_outcome = try self.executeFrame(sub_bytes, out, receipt_ms, .{
                 .in_batch = true,
                 .outer_durability = frame.ext.durability,
@@ -2320,6 +2423,34 @@ pub const Conn = struct {
         return .{};
     }
 
+    /// replyPagedArray for an already-paged item slice with a
+    /// known total (MEMBERS): cursor is the page offset, the
+    /// frame cap may still shorten the page.
+    fn replyPagedItems(self: *Conn, frame: Frame, out: *std.ArrayList(u8), items: []const []u8, cursor: u64, total: usize) !Outcome {
+        const allocator = self.allocator;
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(allocator);
+        try appendInt(&body, allocator, u64, 0);
+        try appendInt(&body, allocator, u32, 0);
+        var returned: usize = 0;
+        while (returned < items.len) {
+            const item = items[returned];
+            const element_len = 1 + 4 + item.len;
+            if (body.items.len + element_len > self.max_frame_to_client) {
+                if (returned == 0)
+                    return self.failLimit(out, frame, "max_frame_body", self.max_frame_to_client, .executed_failed);
+                break;
+            }
+            try appendArrayElement(&body, allocator, 1, item);
+            returned += 1;
+        }
+        const next_cursor: u64 = if (cursor + returned < total) cursor + returned else 0;
+        std.mem.writeInt(u64, body.items[0..8], next_cursor, .little);
+        std.mem.writeInt(u32, body.items[8..12], @intCast(returned), .little);
+        try appendReply(out, allocator, .array, frame.id, &.{}, body.items);
+        return .{};
+    }
+
     fn parseCursorCount(self: *Conn, frame: Frame, out: *std.ArrayList(u8)) !?struct { cursor: u64, count: u32 } {
         if (frame.args.len != 12) {
             _ = try self.fail(out, frame, .malformed, .not_executed, false, "requires cursor u64 + count u32");
@@ -2336,12 +2467,14 @@ pub const Conn = struct {
 
     fn replyMembers(self: *Conn, frame: Frame, out: *std.ArrayList(u8)) !Outcome {
         const page = (try self.parseCursorCount(frame, out)) orelse return .{};
-        const items = try self.store().membersList(frame.key, self.allocator);
+        // Page-only dupes: a huge set no longer allocates every
+        // member to serve one cursor page.
+        const result = try self.store().membersPage(frame.key, page.cursor, page.count, self.allocator);
         defer {
-            for (items) |item| self.allocator.free(item);
-            self.allocator.free(items);
+            for (result.items) |item| self.allocator.free(item);
+            self.allocator.free(result.items);
         }
-        return self.replyPagedArray(frame, out, items, page.cursor, page.count);
+        return self.replyPagedItems(frame, out, result.items, page.cursor, result.total);
     }
 
     fn executeScan(self: *Conn, frame: Frame, out: *std.ArrayList(u8)) !Outcome {
@@ -2350,7 +2483,10 @@ pub const Conn = struct {
         if (frame.key.len > max_key)
             return self.failLimit(out, frame, "max_key", max_key, .not_executed);
         const page = (try self.parseCursorCount(frame, out)) orelse return .{};
-        const items = try self.store().scanKeys(frame.key, self.allocator);
+        const items = self.store().scanKeys(frame.key, self.allocator) catch |err| switch (err) {
+            error.ReplyTooLarge => return self.failLimit(out, frame, "max_scan_keys", kv_mod.max_scan_keys, .executed_failed),
+            else => return err,
+        };
         defer {
             for (items) |item| self.allocator.free(item);
             self.allocator.free(items);
@@ -2461,7 +2597,10 @@ pub const Conn = struct {
             },
             .hgetall => {
                 if (try self.checkNoArgs(frame, out)) |o| return o;
-                const pairs = try kv_store.hgetall(frame.key, allocator);
+                const pairs = kv_store.hgetallCapped(frame.key, allocator, self.max_frame_to_client) catch |err| switch (err) {
+                    error.ReplyTooLarge => return self.failLimit(out, frame, "max_frame_body", self.max_frame_to_client, .executed_failed),
+                    else => return err,
+                };
                 defer {
                     for (pairs) |pair| {
                         allocator.free(pair.field);
@@ -3756,4 +3895,55 @@ test "protocol_v2: patternMatch glob" {
     try testing.expect(!patternMatch("a?c", "ac"));
     try testing.expect(patternMatch("*a*b*", "xxaybzz"));
     try testing.expect(!patternMatch("*a*b*", "xxbyazz"));
+}
+
+test "protocol_v2: batch reply budget sheds remaining sub-ops as overloaded" {
+    const rig = try TestRig.init(.{ .epoch = 7 });
+    defer rig.deinit();
+    try rig.hello();
+    const alloc = testing.allocator;
+    const big = try alloc.alloc(u8, max_value);
+    defer alloc.free(big);
+    @memset(big, 0x5a);
+    _ = try rig.callOp(.set, 1, "big", big);
+    // 20 GETs of a 1 MiB value would materialize ~20 MiB of
+    // slots; past the inflight cap the rest must be shed as
+    // OVERLOADED/NOT_EXECUTED slots, and a shed SET must not run.
+    var subs: std.ArrayList(u8) = .empty;
+    defer subs.deinit(alloc);
+    for (0..20) |i| {
+        const sub = try encodeRequest(alloc, .get, false, @intCast(i + 2), "big", &.{}, &.{});
+        defer alloc.free(sub);
+        try subs.appendSlice(alloc, sub);
+    }
+    const shed_set = try encodeRequest(alloc, .set, false, 100, "shedkey", "x", &.{});
+    defer alloc.free(shed_set);
+    try subs.appendSlice(alloc, shed_set);
+    const batch = try encodeRequest(alloc, .batch, false, 99, &.{}, subs.items, &.{});
+    defer alloc.free(batch);
+    const reply = try rig.call(batch);
+    try testing.expect(reply.len < max_inflight_bytes + 2 * 1024 * 1024);
+    try testing.expect(std.mem.indexOf(u8, reply, "batch reply budget exceeded") != null);
+    const after = try rig.callOp(.get, 101, "shedkey", &.{});
+    try testing.expectEqual(@backingInt(ReplyType.null), parseReply(after).rtype);
+}
+
+test "protocol_v2: channel_seq table evicts instead of pinning seq 1" {
+    const rig = try TestRig.init(.{ .epoch = 7 });
+    defer rig.deinit();
+    const alloc = testing.allocator;
+    var name_buf: [32]u8 = undefined;
+    // Publish past the cap on distinct channels (no subscribers).
+    for (0..max_channel_seq_entries + 4096) |i| {
+        const name = try std.fmt.bufPrint(&name_buf, "chan-{d}", .{i});
+        _ = rig.server.deliverPush(name, "x");
+    }
+    try testing.expect(rig.server.channel_seq.count() <= max_channel_seq_entries);
+    // A fresh channel still gets a working sequence: second
+    // publish increments instead of sticking at 1.
+    _ = rig.server.deliverPush("fresh-chan", "x");
+    _ = rig.server.deliverPush("fresh-chan", "x");
+    const entry = rig.server.channel_seq.get("fresh-chan").?;
+    try testing.expectEqual(@as(u64, 2), entry.seq);
+    _ = alloc;
 }

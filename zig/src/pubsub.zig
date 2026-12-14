@@ -65,11 +65,11 @@ pub const Broker = struct {
     /// Glob-pattern subscriptions, keyed by pattern text.
     patterns: std.StringHashMap(std.ArrayList(Subscriber)),
     /// Pattern index by literal-prefix bucket: key is the
-    /// first up-to-4 literal bytes of the pattern (empty =
+    /// first up-to-16 literal bytes of the pattern (empty =
     /// starts with a wildcard, always a candidate), value is
     /// the pattern texts in that bucket (borrowed from the
     /// `patterns` map keys; removed before those keys free).
-    /// Publish checks buckets channel[0..k] for k=0..4 instead
+    /// Publish checks buckets channel[0..k] for k=0..16 instead
     /// of glob-matching every pattern on the node — with 1000
     /// patterns a non-matching publish was ~1000 glob scans.
     pattern_index: std.StringHashMap(std.ArrayList([]const u8)),
@@ -196,12 +196,14 @@ pub const Broker = struct {
         return true;
     }
 
-    /// Bucket key for a pattern: first up-to-4 literal bytes
-    /// (see pattern_index). Written into `buf`.
-    fn bucketKey(pattern: []const u8, buf: *[4]u8) []const u8 {
+    /// Bucket key for a pattern: first up-to-16 literal bytes
+    /// (see pattern_index). Written into `buf`. Wider buckets
+    /// keep patterns sharing a short prefix ("news:tech:*" vs
+    /// "news:sport:*") from scanning each other on every publish.
+    fn bucketKey(pattern: []const u8, buf: *[16]u8) []const u8 {
         var n: usize = 0;
         var i: usize = 0;
-        while (i < pattern.len and n < 4) {
+        while (i < pattern.len and n < 16) {
             const c = pattern[i];
             if (c == '*' or c == '?' or c == '[') break;
             if (c == '\\') {
@@ -219,7 +221,7 @@ pub const Broker = struct {
     }
 
     fn indexAdd(self: *Broker, allocator: std.mem.Allocator, pattern: []const u8) !void {
-        var buf: [4]u8 = undefined;
+        var buf: [16]u8 = undefined;
         const key = bucketKey(pattern, &buf);
         const gop = try self.pattern_index.getOrPut(key);
         if (!gop.found_existing) {
@@ -233,7 +235,7 @@ pub const Broker = struct {
     }
 
     fn indexRemove(self: *Broker, allocator: std.mem.Allocator, pattern: []const u8) void {
-        var buf: [4]u8 = undefined;
+        var buf: [16]u8 = undefined;
         const key = bucketKey(pattern, &buf);
         const list = self.pattern_index.getPtr(key) orelse return;
         for (list.items, 0..) |existing, i| {
@@ -353,35 +355,26 @@ pub const Broker = struct {
                 }
             }
             if (self.patterns.count() > 0) {
-                const addPatternSub = struct {
-                    fn call(
-                        stack: []Subscriber,
-                        heap: *std.ArrayList(Subscriber),
-                        alloc: std.mem.Allocator,
-                        n: *usize,
-                        sub: Subscriber,
-                    ) bool {
-                        const taken = if (heap.items.len > 0) heap.items else stack[0..n.*];
-                        for (taken) |existing| {
-                            if (existing.same(sub)) return true;
-                        }
-                        if (heap.items.len > 0 or n.* == stack.len) {
-                            if (heap.items.len == 0) {
-                                heap.appendSlice(alloc, stack[0..n.*]) catch return false;
-                            }
-                            heap.append(alloc, sub) catch return false;
-                        } else {
-                            stack[n.*] = sub;
-                        }
-                        n.* += 1;
-                        return true;
+                // Dedupe identity set, built lazily once the
+                // snapshot is large: the linear identity scan per
+                // pattern subscriber made a 10k-subscriber
+                // pattern fan-out O(n^2) under the broker mutex.
+                // Keyed by (deliver_fn, conn_id); subscribers
+                // with conn_id 0 (ctx identity) keep the linear
+                // scan, preserving same() semantics exactly.
+                var seen: ?std.AutoHashMap(u128, void) = null;
+                defer if (seen) |*set| set.deinit();
+                const identityKey = struct {
+                    fn call(sub: Subscriber) u128 {
+                        return (@as(u128, @intFromPtr(sub.deliver_fn)) << 64) |
+                            @as(u128, sub.conn_id);
                     }
                 }.call;
                 // Candidate buckets: pattern bucket keys are the
-                // first up-to-4 literal bytes, so a matching
+                // first up-to-16 literal bytes, so a matching
                 // pattern sits in bucket channel[0..k] for some
-                // k in 0..min(4, channel.len) (k=0: wildcard-led).
-                const max_k = @min(4, channel.len);
+                // k in 0..min(16, channel.len) (k=0: wildcard-led).
+                const max_k = @min(16, channel.len);
                 var k: usize = 0;
                 while (k <= max_k) : (k += 1) {
                     const bucket = self.pattern_index.get(channel[0..k]) orelse continue;
@@ -389,8 +382,50 @@ pub const Broker = struct {
                         if (!globMatch(pattern, channel)) continue;
                         const list = self.patterns.get(pattern) orelse continue;
                         for (list.items) |sub| {
-                            if (!addPatternSub(&stack_buf, &heap_list, allocator, &count, sub))
-                                break;
+                            const taken = if (heap_list.items.len > 0) heap_list.items else stack_buf[0..count];
+                            if (sub.conn_id != 0 and count >= 64) {
+                                if (seen == null) {
+                                    seen = std.AutoHashMap(u128, void).init(allocator);
+                                    for (taken) |existing| {
+                                        if (existing.conn_id != 0)
+                                            seen.?.put(identityKey(existing), {}) catch {};
+                                    }
+                                }
+                                if (seen.?.contains(identityKey(sub))) continue;
+                                // A conn_id-0 entry with the same
+                                // ctx still dedupes via same().
+                                var dup = false;
+                                for (taken) |existing| {
+                                    if (existing.conn_id == 0 and existing.same(sub)) {
+                                        dup = true;
+                                        break;
+                                    }
+                                }
+                                if (dup) continue;
+                                seen.?.put(identityKey(sub), {}) catch {};
+                            } else {
+                                var dup = false;
+                                for (taken) |existing| {
+                                    if (existing.same(sub)) {
+                                        dup = true;
+                                        break;
+                                    }
+                                }
+                                if (dup) continue;
+                                if (seen) |*set| {
+                                    if (sub.conn_id != 0)
+                                        set.put(identityKey(sub), {}) catch {};
+                                }
+                            }
+                            if (heap_list.items.len > 0 or count == stack_buf.len) {
+                                if (heap_list.items.len == 0) {
+                                    heap_list.appendSlice(allocator, stack_buf[0..count]) catch break;
+                                }
+                                heap_list.append(allocator, sub) catch break;
+                            } else {
+                                stack_buf[count] = sub;
+                            }
+                            count += 1;
                         }
                     }
                 }
@@ -833,4 +868,48 @@ test "pubsub: pattern prefix index candidates and removal" {
     try testing.expect(try broker.subscribePattern(alloc, "news:*", a.subscriber()));
     try testing.expectEqual(@as(usize, 3), broker.publish(alloc, "news:tech", "third"));
     try testing.expectEqual(@as(usize, 2), a.received.items.len);
+}
+
+test "pubsub: large pattern fanout dedupes exact+pattern per connection" {
+    const alloc = testing.allocator;
+    var broker = Broker.init(alloc);
+    // 200 connections, each exact + two matching patterns: the
+    // hash-dedupe path (>= 64 snapshot) must still deliver
+    // exactly one copy per connection.
+    const n = 200;
+    const subs = try alloc.alloc(FakeSub, n);
+    for (subs) |*sub| sub.* = .{};
+    // Broker first: it releases its per-subscription retains
+    // into the FakeSubs, so they must outlive broker.deinit.
+    defer {
+        broker.deinit(alloc);
+        for (subs) |*sub| sub.deinit();
+        alloc.free(subs);
+    }
+    for (subs, 0..) |*sub, i| {
+        var s = sub.subscriber();
+        s.conn_id = @intCast(i + 1);
+        try testing.expect(try broker.subscribe(alloc, "news:tech", s));
+        try testing.expect(try broker.subscribePattern(alloc, "news:*", s));
+        try testing.expect(try broker.subscribePattern(alloc, "news:tech:*", s));
+        try testing.expect(try broker.subscribePattern(alloc, "*", s));
+    }
+    try testing.expectEqual(@as(usize, n), broker.publish(alloc, "news:tech", "hi"));
+    for (subs) |*sub| {
+        try testing.expectEqual(@as(usize, 1), sub.received.items.len);
+        // Owner + one broker retain per subscription (exact +
+        // 3 patterns); publish retains are all released.
+        try testing.expectEqual(@as(usize, 5), sub.refs);
+    }
+    // Long-prefix buckets: a pattern sharing only a short
+    // prefix must not match, and must still be found when its
+    // full literal prefix matches.
+    var other = FakeSub{};
+    try testing.expect(try broker.subscribePattern(alloc, "news:sport:*", other.subscriber()));
+    try testing.expectEqual(@as(usize, n), broker.publish(alloc, "news:tech", "again"));
+    try testing.expectEqual(@as(usize, 0), other.received.items.len);
+    _ = broker.publish(alloc, "news:sport:final", "goal");
+    try testing.expectEqual(@as(usize, 1), other.received.items.len);
+    try testing.expect(broker.unsubscribePattern(alloc, "news:sport:*", other.subscriber()));
+    other.deinit();
 }
