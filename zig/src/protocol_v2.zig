@@ -1503,6 +1503,13 @@ pub const Conn = struct {
         {
             return self.fail(out, frame, .durability_unsupported, .not_executed, false, "durability level unsupported");
         }
+        // L2/L3 writes note the store barrier sequence BEFORE
+        // applying, so any other reactor/thread that observes
+        // the value barriers before acking its read. L0/L1
+        // writes skip this: their replies ack from memory / the
+        // WAL pending buffer (sync tick flushes, wal.zig).
+        if (opcode.class() == .w and requested_durability >= 2)
+            self.store().noteBarrierRequired();
 
         _ = allocator;
         return self.dispatch(frame, out, receipt_ms, ctx, requested_durability);
@@ -1589,13 +1596,14 @@ pub const Conn = struct {
     }
 
     fn achievedDurability(self: *Conn, requested: u8) u8 {
-        // The serving loop barriers every round to WAL_WRITTEN
-        // (L2) before replies when a WAL exists — the v1 contract
-        // — and to WAL_FSYNCED (L3) when any op in the feed
-        // requested it. Achieved is therefore never below the
-        // request and is reported truthfully.
+        // Report the requested level: transports barrier each
+        // batch to its highest requested level (L3 fdatasyncs,
+        // L2 writes to kernel, L0/L1 ack without waiting), so
+        // achieved is at least requested. A mixed batch may
+        // over-deliver an L0/L1 op to the batch barrier; that
+        // is under-reported here, never over-reported.
         if (!self.store().walPresent()) return 0;
-        return @max(requested, 2);
+        return requested;
     }
 
     /// Write-reply extension TLVs into a caller stack buffer
@@ -2121,7 +2129,10 @@ pub const Conn = struct {
         var heap_starts: std.ArrayList(usize) = .empty;
         defer heap_starts.deinit(allocator);
         var slot_count: usize = 0;
-        var outcome = Outcome{ .durability = requested };
+        // Starts at 0: only sub-ops that actually write raise
+        // it, so a read-only or L0/L1 batch does not barrier.
+        var outcome = Outcome{};
+        _ = requested;
         var pos: usize = 0;
         while (pos < subs_bytes.len) {
             const sub_flags = subs_bytes[pos + 1];
@@ -2979,6 +2990,8 @@ pub const ThreadedSession = struct {
     close_fn: ?*const fn (ctx: *anyopaque) void = null,
     writer: ?std.Thread = null,
     crashed: bool = false,
+    /// Last store barrier sequence this session barriered for.
+    seen_barrier_seq: u64 = 0,
 
     pub fn init(
         allocator: Allocator,
@@ -3118,16 +3131,28 @@ pub const ThreadedSession = struct {
                 self.write_mutex.unlock();
                 return false;
             };
+            // Barrier only to the level this feed requested
+            // (L0/L1 ack without the kernel write; the WAL sync
+            // tick flushes them), plus whenever another thread's
+            // L2/L3 write may be visible to these replies.
+            const barrier_seq = self.store.barrierSeq();
             if (result.required_durability >= 3) {
                 self.store.flushAndSyncWal() catch {
                     self.write_mutex.unlock();
                     return false;
                 };
-            } else if (result.wrote_wal) {
+                self.seen_barrier_seq = barrier_seq;
+            } else if (result.required_durability >= 2 or
+                barrier_seq != self.seen_barrier_seq)
+            {
                 self.store.flushWalForReplies() catch {
                     self.write_mutex.unlock();
                     return false;
                 };
+                self.seen_barrier_seq = barrier_seq;
+            } else {
+                // No sync thread fallback: drive inline flush.
+                self.store.syncWalIfDue() catch {};
             }
             const ok = self.out_buf.items.len == 0 or
                 self.writeLocked(self.out_buf.items);

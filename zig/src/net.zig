@@ -67,6 +67,22 @@ fn connIdle(actor: *Actor) anyerror!void {
         ctx.session.?.close_ctx = ctx;
         ctx.session.?.close_fn = ConnCtx.shutdownConn;
     }
+    // Drain bytes the reader already buffered before blocking:
+    // readVec over-reads into the reader buffer past the chunk,
+    // and a later readVec with a non-full chunk blocks for MORE
+    // input before returning the buffered remainder -- a frame
+    // larger than the chunk deadlocked (server waiting for
+    // input, client waiting for the reply) at >16 KiB values.
+    const buffered = ctx.reader.interface.buffered();
+    if (buffered.len > 0) {
+        const ok = ctx.session.?.feedBytes(buffered);
+        ctx.reader.interface.toss(buffered.len);
+        if (!ok) {
+            if (ctx.session.?.crashed) return error.ActorCrashed;
+            return error.ConnectionClosed;
+        }
+        return;
+    }
     var chunk: [16384]u8 = undefined;
     // readVec = one underlying read (readSliceShort would loop
     // until the chunk fills, stalling small requests).
@@ -103,18 +119,11 @@ pub fn serve(io: std.Io, store: *Store, sup: *Supervisor, port: u16, allocator: 
             std.debug.print("net: accept failed: {}\n", .{err});
             continue;
         };
-        // Same socket-buffer caps as epoll/io_uring (AI Studio
-        // Top10 Phase 2 audit: this threaded path was the one
-        // serving path with NO caps and no TCP_NODELAY, so
-        // accepted sockets kept autotuned kernel buffers —
-        // 128 KiB rcv / up to 2.5 MiB snd — and Nagle delays).
-        // 16 KiB requested = 32 KiB effective on Linux and
-        // disables autotuning; best-effort, failure keeps the
-        // defaults. Per-connection here, unlike the listen-
-        // socket inheritance the reactor paths use, because
-        // std.Io.net owns the listen socket.
-        posix.setsockopt(stream.socket.handle, posix.SOL.SOCKET, posix.SO.RCVBUF, &std.mem.toBytes(@as(c_int, 16 * 1024))) catch {};
-        posix.setsockopt(stream.socket.handle, posix.SOL.SOCKET, posix.SO.SNDBUF, &std.mem.toBytes(@as(c_int, 16 * 1024))) catch {};
+        // TCP_NODELAY per connection (std.Io.net owns the listen
+        // socket, so no inheritance here). No SO_RCVBUF/SO_SNDBUF
+        // caps: autotuning stays on -- a 32 KiB effective sndbuf
+        // paced large replies in ~40 ms delayed-ACK quanta (see
+        // event_loop initOptions).
         posix.setsockopt(stream.socket.handle, posix.IPPROTO.TCP, posix.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {};
         const id = next_id.fetchAdd(1, .monotonic);
         const ctx = allocator.create(ConnCtx) catch {

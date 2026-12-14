@@ -17,10 +17,9 @@
 //! * ready connections are served round-robin from a ring buffer
 //!   with a per-connection command budget, so one pipelining client
 //!   cannot monopolize the loop;
-//! * replies are held until the WAL group-commit buffer has been
-//!   written to the kernel (see wal.zig; fdatasync is a background
-//!   thread's job, so the loop never waits on it and never needs
-//!   1 ms idle wakeups for it);
+//! * replies barrier to their batch's highest durability level
+//!   before sending (v1/L2: WAL written to kernel; L3: fdatasync;
+//!   L0/L1 ack without waiting, WAL sync tick flushes ~2 ms);
 //! * output backpressure pauses reads instead of buffering without
 //!   bound; a half-closed peer (shutdown WR) still gets its pending
 //!   replies flushed, and RDHUP interest is dropped whenever reads
@@ -54,10 +53,11 @@
 //! shard mutex across its whole read-modify-write; (c) WAL order
 //! = apply order — the shard mutex is held across WAL append and
 //! in-memory commit, and there is no per-reactor WAL staging
-//! anywhere, so nothing staged can be overtaken. Replies still
-//! wait for the round's flushWalForReplies barrier before
-//! sending, so no reply is ever sent before its mutation is
-//! SIGKILL-durable, in either mode. Accepted cost: a hot shard's
+//! anywhere, so nothing staged can be overtaken. L2/L3 replies
+//! wait for the round barrier before sending (barrierSeq makes
+//! cross-reactor reads barrier too), so no L2 ack is ever sent
+//! before its mutation is SIGKILL-durable, in either mode.
+//! Accepted cost: a hot shard's
 //! mutex can bounce between reactors and block a reactor
 //! briefly; 256 shards make that rare outside a single hot key.
 //! Single-core mode is the same direct path with one reactor.
@@ -92,7 +92,14 @@ const max_accepts_per_round = 8192;
 const max_conn_visits_per_round = 8192;
 const max_commands_per_conn_round = 32;
 const max_commands_per_round = 32768;
-const max_send_per_conn_round = 64 * 1024;
+/// Per-connection send cap per flush. Was 64 KiB: with the old
+/// 32 KiB effective SO_SNDBUF that paced every large reply in
+/// ~40 ms delayed-ACK quanta (measured: 64 KiB GET 41 ms,
+/// 1 MiB GET 536 ms on loopback). 1 MiB = max value size, so a
+/// large reply leaves in one flush when the kernel accepts it;
+/// WouldBlock still bounds a slow reader, and the round command
+/// budget bounds fairness across connections.
+const max_send_per_conn_round = 1024 * 1024;
 const max_line_len = 8192;
 /// Backpressure thresholds: pause reads once 64 KiB of replies are
 /// unsent (one send round's worth), resume below 16 KiB. The old
@@ -124,10 +131,27 @@ const chunk_slots = 4096;
 const no_buf: u32 = std.math.maxInt(u32);
 const listen_ref: u64 = std.math.maxInt(u64);
 const wake_ref: u64 = std.math.maxInt(u64) - 1;
-/// Per-subscription queued-delivery cap: a slow subscriber
-/// drops further messages instead of pinning unbounded memory
-/// (PUBLISH counts only subscribers actually queued to).
-const max_sub_queued_bytes: usize = 64 * 1024;
+/// Per-subscription queued-delivery cap: a slow subscriber is
+/// disconnected instead of silently dropping messages or
+/// pinning unbounded memory (PUBLISH counts only subscribers
+/// actually queued to).
+/// 256 KiB, parity with v2 push_queue_bytes: 64 KiB overflowed
+/// (and now disconnects) a fast subscriber whose reactor simply
+/// had not been scheduled yet during a cross-reactor burst.
+const max_sub_queued_bytes: usize = 256 * 1024;
+/// Push pacing: flush (barrier + drain inbox + send) mid-round
+/// once this many push bytes are queued for this reactor, and
+/// end a publisher's visit at the same threshold. Without it
+/// one round could execute 32k pipelined PUBLISHes before any
+/// drain/send, overflowing the per-subscriber queue and
+/// dropping/disconnecting even a fast subscriber (burst loss).
+const push_flush_bytes: usize = 32 * 1024;
+/// Unsent-bytes cap for a subscribed connection at drain time:
+/// past this the subscriber is not keeping up and is
+/// disconnected (visible, resubscribe) instead of silently
+/// dropping messages or pinning unbounded out-buffer memory.
+/// 1 MiB leaves room for one max-size value reply in flight.
+const max_sub_pending_bytes: usize = 1024 * 1024;
 /// Per-connection v1 subscription cap, matching protocol v2's
 /// max_subscriptions. Without it one connection could register
 /// unbounded channels/patterns (memory + pattern fan-out +
@@ -247,6 +271,8 @@ const SubCtx = struct {
     channel_hash: u64 = 0,
     refs: std.atomic.Value(u32) = .init(1),
     queued_bytes: std.atomic.Value(usize) = .init(0),
+    /// False once overflow disconnect is queued (once only).
+    active: std.atomic.Value(bool) = .init(true),
 
     fn retain(ctx: *anyopaque) void {
         const self: *SubCtx = @ptrCast(@alignCast(ctx));
@@ -264,8 +290,27 @@ const SubCtx = struct {
         const self: *SubCtx = @ptrCast(@alignCast(ctx));
         const server = self.server;
         const line_len = 2 + channel.len + 1 + msg.len + 1;
-        if (self.queued_bytes.load(.monotonic) + line_len > max_sub_queued_bytes)
+        if (!self.active.load(.acquire)) return false;
+        if (self.queued_bytes.load(.monotonic) + line_len > max_sub_queued_bytes) {
+            // Slow subscriber: disconnect (visible; client
+            // resubscribes) instead of silently dropping this
+            // and every later message. v1 has no sequence
+            // numbers, so a drop would be undetectable. Same
+            // policy as v2 push overflow (spec 8). Pacing
+            // (push_flush_bytes) keeps a fast subscriber's queue
+            // drained, so this only fires when it truly lags.
+            if (self.active.swap(false, .acq_rel)) {
+                const empty = server.allocator.alloc(u8, 0) catch return false;
+                retain(self);
+                server.enqueueInbox(.{
+                    .ref = self.ref,
+                    .bytes = empty,
+                    .sub = self,
+                    .close_conn = true,
+                });
+            }
             return false;
+        }
         const line = server.allocator.alloc(u8, line_len) catch return false;
         // "! <channel> <msg>\n" (spec delivery format).
         line[0] = '!';
@@ -438,24 +483,19 @@ pub const EpollServer = struct {
     /// buffers and the WAL flush barrier.
     executor: ?LineExecutor = null,
     worker_id: u16 = 0,
-    /// True when this reactor appended a WAL record since the
-    /// last flush barrier (a mutation executed, or an executor
-    /// line ran — the executor may write). processReady skips
-    /// the flush call on read-only rounds; wal.zig's own
-    /// pending==0 fast path remains the guard for records
-    /// appended by other threads (gossip flushes its own;
-    /// another reactor's records are flushed by that reactor
-    /// before its replies, and a read round here that observes
-    /// them still calls flush whenever this reactor also wrote —
-    /// see processReady).
-    wrote_wal: bool = false,
-    /// Last Store.externalWalSeq this reactor barriered for.
+    /// Highest durability level executed since the last barrier
+    /// (v1 mutation / executor line = L2, v2 = its requested
+    /// level). The barrier runs only when this reaches L2 (L3
+    /// fdatasyncs): L0/L1-only rounds ack without waiting for
+    /// the kernel write and the WAL sync tick flushes them.
+    round_durability: u8 = 0,
+    /// Last Store.externalWalSeq / barrierSeq this reactor
+    /// barriered for. barrierSeq is bumped before any L2/L3
+    /// write applies on any reactor/thread, so a read round
+    /// here barriers if it may have observed such a write --
+    /// multi-reactor rounds no longer barrier unconditionally.
     seen_external_seq: u64 = 0,
-    /// True in serveMulti: other reactors may have unflushed
-    /// WAL records whose values this reactor's reads can already
-    /// observe, so the flush barrier runs every round regardless
-    /// of wrote_wal (it is one atomic load when nothing is
-    /// pending — wal.zig fast path).
+    seen_barrier_seq: u64 = 0,
     multi_reactor: bool = false,
 
     /// Per-round work budgets. Defaults are the raw path's;
@@ -475,6 +515,10 @@ pub const EpollServer = struct {
     wake_fd: sys.fd_t = -1,
     inbox_mutex: sys.Mutex = .{},
     inbox: std.ArrayList(InboxMsg) = .empty,
+    /// Bytes queued in inbox (atomic mirror for the pacing
+    /// checks in processConn/processReady, which must not take
+    /// inbox_mutex per command).
+    inbox_bytes: std.atomic.Value(usize) = .init(0),
     /// This reactor's subscriptions by connection ref ->
     /// intrusive SubCtx list (reactor-thread only; publishers
     /// never touch the registry, only SubCtx atomics + the
@@ -488,9 +532,6 @@ pub const EpollServer = struct {
     /// Allocated lazily on the first v2 connection so v1-only
     /// reactors pay nothing.
     v2_conns: ?std.AutoHashMap(u64, *V2ConnState) = null,
-    /// A v2 write this round requested durability L3: the round
-    /// barrier must fdatasync before replies send (spec 19).
-    need_fsync: bool = false,
     round_visit_budget: usize = max_conn_visits_per_round,
     round_command_budget: usize = max_commands_per_round,
     /// Wall-clock round cap in ms; 0 disables (raw path).
@@ -534,31 +575,17 @@ pub const EpollServer = struct {
         // TCP_NODELAY on the listen socket is inherited by accepted
         // sockets on Linux: one setsockopt here instead of per accept.
         sys.setTcpNoDelay(listen_fd);
-        // Pass 6: small SO_RCVBUF/SO_SNDBUF on the listen socket are
-        // likewise inherited by every accepted socket (verified on
-        // Linux: kernel doubles the value, so 16 KiB here = 32 KiB
-        // effective, and setting them disables autotuning). Replies
-        // and requests are tiny and pipeline depth is bounded, so
-        // autotuned buffers (defaults: 128 KiB rcv / up to 2.5 MiB
-        // snd caps) only waste kernel memory and feed tcp_mem
-        // pressure at 500k sockets (1M with the client side) on
-        // hosts where bench/tune.sh sysctls were not applied. One
-        // setsockopt pair at startup, zero per-accept cost. 32 KiB
-        // effective still holds a max-size line/reply (8 KiB) plus
-        // a full 32-command pipeline of replies without WouldBlock
-        // in the common case. Best-effort: failure keeps defaults.
-        posix.setsockopt(
-            listen_fd,
-            posix.SOL.SOCKET,
-            posix.SO.RCVBUF,
-            &std.mem.toBytes(@as(c_int, 16 * 1024)),
-        ) catch {};
-        posix.setsockopt(
-            listen_fd,
-            posix.SOL.SOCKET,
-            posix.SO.SNDBUF,
-            &std.mem.toBytes(@as(c_int, 16 * 1024)),
-        ) catch {};
+        // No SO_RCVBUF/SO_SNDBUF caps: setting them disables TCP
+        // autotuning, and the old 16 KiB request (32 KiB effective)
+        // throttled every reply over ~64 KiB into ~40 ms
+        // delayed-ACK quanta (measured loopback: 64 KiB GET
+        // 41 ms, 256 KiB 164 ms, 1 MiB 536 ms) and capped pub/sub
+        // delivery the same way. Idle connections pin no kernel
+        // buffer memory either way -- sndbuf/rcvbuf are caps, not
+        // allocations -- so autotuning costs nothing at 500k held
+        // sockets and grows only for connections actually moving
+        // large values. Slow-reader memory stays bounded by the
+        // user-space caps (read_pause_bytes, push queue caps).
         const addr = sys.ipv4Any(port);
         try sys.bind(listen_fd, @ptrCast(&addr), @sizeOf(sys.SockaddrIn));
         try sys.listen(listen_fd, 65535);
@@ -884,9 +911,11 @@ pub const EpollServer = struct {
     /// Signals the wake eventfd only on empty->non-empty, so
     /// a fan-out burst costs one write syscall per reactor.
     fn enqueueInbox(self: *EpollServer, msg: InboxMsg) void {
+        _ = self.inbox_bytes.fetchAdd(msg.bytes.len, .monotonic);
         self.inbox_mutex.lock();
         const was_empty = self.inbox.items.len == 0;
         self.inbox.append(self.allocator, msg) catch {
+            _ = self.inbox_bytes.fetchSub(msg.bytes.len, .monotonic);
             self.inbox_mutex.unlock();
             self.allocator.free(msg.bytes);
             if (msg.sub) |sub| {
@@ -918,6 +947,7 @@ pub const EpollServer = struct {
         }
         defer msgs.deinit(self.allocator);
         for (msgs.items) |msg| {
+            _ = self.inbox_bytes.fetchSub(msg.bytes.len, .monotonic);
             // v2 pushes queued before an unsubscribe are dropped
             // here (active flag), never delivered after the ack.
             const deliverable = if (msg.v2sub) |sub|
@@ -928,7 +958,18 @@ pub const EpollServer = struct {
                 if (self.validRef(msg.ref)) |id| self.markDead(id);
             } else if (deliverable) {
                 if (self.validRef(msg.ref)) |id| {
-                    if (self.appendReplyBytes(id, msg.bytes)) {
+                    // Slow-consumer bound on unsent bytes: the
+                    // inbox cap alone resets at drain, so without
+                    // this a non-reading subscriber's out buffer
+                    // grew without bound. Disconnect visibly
+                    // (v2 seq gap / v1 close) instead of dropping
+                    // silently. Pacing keeps fast subscribers'
+                    // pending near zero between flushes.
+                    if (self.pendingOut(self.slotPtr(id)) + msg.bytes.len >
+                        max_sub_pending_bytes)
+                    {
+                        self.markDead(id);
+                    } else if (self.appendReplyBytes(id, msg.bytes)) {
                         self.markDirtyAssumePending(id);
                         // Pushes count toward output backpressure:
                         // pause reads until the queue drains.
@@ -1401,7 +1442,8 @@ pub const EpollServer = struct {
             // flush barrier in the run loop. The executor may
             // write through host imports, so every executor line
             // counts as a WAL write for the barrier.
-            self.wrote_wal = true;
+            self.round_durability = @max(self.round_durability, 2);
+            self.store.noteBarrierRequired();
             const out_buf = self.replyTarget(id) catch {
                 self.markDead(id);
                 return .dead;
@@ -1441,7 +1483,7 @@ pub const EpollServer = struct {
         else
             null;
         if (parsed.args_valid) switch (parsed.kind) {
-            .set, .del, .incr, .incrby, .decr, .addset, .delset, .expire, .hset, .hdel, .hincrby => self.wrote_wal = true,
+            .set, .del, .incr, .incrby, .decr, .addset, .delset, .expire, .hset, .hdel, .hincrby => self.round_durability = @max(self.round_durability, 2),
             else => {},
         };
         // Pass 5: every command executes directly on this reactor
@@ -1649,15 +1691,14 @@ pub const EpollServer = struct {
                             buffered,
                             out_buf,
                             sys.milliNow(),
-                            command_cap - commands,
+                            @min(command_cap - commands, 256),
                         ) catch {
                             self.finalizeReply(id);
                             self.markDead(id);
                             return commands;
                         };
                         self.finalizeReply(id);
-                        if (result.wrote_wal) self.wrote_wal = true;
-                        if (result.required_durability >= 3) self.need_fsync = true;
+                        self.round_durability = @max(self.round_durability, result.required_durability);
                         commands += result.frames;
                         if (result.frames > 0) self.markDirtyAssumePending(id);
                         // Advance consumption (re-fetch: feed may
@@ -1765,15 +1806,14 @@ pub const EpollServer = struct {
                 self.scratch_in[0..n],
                 out_buf,
                 sys.milliNow(),
-                command_cap - commands,
+                @min(command_cap - commands, 256),
             ) catch {
                 self.finalizeReply(id);
                 self.markDead(id);
                 return commands;
             };
             self.finalizeReply(id);
-            if (result.wrote_wal) self.wrote_wal = true;
-            if (result.required_durability >= 3) self.need_fsync = true;
+            self.round_durability = @max(self.round_durability, result.required_durability);
             commands += result.frames;
             if (result.frames > 0) self.markDirtyAssumePending(id);
             if (result.close_after_send) {
@@ -1880,6 +1920,11 @@ pub const EpollServer = struct {
                         slot.flags.close_after_send = true;
                         break;
                     }
+                    // Push pacing: end the visit so processReady
+                    // drains/sends queued deliveries before a
+                    // pipelined PUBLISH burst overflows them.
+                    if (self.inbox_bytes.load(.monotonic) >= push_flush_bytes)
+                        break;
                     continue;
                 }
                 if (buffered.len > max_line_len) {
@@ -1927,6 +1972,7 @@ pub const EpollServer = struct {
                     slot.flags.v2_mode = true;
             }
             var quit = false;
+            var yield_visit = false;
             while (commands < command_cap and !slot.flags.v2_mode) {
                 if (self.outputFull(id)) break;
                 const nl = simd_mod.indexOfNewline(data) orelse break;
@@ -1940,6 +1986,10 @@ pub const EpollServer = struct {
                 commands += 1;
                 if (outcome == .quit) {
                     quit = true;
+                    break;
+                }
+                if (self.inbox_bytes.load(.monotonic) >= push_flush_bytes) {
+                    yield_visit = true;
                     break;
                 }
             }
@@ -1973,6 +2023,7 @@ pub const EpollServer = struct {
             } else if (slot.flags.v2_mode) {
                 // Upgraded with nothing after the HELLO 2 line.
             }
+            if (yield_visit) break;
         }
 
         const slot = self.slotPtr(id);
@@ -2007,9 +2058,44 @@ pub const EpollServer = struct {
         return simd_mod.indexOfNewline(buffered) != null;
     }
 
+    /// Durability barrier for replies produced since the last
+    /// one. Runs only when the batch reached L2 (L3 fdatasyncs)
+    /// or another reactor/thread's L2/L3 or replicated write
+    /// may be visible to these replies (barrierSeq /
+    /// externalWalSeq changed). L0/L1-only batches skip it and
+    /// ack from memory / the WAL pending buffer; the WAL sync
+    /// tick writes those records within ~2 ms. On flush failure
+    /// the replies must never send: return the error, the
+    /// reactor exits (no false acks).
+    fn flushBarrier(self: *EpollServer) !void {
+        const external_seq = self.store.externalWalSeq();
+        const barrier_seq = self.store.barrierSeq();
+        if (self.round_durability >= 2 or
+            external_seq != self.seen_external_seq or
+            barrier_seq != self.seen_barrier_seq)
+        {
+            const flush_result = if (self.round_durability >= 3)
+                self.store.flushAndSyncWal()
+            else
+                self.store.flushWalForReplies();
+            flush_result catch |err| {
+                std.debug.print("wal: flush failed: {}; exiting\n", .{err});
+                return err;
+            };
+            self.seen_external_seq = external_seq;
+            self.seen_barrier_seq = barrier_seq;
+        } else {
+            // Inline-fallback WAL (no sync thread): drive its
+            // due flush so L0/L1 records still reach the kernel.
+            self.store.syncWalIfDue() catch {};
+        }
+        self.round_durability = 0;
+    }
+
     fn processReady(self: *EpollServer) !usize {
         var visits: usize = 0;
         var commands: usize = 0;
+        var commands_at_flush: usize = 0;
         const round_start_ms: i64 = if (self.round_time_budget_ms > 0)
             sys.milliNow()
         else
@@ -2087,6 +2173,21 @@ pub const EpollServer = struct {
             {
                 self.queueReady(id);
             }
+            // Push pacing: drain+send queued deliveries mid-round
+            // instead of after up to 32k commands. A pipelined
+            // PUBLISH burst otherwise overflows subscriber queues
+            // before the first drain, dropping/disconnecting even
+            // fast subscribers. Also bounds reply-slab growth on
+            // long rounds. Barrier first: no reply sends early.
+            if (self.inbox_bytes.load(.monotonic) >= push_flush_bytes or
+                (commands - commands_at_flush >= 1024 and
+                    self.inbox_bytes.load(.monotonic) > 0))
+            {
+                try self.flushBarrier();
+                self.drainInbox();
+                self.sendDirty();
+                commands_at_flush = commands;
+            }
         }
         if (self.ready_head == self.ready_tail) {
             self.ready_head = 0;
@@ -2098,42 +2199,7 @@ pub const EpollServer = struct {
             self.acceptReady();
         }
 
-        // Durability barrier for this batch: WAL records reach
-        // the kernel before any reply produced above is sent.
-        // Skipped only when this round provably appended nothing
-        // and no other writer can have: single-reactor mode, no
-        // mutation/executor line this round (wrote_wal), and no
-        // replicated write since the last barrier
-        // (externalWalSeq — gossip flushes its own records, but
-        // a read here may have observed one before that flush
-        // landed). Multi-reactor rounds always barrier: another
-        // reactor's unflushed record may already be visible to
-        // this round's reads. The barrier itself is one atomic
-        // load when nothing is pending (wal.zig fast path).
-        const external_seq = self.store.externalWalSeq();
-        if (self.wrote_wal or self.multi_reactor or self.need_fsync or
-            external_seq != self.seen_external_seq)
-        {
-            // A flush failure (e.g. error.NoSpaceLeft on a full
-            // data dir) must be named as a WAL failure, not
-            // surface as an opaque reactor error, and the
-            // replies produced above must never be sent: return
-            // the error before sendDirty, the reactor exits.
-            // L3 (WAL_FSYNCED) requests barrier through
-            // fdatasync before their replies send (spec 19);
-            // everything else takes the L2 kernel-write barrier.
-            const flush_result = if (self.need_fsync)
-                self.store.flushAndSyncWal()
-            else
-                self.store.flushWalForReplies();
-            flush_result catch |err| {
-                std.debug.print("wal: flush failed: {}; exiting\n", .{err});
-                return err;
-            };
-            self.seen_external_seq = external_seq;
-        }
-        self.wrote_wal = false;
-        self.need_fsync = false;
+        try self.flushBarrier();
         return visits + commands;
     }
 

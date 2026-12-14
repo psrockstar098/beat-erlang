@@ -264,7 +264,11 @@ pub const UringServer = struct {
     push_mutex: sys.Mutex = .{},
     push_inbox: std.ArrayList(PushMsg) = .empty,
     v2_conn_count: usize = 0,
-    need_fsync: bool = false,
+    /// Highest durability executed since last barrier (see
+    /// event_loop round_durability); seen_* mirror its seqs.
+    round_durability: u8 = 0,
+    seen_barrier_seq: u64 = 0,
+    seen_external_seq: u64 = 0,
     timeout_pending: bool = false,
     timeout_ts: linux.kernel_timespec = .{ .sec = 0, .nsec = 2_000_000 },
     crashes: std.atomic.Value(u64) = .init(0),
@@ -291,13 +295,11 @@ pub const UringServer = struct {
         errdefer sys.close(fd);
         try posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1)));
         if (opts.reuse_port) try sys.setReusePort(fd);
-        // Inherited by accepted sockets: no per-accept setsockopt,
-        // small kernel buffers (same reasoning as event_loop pass 6:
-        // 16 KiB requested = 32 KiB effective, autotuning off, so
-        // 350k sockets do not pin autotuned kernel memory).
+        // Inherited by accepted sockets: no per-accept setsockopt.
+        // No SO_RCVBUF/SO_SNDBUF caps (autotuning stays on): the
+        // old 32 KiB effective sndbuf paced large replies in
+        // ~40 ms delayed-ACK quanta; see event_loop initOptions.
         sys.setTcpNoDelay(fd);
-        posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVBUF, &std.mem.toBytes(@as(c_int, 16 * 1024))) catch {};
-        posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDBUF, &std.mem.toBytes(@as(c_int, 16 * 1024))) catch {};
         const addr = sys.ipv4Any(port);
         try sys.bind(fd, @ptrCast(&addr), @sizeOf(sys.SockaddrIn));
         try sys.listen(fd, 65535);
@@ -558,10 +560,17 @@ pub const UringServer = struct {
                 continue;
             }
             if (deliverable) {
-                conn.?.out_buf.appendSlice(self.allocator, msg.bytes) catch {
+                // Slow-consumer unsent cap (see event_loop
+                // max_sub_pending_bytes): disconnect visibly
+                // instead of unbounded out_buf growth.
+                if (conn.?.unsent() + msg.bytes.len > 1024 * 1024) {
                     self.closeConn(msg.fd);
-                };
-                if (self.conns.get(msg.fd)) |live| self.queuePendingSend(live);
+                } else {
+                    conn.?.out_buf.appendSlice(self.allocator, msg.bytes) catch {
+                        self.closeConn(msg.fd);
+                    };
+                    if (self.conns.get(msg.fd)) |live| self.queuePendingSend(live);
+                }
             }
             self.allocator.free(msg.bytes);
             _ = msg.sub.queued_bytes.fetchSub(msg.bytes.len, .monotonic);
@@ -676,7 +685,7 @@ pub const UringServer = struct {
             sys.milliNow(),
             32,
         ) catch return false;
-        if (result.required_durability >= 3) self.need_fsync = true;
+        self.round_durability = @max(self.round_durability, result.required_durability);
         if (result.consumed > 0) {
             const rest_len = conn.line_buf.items.len - result.consumed;
             std.mem.copyForwards(
@@ -710,22 +719,22 @@ pub const UringServer = struct {
         };
     }
 
-    /// After a CQE batch: ONE WAL barrier for every queued reply,
-    /// then queue every send SQE. The next loop iteration's single
-    /// submit_and_wait enters the kernel once for all of them.
-    /// L3 in the batch fdatasyncs (flushAndSyncWal); everything
-    /// else barriers to WAL-written. A barrier failure closes
-    /// the batch's connections: no reply may go out unacked.
+    /// After a CQE batch: ONE WAL barrier for every queued reply
+    /// that needs one, then queue every send SQE. L3 fdatasyncs,
+    /// L2 (incl. v1 mutations, via barrierSeq) writes to kernel,
+    /// L0/L1-only batches ack without waiting (WAL sync tick
+    /// flushes). A barrier failure closes the batch's
+    /// connections: no reply may go out unacked.
     fn flushPendingSends(self: *UringServer) void {
         self.drainPushes();
         if (self.pending_sends.items.len == 0) {
             // An L3 executed while its conn's send was in flight
-            // sets need_fsync before its reply can queue; honour
-            // the fsync now rather than leaking it into a later
-            // batch (the reply itself still waits for the send
-            // drain + its own barrier, so this is conservative).
-            if (self.need_fsync) {
-                self.need_fsync = false;
+            // raises round_durability before its reply can queue;
+            // honour the fsync now rather than leaking it into a
+            // later batch (the reply itself still waits for the
+            // send drain + its own barrier, so conservative).
+            if (self.round_durability >= 3) {
+                self.round_durability = 0;
                 self.store.flushAndSyncWal() catch {};
             }
             return;
@@ -740,11 +749,21 @@ pub const UringServer = struct {
             var batch: std.ArrayList(*Conn) = .empty;
             std.mem.swap(std.ArrayList(*Conn), &batch, &self.pending_sends);
             defer batch.deinit(self.allocator);
-            const flush_result = if (self.need_fsync)
+            const barrier_seq = self.store.barrierSeq();
+            const external_seq = self.store.externalWalSeq();
+            const flush_result = if (self.round_durability >= 3)
                 self.store.flushAndSyncWal()
-            else
-                self.store.flushWalForReplies();
-            self.need_fsync = false;
+            else if (self.round_durability >= 2 or
+                barrier_seq != self.seen_barrier_seq or
+                external_seq != self.seen_external_seq)
+                self.store.flushWalForReplies()
+            else blk: {
+                self.store.syncWalIfDue() catch {};
+                break :blk @as(anyerror!void, {});
+            };
+            self.round_durability = 0;
+            self.seen_barrier_seq = barrier_seq;
+            self.seen_external_seq = external_seq;
             flush_result catch {
                 for (batch.items) |conn| {
                     if (conn.in_pending) self.closeConn(conn.fd);

@@ -69,8 +69,10 @@ Semantics notes:
 - MEMBERS/SCAN are paged: body = `next_cursor u64` + ARRAY;
   cursor is an offset into the sorted snapshot list (0 = done).
   A page may be short when the negotiated frame cap binds.
-- TTL/EXPIRE are milliseconds. Empty value is VALUE len 0,
-  distinct from NULL.
+- TTL/EXPIRE are milliseconds. **Cap: `ttl_ms` 1…2147483647
+  (≈24.8 days max, spec §23)** — refresh or omit expiry for
+  longer retention. Empty value is VALUE len 0, distinct
+  from NULL.
 
 ## Durability (spec §19)
 
@@ -78,11 +80,16 @@ Levels: L0 `APPLIED_MEMORY`, L1 `WAL_BUFFERED`, L2
 `WAL_WRITTEN`, L3 `WAL_FSYNCED`. With a WAL, default is L2 and
 max is L3; without a WAL (`--no-wal`) default/max are L0 and
 requesting above max is `DURABILITY_UNSUPPORTED NOT_EXECUTED`.
-The serving loop barriers every round to L2 before replies send;
-an L3 request fdatasyncs before its reply. Write replies carry
-the achieved-level extension when DURABILITY_LEVELS negotiated.
-Achieved is never below requested; it may exceed it (the round
-barrier already reached L2).
+Each reply batch barriers only to its highest requested level:
+L0/L1 ack without waiting for the kernel write (the WAL
+background thread writes buffered records within ~2 ms, so an
+L0/L1 write is lost only if the process dies in that window),
+L2 waits for the kernel write (survives SIGKILL), L3 fdatasyncs
+(survives power loss). v1 mutations are always L2. A batch
+mixing levels barriers to the highest present. Write replies
+carry the achieved-level extension when DURABILITY_LEVELS
+negotiated; achieved is never below requested (a mixed batch
+may over-deliver an L0/L1 op, reported as requested).
 
 ## Idempotency
 
@@ -149,10 +156,13 @@ this exact file; there is one copy.
 - VM mode: v1 only (above).
 - AUTH per-source rate limiting not implemented (per-connection
   is).
-- Push queue overflow (256 KiB queued) disconnects the slow
-  subscriber (spec §8); a single push larger than a subscriber's
+- Push queue overflow (256 KiB queued, or 1 MiB unsent on the
+  connection) disconnects the slow subscriber (spec §8) —
+  never a silent drop; a single push larger than a subscriber's
   negotiated cap is dropped for that subscriber only (visible
-  sequence gap).
+  sequence gap, surfaced by SDK `onGap`/`on_gap`). Publish
+  bursts are paced (mid-round drain+send), so burst size alone
+  does not overflow a fast subscriber.
 - Channel sequence map is bounded at 65,536 channels with
   sampled least-recently-published eviction; an evicted
   channel's sequence restarts at 1 (a visible reset, like an
