@@ -229,6 +229,27 @@ as replies arrive. A handler-only subscription does not queue
 messages; an async iterator receives messages from its creation
 onward (create it before publishing if you need every message).
 
+Ultra pass (2026-12-14): varying-key hot ops encode straight
+into the frame buffer (one allocation, no intermediate key/value
+Buffers); array-form pipelines/batches of plain hot descriptors
+reuse prepared frames instead of re-encoding per call; a
+sequential caller after a burst decays the coalescing peak after
+a short idle streak and returns to single-flight; drained
+pending rings, oversize TX slabs, and burst-sized queue arrays
+release their capacity so idle clients do not retain burst
+memory; v1 pub/sub delivery parses without regex and small
+values carved from large reply chunks are flattened so they
+cannot pin the chunk. Numbers vs both raw baselines (per-op and
+competent same-shape batched), Node + Bun:
+`bench/RESULTS-ultra.md`.
+
+Scale proof is a CI job against the real server, not a laptop
+number: with limits raised (`ulimit -n`, `ip_local_port_range`,
+`somaxconn`), run
+`BEAT_ADDR=127.0.0.1:5555 node bench/scale-v2.mjs --levels 100,500,1000,2000,5000,10000,20000,50000 --out scale.json`.
+Every level holds all connections open at once; the bench exits
+nonzero if any level is not fully held with zero errors.
+
 Tests: `npm run test:v2` (golden vectors + mock). Real server:
 `BEAT_ADDR=127.0.0.1:5555 node test/real-v2.mjs`. Bench vs raw:
 `npm run bench:v2` (see `bench/RESULTS-v2.md`).

@@ -403,3 +403,35 @@ test("subscribe: handler-only does not queue; late iterator gets new msgs", () =
     await sub.close();
     await c.close();
   }));
+
+test("ultra: varying keys, seq after burst, array pipeline, hot-arg validation", () =>
+  withMock({}, async (port) => {
+    const c = await ClientV2.connect({ port, decode: "utf8" });
+    // Varying-key direct encode (unicode key/value byte lengths).
+    for (let i = 0; i < 50; i++) await c.set(`kéy-${i}`, `vál-${i}`);
+    for (let i = 0; i < 50; i++) assert.equal(await c.get(`kéy-${i}`), `vál-${i}`);
+    // Burst teaches coalescing; sequential ops after it still work
+    // (idle-streak peak decay) and a second burst still coalesces.
+    const burst = await Promise.all(Array.from({ length: 64 }, () => c.get("kéy-1")));
+    assert.ok(burst.every((v) => v === "vál-1"));
+    for (let i = 0; i < 10; i++) assert.equal(await c.get("kéy-2"), "vál-2");
+    const burst2 = await Promise.all(Array.from({ length: 64 }, (_, i) => c.incr("ctr")));
+    assert.equal(Math.max(...burst2), 64);
+    // Array-form pipeline of plain hot descriptors (prepared frames).
+    const res = await c.pipeline([
+      { name: "set", key: "pk", value: "pv" },
+      { name: "get", key: "pk" },
+      { name: "incr", key: "ctr" },
+      { name: "del", key: "pk" },
+      { name: "get", key: "pk" },
+    ]);
+    assert.deepEqual(res.map((r) => r.value), [undefined, "pv", 65, 1, null]);
+    const bres = await c.batch([{ name: "get", key: "kéy-3" }, { name: "publish", channel: "ch", message: "hi" }]);
+    assert.equal(bres[0].value, "vál-3");
+    // Hot-arg validation mirrors the general encoder.
+    await assert.rejects(c.get(""), /must not be empty/);
+    await assert.rejects(c.publish("", "x"), /must not be empty/);
+    await assert.rejects(c.set("k", "x".repeat(1024 * 1024 + 1)), /max_value/);
+    assert.equal(await c.get("kéy-4"), "vál-4"); // connection still usable
+    await c.close();
+  }));

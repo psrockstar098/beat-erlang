@@ -412,6 +412,33 @@ const OPCODE = { ping: OP.PING, get: OP.GET, set: OP.SET, del: OP.DEL, incr: OP.
   hdel: OP.HDEL, hgetall: OP.HGETALL, hlen: OP.HLEN, hincrby: OP.HINCRBY,
   scan: OP.SCAN, mget: OP.MGET, mset: OP.MSET };
 
+// Module-level validators: encodeOp runs per non-hot op, and
+// per-call closures for these measured as pure allocation churn.
+function keyOf(lim, v, what = "key", allowEmpty = false) {
+  const b = toBytes(v, what);
+  if (!allowEmpty && b.length === 0) throw localErr(`${what} must not be empty`);
+  if (b.length > lim.maxKey) throw localErr(`${what} ${b.length} > max_key ${lim.maxKey}`, 10);
+  return b;
+}
+function valueOf(lim, v, what = "value") {
+  const b = toBytes(v, what);
+  if (b.length > lim.maxValueToServer)
+    throw localErr(`${what} ${b.length} > max_value ${lim.maxValueToServer}`, 10);
+  return b;
+}
+function ttlVal(d) {
+  const t = d.ttlMs;
+  if (!Number.isInteger(t) || t < 1 || t > 2147483647)
+    throw localErr("ttlMs must be 1..2147483647 (spec 23)");
+  return t;
+}
+function pageOf(d) {
+  const count = d.count ?? 1000;
+  if (!Number.isInteger(count) || count < 1 || count > 10000)
+    throw localErr("count must be 1..10000");
+  const b = Buffer.allocUnsafe(12);
+  b.writeBigUInt64LE(BigInt(d.cursor ?? 0)); writeU32(b, 8, count); return b;
+}
 function encodeOp(d, lim) {
   const name = d.name, opts = d.opts ?? {};
   const opcode = OPCODE[name];
@@ -420,71 +447,46 @@ function encodeOp(d, lim) {
     throw localErr(`QUIET not legal on ${name} (spec 5)`);
   if (opts.idempotencyKey !== undefined && !IDEM_OK.has(name))
     throw localErr(`idempotencyKey not legal on ${name} (single-key writes only, spec 18)`);
-  const keyOf = (v, what = "key", allowEmpty = false) => {
-    const b = toBytes(v, what);
-    if (!allowEmpty && b.length === 0) throw localErr(`${what} must not be empty`);
-    if (b.length > lim.maxKey) throw localErr(`${what} ${b.length} > max_key ${lim.maxKey}`, 10);
-    return b;
-  };
-  const valueOf = (v, what = "value") => {
-    const b = toBytes(v, what);
-    if (b.length > lim.maxValueToServer)
-      throw localErr(`${what} ${b.length} > max_value ${lim.maxValueToServer}`, 10);
-    return b;
-  };
-  const ttlVal = () => {
-    const t = d.ttlMs;
-    if (!Number.isInteger(t) || t < 1 || t > 2147483647)
-      throw localErr("ttlMs must be 1..2147483647 (spec 23)");
-    return t;
-  };
-  const pageOf = () => {
-    const count = d.count ?? 1000;
-    if (!Number.isInteger(count) || count < 1 || count > 10000)
-      throw localErr("count must be 1..10000");
-    const b = Buffer.allocUnsafe(12);
-    b.writeBigUInt64LE(BigInt(d.cursor ?? 0)); writeU32(b, 8, count); return b;
-  };
   let key = null, args = null;
   switch (name) {
     case "ping": args = d.payload != null ? toBytes(d.payload, "payload") : null; break;
     case "get": case "del": case "incr": case "card": case "ttl": case "hgetall": case "hlen":
-      key = keyOf(d.key); break;
-    case "set": key = keyOf(d.key); args = valueOf(d.value); break;
+      key = keyOf(lim, d.key); break;
+    case "set": key = keyOf(lim, d.key); args = valueOf(lim, d.value); break;
     case "incrby": case "decrby": case "setctr":
-      key = keyOf(d.key); args = i64buf(d.delta ?? d.value, "delta"); break;
+      key = keyOf(lim, d.key); args = i64buf(d.delta ?? d.value, "delta"); break;
     case "addset": case "delset": case "hasset":
-      key = keyOf(d.key); args = u16len(toBytes(d.member, "member"), "member"); break;
-    case "members": key = keyOf(d.key); args = pageOf(); break;
-    case "scan": key = keyOf(d.key ?? "", "prefix", true); args = pageOf(); break;
-    case "expire": key = keyOf(d.key); args = i64buf(ttlVal(), "ttlMs"); break;
+      key = keyOf(lim, d.key); args = u16len(toBytes(d.member, "member"), "member"); break;
+    case "members": key = keyOf(lim, d.key); args = pageOf(d); break;
+    case "scan": key = keyOf(lim, d.key ?? "", "prefix", true); args = pageOf(d); break;
+    case "expire": key = keyOf(lim, d.key); args = i64buf(ttlVal(d), "ttlMs"); break;
     case "setex": {
-      key = keyOf(d.key);
-      const v = valueOf(d.value);
+      key = keyOf(lim, d.key);
+      const v = valueOf(lim, d.value);
       args = Buffer.allocUnsafe(8 + v.length);
-      args.writeBigInt64LE(BigInt(ttlVal())); v.copy(args, 8);
+      args.writeBigInt64LE(BigInt(ttlVal(d))); v.copy(args, 8);
       break;
     }
     case "addsetex": {
-      key = keyOf(d.key);
+      key = keyOf(lim, d.key);
       const m = toBytes(d.member, "member");
       args = Buffer.allocUnsafe(10 + m.length);
-      args.writeBigInt64LE(BigInt(ttlVal()));
+      args.writeBigInt64LE(BigInt(ttlVal(d)));
       putU16Len(args, 8, m, "member");
       break;
     }
     case "publish": {
-      key = keyOf(d.channel, "channel");
+      key = keyOf(lim, d.channel, "channel");
       const m = toBytes(d.message, "message");
       if (m.length > lim.maxPushPayload)
         throw localErr(`publish payload ${m.length} > max_push_payload ${lim.maxPushPayload}`, 10);
       args = m; break;
     }
-    case "subscribe": key = keyOf(d.channel, "channel"); break;
-    case "psubscribe": key = keyOf(d.pattern, "pattern"); break;
+    case "subscribe": key = keyOf(lim, d.channel, "channel"); break;
+    case "psubscribe": key = keyOf(lim, d.pattern, "pattern"); break;
     case "unsubscribe":
-      key = d.channel != null ? keyOf(d.channel, "channel") : null; break;
-    case "channels": key = d.pattern != null ? keyOf(d.pattern, "pattern") : null; break;
+      key = d.channel != null ? keyOf(lim, d.channel, "channel") : null; break;
+    case "channels": key = d.pattern != null ? keyOf(lim, d.pattern, "pattern") : null; break;
     case "stats": case "quit": break;
     case "auth": {
       const t = toBytes(d.token, "token");
@@ -495,16 +497,16 @@ function encodeOp(d, lim) {
       args = Buffer.allocUnsafe(4); writeU32(args, 0, d.targetId ?? 0); break;
     }
     case "hset": {
-      key = keyOf(d.key);
-      const f = toBytes(d.field, "field"), v = valueOf(d.value);
+      key = keyOf(lim, d.key);
+      const f = toBytes(d.field, "field"), v = valueOf(lim, d.value);
       args = Buffer.allocUnsafe(2 + f.length + v.length);
       v.copy(args, putU16Len(args, 0, f, "field"));
       break;
     }
     case "hget": case "hdel":
-      key = keyOf(d.key); args = u16len(toBytes(d.field, "field"), "field"); break;
+      key = keyOf(lim, d.key); args = u16len(toBytes(d.field, "field"), "field"); break;
     case "hincrby": {
-      key = keyOf(d.key);
+      key = keyOf(lim, d.key);
       const f = toBytes(d.field, "field"), delta = i64buf(d.delta, "delta");
       args = Buffer.allocUnsafe(2 + f.length + 8);
       delta.copy(args, putU16Len(args, 0, f, "field"));
@@ -519,7 +521,7 @@ function encodeOp(d, lim) {
       const kbs = new Array(keys.length);
       let total = 4;
       for (let i = 0; i < keys.length; i++) {
-        kbs[i] = keyOf(keys[i]);
+        kbs[i] = keyOf(lim, keys[i]);
         if (kbs[i].length > 0xffff) throw localErr(`key too long (${kbs[i].length} > 65535)`, 10);
         total += 2 + kbs[i].length;
       }
@@ -535,7 +537,7 @@ function encodeOp(d, lim) {
       const flat = new Array(pairs.length * 2);
       let total = 4;
       for (let i = 0; i < pairs.length; i++) {
-        const kb = keyOf(pairs[i][0]), vb = valueOf(pairs[i][1]);
+        const kb = keyOf(lim, pairs[i][0]), vb = valueOf(lim, pairs[i][1]);
         if (kb.length > 0xffff) throw localErr(`key too long (${kb.length} > 65535)`, 10);
         flat[i * 2] = kb; flat[i * 2 + 1] = vb;
         total += 2 + kb.length + 4 + vb.length;
@@ -557,25 +559,29 @@ function encodeOp(d, lim) {
     throw localErr(`frame body exceeds max_frame_body_to_server ${lim.maxFrameBodyToServer}`, 10);
   return frame;
 }
+const HASH_OPS = new Set(["hset", "hget", "hdel", "hgetall", "hlen", "hincrby"]);
 function featureGate(d, features) {
-  const opts = d.opts ?? {};
-  if (!opts.quiet && opts.id == null && opts.deadlineMs === undefined &&
-      opts.idempotencyKey === undefined && opts.durability === undefined &&
-      !["hset","hget","hdel","hgetall","hlen","hincrby","mget","mset","auth"].includes(d.name))
-    return;
-  const need = [];
-  if (opts.quiet) need.push(FEATURE.QUIET);
-  if (opts.id != null) need.push(FEATURE.HAS_ID);
-  if (opts.deadlineMs !== undefined) need.push(FEATURE.DEADLINE);
-  if (opts.idempotencyKey !== undefined) need.push(FEATURE.IDEMPOTENCY);
-  if (opts.durability !== undefined) need.push(FEATURE.DURABILITY_LEVELS);
-  if (["hset","hget","hdel","hgetall","hlen","hincrby"].includes(d.name)) need.push(FEATURE.HASH_OPS);
-  if (d.name === "mget" || d.name === "mset") need.push(FEATURE.MGET_MSET);
-  if (d.name === "auth") need.push(FEATURE.AUTH);
-  for (const f of need)
-    if (!(features & f))
-      throw new BeatV2Error("server", "beat v2: FEATURE not negotiated",
-        { code: 5, executionState: "NOT_EXECUTED", details: { missingFeatures: f } });
+  // Plain hot ops are the common case: one Set probe, no array
+  // literal or need-list allocation per op.
+  const opts = d.opts;
+  if (!opts) {
+    if (!HASH_OPS.has(d.name) && d.name !== "mget" && d.name !== "mset" && d.name !== "auth")
+      return;
+  }
+  const o = opts ?? {};
+  let need = 0;
+  if (o.quiet) need |= FEATURE.QUIET;
+  if (o.id != null) need |= FEATURE.HAS_ID;
+  if (o.deadlineMs !== undefined) need |= FEATURE.DEADLINE;
+  if (o.idempotencyKey !== undefined) need |= FEATURE.IDEMPOTENCY;
+  if (o.durability !== undefined) need |= FEATURE.DURABILITY_LEVELS;
+  if (HASH_OPS.has(d.name)) need |= FEATURE.HASH_OPS;
+  if (d.name === "mget" || d.name === "mset") need |= FEATURE.MGET_MSET;
+  if (d.name === "auth") need |= FEATURE.AUTH;
+  const missing = need & ~features;
+  if (missing)
+    throw new BeatV2Error("server", "beat v2: FEATURE not negotiated",
+      { code: 5, executionState: "NOT_EXECUTED", details: { missingFeatures: missing & -missing } });
 }
 
 // Expect codes for the hot paths (string expects stay for descriptors).
@@ -603,7 +609,13 @@ class Ring {
     const x = this.buf[this.head];
     this.buf[this.head] = undefined;
     this.head = (this.head + 1) & this.mask;
-    this.count--;
+    // A drained ring releases burst capacity: retaining a
+    // 2048-slot array per idle client is 16KB x connection count.
+    // Regrowth is a few doublings per burst round, measured noise
+    // against the retained bytes at many-connection scale.
+    if (--this.count === 0 && this.buf.length > 256) {
+      this.buf = new Array(64); this.mask = 63; this.head = this.tail = 0;
+    }
     return x;
   }
   at(i) { return this.buf[(this.head + i) & this.mask]; }
@@ -837,11 +849,18 @@ export class ClientV2 {
   get pendingCount() { return (this.#pending?.count ?? 0) + (this.#outbox?.length ?? 0) + (this.#sResolve ? 1 : 0); }
   get #idle() { return !this.#sResolve && !this.#outbox?.length && !this.#pending?.count; }
   #ring() { return this.#pending ??= new Ring(); }
+  // One limits object per client, refreshed when HELLO lands:
+  // encode paths read it per op and must not allocate it per op.
+  #limCache = { maxKey: 1024, maxValueToServer: MAX_VALUE,
+    maxFrameBodyToServer: MAX_FRAME, maxPushPayload: MAX_PUSH };
   get #lim() {
-    const h = this.hello;
-    return h ? { maxKey: h.maxKey, maxValueToServer: h.maxValueToServer,
-        maxFrameBodyToServer: h.maxFrameBodyToServer, maxPushPayload: h.maxPushPayload }
-      : { maxKey: 1024, maxValueToServer: MAX_VALUE, maxFrameBodyToServer: MAX_FRAME, maxPushPayload: MAX_PUSH };
+    const h = this.hello, c = this.#limCache;
+    if (h && c.hello !== h) {
+      c.hello = h;
+      c.maxKey = h.maxKey; c.maxValueToServer = h.maxValueToServer;
+      c.maxFrameBodyToServer = h.maxFrameBodyToServer; c.maxPushPayload = h.maxPushPayload;
+    }
+    return c;
   }
   get #decode() { return this.#opts.decode === "utf8"; }
 
@@ -1005,6 +1024,15 @@ export class ClientV2 {
   // Busy: entry, direct write at low concurrency, coalescing
   // outbox under real concurrency. Caller checked !closed && !opts.
   #fastOp(frame, expect, mutation, name) {
+    // A burst teaches peak>=8 and coalescing stays on for the
+    // next burst round (its first op is the only idle-issued
+    // one, so the streak never builds). A sequential caller
+    // issues every op idle: after a short streak the peak
+    // decays and single-flight resumes instead of paying an
+    // entry allocation plus a microtask on every op forever.
+    if (this.#idle) {
+      if (++this.#idleStreak >= 4) this.#peak = 0;
+    } else this.#idleStreak = 0;
     if (this.#peak < 8 && this.#idle) {
       return new Promise((resolve, reject) => {
         this.#sResolve = resolve; this.#sReject = reject;
@@ -1092,8 +1120,12 @@ export class ClientV2 {
     this.#pushOut(en);
   }
   #peak = 0; // peak in-flight on this connection (flush policy)
+  #idleStreak = 0; // consecutive ops issued on an idle connection
   #pushOut(en) {
     if (this.#closed) { this.#failEntry(en, new BeatV2Error("closed", "beat v2: client is closed"), false); return; }
+    const wasIdle = !this.#sResolve && !this.#pending?.count && !this.#outbox?.length;
+    if (wasIdle) { if (++this.#idleStreak >= 4) this.#peak = 0; }
+    else this.#idleStreak = 0;
     (this.#outbox ??= []).push(en);
     const total = (this.#pending?.count ?? 0) + this.#outbox.length;
     if (total > this.#peak) this.#peak = total;
@@ -1152,7 +1184,12 @@ export class ClientV2 {
     return [Buffer.allocUnsafe(len), null];
   }
   #txCommit(view, slot) {
-    if (slot) this.#sock.write(view, () => { slot.busy = false; });
+    if (slot) this.#sock.write(view, () => {
+      slot.busy = false;
+      // Do not retain a huge envelope slab per idle client; the
+      // next large burst reallocates once.
+      if (slot.buf.length > 65536) slot.buf = null;
+    });
     else this.#sock.write(view);
   }
   #writeEntry(en) {
@@ -1296,7 +1333,7 @@ export class ClientV2 {
       for (const en of plan) this.#writeEntry(en);
       sock.uncork();
     }
-    if (!ownsEntries) {
+    if (!ownsEntries && entries.length <= 512) {
       entries.length = 0;
       this.#outboxSpare = entries;
     }
@@ -1345,76 +1382,100 @@ export class ClientV2 {
   // Prepared frame for a hot op: per-client cache, then the shared
   // cross-client cache (limit-gated), then encode + populate both.
   #hotFrame(name, key, value, message) {
-    // Client-cache hits first: #lim allocates, keep it off the hot path.
     if (name === "get" && this.#hotGetFrame && this.#hotGetKey === key) return this.#hotGetFrame;
     if (name === "set" && this.#hotSetFrame && this.#hotSetKey === key && this.#hotSetVal === value) return this.#hotSetFrame;
     if (name === "incr" && this.#hotIncrFrame && this.#hotIncrKey === key) return this.#hotIncrFrame;
     if (name === "del" && this.#hotDelFrame && this.#hotDelKey === key) return this.#hotDelFrame;
     if (name === "publish" && this.#hotPubFrame && this.#hotPubCh === key && this.#hotPubMsg === message) return this.#hotPubFrame;
     const lim = this.#lim;
-    if (name === "get") {
-      if (sharedHot.getFrame && sharedHot.getKey === key && sharedHot.getKeyBytes <= lim.maxKey) {
-        this.#hotGetKey = key; this.#hotGetFrame = sharedHot.getFrame;
-        return sharedHot.getFrame;
-      }
-      const frame = encodeOp({ name, key }, lim);
-      this.#hotGetKey = key; this.#hotGetFrame = frame;
-      const kb = byteLen(key);
-      if (kb >= 0) { sharedHot.getKey = key; sharedHot.getFrame = frame; sharedHot.getKeyBytes = kb; }
-      return frame;
+    if (name === "get" && sharedHot.getFrame && sharedHot.getKey === key && sharedHot.getKeyBytes <= lim.maxKey) {
+      this.#hotGetKey = key; this.#hotGetFrame = sharedHot.getFrame;
+      return sharedHot.getFrame;
     }
-    if (name === "set") {
-      if (sharedHot.setFrame && sharedHot.setKey === key && sharedHot.setVal === value &&
-          sharedHot.setKeyBytes <= lim.maxKey && sharedHot.setValBytes <= lim.maxValueToServer) {
-        this.#hotSetKey = key; this.#hotSetVal = value; this.#hotSetFrame = sharedHot.setFrame;
-        return sharedHot.setFrame;
-      }
-      const frame = encodeOp({ name, key, value }, lim);
-      this.#hotSetKey = key; this.#hotSetVal = value; this.#hotSetFrame = frame;
-      const kb = byteLen(key), vb = byteLen(value);
-      if (kb >= 0 && vb >= 0) {
-        sharedHot.setKey = key; sharedHot.setVal = value; sharedHot.setFrame = frame;
-        sharedHot.setKeyBytes = kb; sharedHot.setValBytes = vb;
-      }
-      return frame;
+    if (name === "set" && sharedHot.setFrame && sharedHot.setKey === key && sharedHot.setVal === value &&
+        sharedHot.setKeyBytes <= lim.maxKey && sharedHot.setValBytes <= lim.maxValueToServer) {
+      this.#hotSetKey = key; this.#hotSetVal = value; this.#hotSetFrame = sharedHot.setFrame;
+      return sharedHot.setFrame;
     }
-    if (name === "incr" || name === "del") {
-      const isIncr = name === "incr";
-      const ck = isIncr ? this.#hotIncrKey : this.#hotDelKey;
-      const cf = isIncr ? this.#hotIncrFrame : this.#hotDelFrame;
-      if (cf && ck === key) return cf;
-      const sk = isIncr ? sharedHot.incrKey : sharedHot.delKey;
-      const sf = isIncr ? sharedHot.incrFrame : sharedHot.delFrame;
-      const sb = isIncr ? sharedHot.incrKeyBytes : sharedHot.delKeyBytes;
+    if ((name === "incr" || name === "del")) {
+      const sf = name === "incr" ? sharedHot.incrFrame : sharedHot.delFrame;
+      const sk = name === "incr" ? sharedHot.incrKey : sharedHot.delKey;
+      const sb = name === "incr" ? sharedHot.incrKeyBytes : sharedHot.delKeyBytes;
       if (sf && sk === key && sb <= lim.maxKey) {
-        if (isIncr) { this.#hotIncrKey = key; this.#hotIncrFrame = sf; }
+        if (name === "incr") { this.#hotIncrKey = key; this.#hotIncrFrame = sf; }
         else { this.#hotDelKey = key; this.#hotDelFrame = sf; }
         return sf;
       }
-      const frame = encodeOp({ name, key }, lim);
-      if (isIncr) { this.#hotIncrKey = key; this.#hotIncrFrame = frame; }
-      else { this.#hotDelKey = key; this.#hotDelFrame = frame; }
-      const kb = byteLen(key);
-      if (kb >= 0) {
-        if (isIncr) { sharedHot.incrKey = key; sharedHot.incrFrame = frame; sharedHot.incrKeyBytes = kb; }
-        else { sharedHot.delKey = key; sharedHot.delFrame = frame; sharedHot.delKeyBytes = kb; }
-      }
-      return frame;
     }
-    // publish: key=channel, message
-    if (sharedHot.pubFrame && sharedHot.pubCh === key && sharedHot.pubMsg === message &&
+    if (name === "publish" && sharedHot.pubFrame && sharedHot.pubCh === key && sharedHot.pubMsg === message &&
         sharedHot.pubChBytes <= lim.maxKey && sharedHot.pubMsgBytes <= lim.maxPushPayload) {
       this.#hotPubCh = key; this.#hotPubMsg = message; this.#hotPubFrame = sharedHot.pubFrame;
       return sharedHot.pubFrame;
     }
-    const frame = encodeOp({ name, channel: key, message }, lim);
-    this.#hotPubCh = key; this.#hotPubMsg = message; this.#hotPubFrame = frame;
-    const kb = byteLen(key), mb = byteLen(message);
-    if (kb >= 0 && mb >= 0) {
-      sharedHot.pubCh = key; sharedHot.pubMsg = message; sharedHot.pubFrame = frame;
-      sharedHot.pubChBytes = kb; sharedHot.pubMsgBytes = mb;
+    // Cache miss. String args encode straight into the frame
+    // buffer: one allocation, no intermediate key/value Buffers
+    // and no second copy (the varying-key workload pays this on
+    // every op). Non-string args take the general encoder.
+    const direct = this.#encodeHot(name, key, value, message, lim);
+    const frame = direct ? direct.frame
+      : encodeOp(name === "publish" ? { name, channel: key, message }
+          : name === "set" ? { name, key, value } : { name, key }, lim);
+    const kb = direct ? direct.kb : byteLen(key);
+    if (name === "get") {
+      this.#hotGetKey = key; this.#hotGetFrame = frame;
+      if (kb >= 0) { sharedHot.getKey = key; sharedHot.getFrame = frame; sharedHot.getKeyBytes = kb; }
+    } else if (name === "set") {
+      this.#hotSetKey = key; this.#hotSetVal = value; this.#hotSetFrame = frame;
+      const vb = direct ? direct.vb : byteLen(value);
+      if (kb >= 0 && vb >= 0) {
+        sharedHot.setKey = key; sharedHot.setVal = value; sharedHot.setFrame = frame;
+        sharedHot.setKeyBytes = kb; sharedHot.setValBytes = vb;
+      }
+    } else if (name === "incr" || name === "del") {
+      if (name === "incr") { this.#hotIncrKey = key; this.#hotIncrFrame = frame; }
+      else { this.#hotDelKey = key; this.#hotDelFrame = frame; }
+      if (kb >= 0) {
+        if (name === "incr") { sharedHot.incrKey = key; sharedHot.incrFrame = frame; sharedHot.incrKeyBytes = kb; }
+        else { sharedHot.delKey = key; sharedHot.delFrame = frame; sharedHot.delKeyBytes = kb; }
+      }
+    } else { // publish
+      this.#hotPubCh = key; this.#hotPubMsg = message; this.#hotPubFrame = frame;
+      const mb = direct ? direct.vb : byteLen(message);
+      if (kb >= 0 && mb >= 0) {
+        sharedHot.pubCh = key; sharedHot.pubMsg = message; sharedHot.pubFrame = frame;
+        sharedHot.pubChBytes = kb; sharedHot.pubMsgBytes = mb;
+      }
     }
     return frame;
+  }
+  // One-allocation hot frame for string args; null when any arg
+  // is not a string (Buffer/number args keep encodeOp semantics).
+  // Limit checks mirror encodeOp exactly, including error codes.
+  #encodeHot(name, key, value, message, lim) {
+    if (typeof key !== "string") return null;
+    const isSet = name === "set", isPub = name === "publish";
+    const tail = isSet ? value : isPub ? message : null;
+    if (tail !== null && typeof tail !== "string") return null;
+    const kb = Buffer.byteLength(key);
+    if (kb === 0) throw localErr(`${isPub ? "channel" : "key"} must not be empty`);
+    if (kb > lim.maxKey || kb > 0xffff)
+      throw localErr(`${isPub ? "channel" : "key"} ${kb} > max_key ${lim.maxKey}`, 10);
+    const vb = tail === null ? 0 : Buffer.byteLength(tail);
+    if (isSet && vb > lim.maxValueToServer)
+      throw localErr(`value ${vb} > max_value ${lim.maxValueToServer}`, 10);
+    if (isPub && vb > lim.maxPushPayload)
+      throw localErr(`publish payload ${vb} > max_push_payload ${lim.maxPushPayload}`, 10);
+    const bodyLen = kb + vb;
+    if (bodyLen > lim.maxFrameBodyToServer)
+      throw localErr(`frame body exceeds max_frame_body_to_server ${lim.maxFrameBodyToServer}`, 10);
+    const frame = Buffer.allocUnsafe(8 + bodyLen);
+    frame[0] = name === "get" ? OP.GET : isSet ? OP.SET : name === "incr" ? OP.INCR
+      : name === "del" ? OP.DEL : OP.PUBLISH;
+    frame[1] = 0;
+    writeU16(frame, 2, kb); writeU32(frame, 4, bodyLen);
+    frame.write(key, 8);
+    if (tail !== null && vb) frame.write(tail, 8 + kb);
+    return { frame, kb, vb };
   }
 
   #onData(chunk) {
@@ -1793,7 +1854,8 @@ export class ClientV2 {
   async members(key, opts) {
     const out = []; let cursor = 0n;
     do { const page = await this.membersPage(key, cursor, 1000, opts);
-      out.push(...page.items); cursor = page.nextCursor; } while (cursor !== 0n);
+      for (const item of page.items) out.push(item);
+      cursor = page.nextCursor; } while (cursor !== 0n);
     return out;
   }
   expire(key, ttlMs, opts) { return this.#op({ name: "expire", key, ttlMs, opts }); }
@@ -1841,14 +1903,31 @@ export class ClientV2 {
     const cacheKey = batchOpts ? "_batchCache" : "_cache";
     if (isBatch && ops[cacheKey]?.version === ops.version)
       return ops[cacheKey];
-    const frames = list.map((d) => {
-      featureGate(d, this.hello.features);
-      if (batchOpts && ["hello","quit","subscribe","psubscribe","unsubscribe","auth","batch"].includes(d.name))
-        throw localErr(`${d.name} illegal inside BATCH (spec 9A)`);
-      return encodeOp(d, this.#lim);
-    });
-    let framesLen = 0;
-    for (const f of frames) framesLen += f.length;
+    const n = list.length;
+    const frames = new Array(n);
+    const expectCodes = new Uint8Array(n);
+    let framesLen = 0, mutation = false, quietCount = 0;
+    for (let i = 0; i < n; i++) {
+      const d = list[i];
+      expectCodes[i] = EXP[EXPECT[d.name] ?? "any"];
+      if (WRITE_OPS.has(d.name) || d.name === "publish") mutation = true;
+      if (d.opts?.quiet) quietCount++;
+      // Plain hot descriptors reuse the prepared-frame cache:
+      // an array-form pipeline repeated per call otherwise
+      // re-encodes every frame on every call (BatchV2 plans are
+      // version-cached, array plans cannot be).
+      if (!d.opts && (d.name === "get" || d.name === "set" || d.name === "del" ||
+          d.name === "incr" || d.name === "publish")) {
+        frames[i] = this.#hotFrame(d.name, d.name === "publish" ? d.channel : d.key,
+          d.value, d.message);
+      } else {
+        featureGate(d, this.hello.features);
+        if (batchOpts && NO_AUTO.has(d.name) && d.name !== "cancel")
+          throw localErr(`${d.name} illegal inside BATCH (spec 9A)`);
+        frames[i] = encodeOp(d, this.#lim);
+      }
+      framesLen += frames[i].length;
+    }
     let payload;
     if (batchOpts) {
       const ext = buildExt(batchOpts);
@@ -1863,26 +1942,24 @@ export class ClientV2 {
       if (ext) { ext.copy(payload, p); p += ext.length; }
       for (const f of frames) { f.copy(payload, p); p += f.length; }
     } else {
-      payload = frames.length === 1 ? frames[0] : joinParts(frames, framesLen);
+      payload = n === 1 ? frames[0] : joinParts(frames, framesLen);
     }
-    const n = list.length;
-    const expectCodes = new Uint8Array(n);
-    const quietMask = new Uint8Array(n);
-    const slots = [];
-    let mutation = false, anyQuiet = false;
-    for (let i = 0; i < n; i++) {
-      const d = list[i];
-      expectCodes[i] = EXP[EXPECT[d.name] ?? "any"];
-      if (WRITE_OPS.has(d.name) || d.name === "publish") mutation = true;
-      if (d.opts?.quiet) { quietMask[i] = 1; anyQuiet = true; }
-      else slots.push(i);
+    // Slot map and quiet mask exist only when quiet ops do:
+    // building both unconditionally allocated two arrays per
+    // plan that the no-quiet common case threw away.
+    let slots = null, quietMask = null;
+    if (quietCount) {
+      slots = new Int32Array(n - quietCount);
+      quietMask = new Uint8Array(n);
+      let si = 0;
+      for (let i = 0; i < n; i++) {
+        if (list[i].opts?.quiet) quietMask[i] = 1;
+        else slots[si++] = i;
+      }
     }
-    // slots null = identity (no quiet ops): reply index is the
-    // result index, no slot array to allocate or look up per op.
     const plan = { version: isBatch ? ops.version : -1, payload,
-      slots: anyQuiet ? Int32Array.from(slots) : null,
-      replyCount: slots.length, expectCodes,
-      quietMask: anyQuiet ? quietMask : null, mutation, n };
+      slots, replyCount: n - quietCount, expectCodes,
+      quietMask, mutation, n };
     if (isBatch && (!batchOpts || (!batchOpts.id && !batchOpts.durability &&
         !batchOpts.deadlineMs && !batchOpts.idempotencyKey && !batchOpts.traceId)))
       ops[cacheKey] = plan;
@@ -1962,7 +2039,7 @@ export class ClientV2 {
     // handler): queueing every message for a handler-only subscriber
     // is an unbounded leak and per-push array work. An iterator
     // created later receives messages from its creation onward.
-    const queue = []; let waiter = null, done = false, iterStarted = false;
+    const queue = []; let qHead = 0, waiter = null, done = false, iterStarted = false;
     const handler = (msg) => {
       onMessage?.(msg);
       if (waiter) { const w = waiter; waiter = null; w({ value: msg, done: false }); }
@@ -1988,10 +2065,16 @@ export class ClientV2 {
       },
       [Symbol.asyncIterator]() {
         iterStarted = true;
-        return { next: () => queue.length
-          ? Promise.resolve({ value: queue.shift(), done: false })
-          : done ? Promise.resolve({ value: undefined, done: true })
-          : new Promise((r) => { waiter = r; }) };
+        return { next: () => {
+          if (qHead < queue.length) {
+            const value = queue[qHead];
+            queue[qHead++] = undefined; // drop the delivered ref
+            if (qHead === queue.length) { queue.length = 0; qHead = 0; }
+            return Promise.resolve({ value, done: false });
+          }
+          return done ? Promise.resolve({ value: undefined, done: true })
+            : new Promise((r) => { waiter = r; });
+        } };
       },
     };
   }
@@ -2005,7 +2088,7 @@ export class ClientV2 {
 
 export class PoolV2 {
   #opts; #size; #clients = []; #waiters = []; #closed = false; #rr = 0;
-  #queue = []; #queueQueued = false; #autoBatch; #burstClient = null;
+  #queue = []; #queueSpare = null; #queueQueued = false; #autoBatch; #burstClient = null;
   constructor(opts = {}) {
     this.#opts = opts; this.#size = opts.size ?? 8;
     this.#autoBatch = opts.autoBatch !== false;
@@ -2017,7 +2100,11 @@ export class PoolV2 {
     return p;
   }
   get size() { return this.#size; }
-  get idle() { return this.#clients.filter((c) => !c.closed && c.pendingCount === 0).length; }
+  get idle() {
+    let n = 0;
+    for (const c of this.#clients) if (!c.closed && c.pendingCount === 0) n++;
+    return n;
+  }
   async #least() {
     let best = null;
     for (const c of this.#clients) if (!c.closed && (!best || c.pendingCount < best.pendingCount)) best = c;
@@ -2066,7 +2153,12 @@ export class PoolV2 {
   #flushQueue() {
     const q = this.#queue;
     if (!q.length) return;
-    this.#queue = [];
+    // Recycle the flat queue array (bounded): a fresh array per
+    // burst regrows through every doubling on the hot path.
+    // _burst reads q synchronously into entry objects and never
+    // retains it, so q can become the spare once dispatch ends.
+    this.#queue = this.#queueSpare ?? [];
+    this.#queueSpare = null;
     for (let i = 0; i < q.length; i += AUTO_BATCH_MAX * 6) {
       const from = i, to = Math.min(q.length, i + AUTO_BATCH_MAX * 6);
       // Sticky burst client while it is idle (one hot connection /
@@ -2088,6 +2180,7 @@ export class PoolV2 {
           .then(q[k + 4], q[k + 5]);
       }
     }
+    if (q.length <= 4096) { q.length = 0; this.#queueSpare = q; }
   }
   get(key, opts) { return this.#submit("get", key, undefined, undefined, opts); }
   set(key, value, opts) { return this.#submit("set", key, value, undefined, opts); }

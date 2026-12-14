@@ -104,7 +104,11 @@ class Ring {
     const x = this.buf[this.head];
     this.buf[this.head] = undefined;
     this.head = (this.head + 1) & this.mask;
-    this.count--;
+    // Drained ring releases burst capacity (see v2 Ring): an
+    // idle client must not retain a burst-sized array.
+    if (--this.count === 0 && this.buf.length > 256) {
+      this.buf = new Array(64); this.mask = 63; this.head = this.tail = 0;
+    }
     return x;
   }
   at(i) { return this.buf[(this.head + i) & this.mask]; }
@@ -216,35 +220,56 @@ function buildLine(c) {
 const BINARY_VALUE_CMDS = new Set(["SET", "PUBLISH", "HSET"]);
 function buildFrame(c) {
   if (!c || !CMD_NAME.test(c.name)) throw invalidToken();
-  const args = [Buffer.from(c.name, "ascii")];
-  for (let i = 0; i < c.args.length; i++) {
+  // Validate and size first, then write straight into the one
+  // frame allocation: no per-arg Buffer, no second copy.
+  const n = c.args.length;
+  if (n + 1 > 8) throw invalidToken();
+  const lens = new Array(n);
+  let payloadLen = 1 + 4 + c.name.length;
+  for (let i = 0; i < n; i++) {
     const a = c.args[i];
-    const isValue = BINARY_VALUE_CMDS.has(c.name) && i === c.args.length - 1;
+    const isValue = BINARY_VALUE_CMDS.has(c.name) && i === n - 1;
     if (Buffer.isBuffer(a) || a instanceof Uint8Array) {
       if (!isValue || a.length > 1048576) throw invalidToken();
-      args.push(Buffer.from(a));
+      lens[i] = a.length;
     } else if (isValue) {
-      const b = Buffer.from(String(a), "utf8");
-      if (b.length > 1048576) throw invalidToken();
-      args.push(b);
+      lens[i] = Buffer.byteLength(String(a), "utf8");
+      if (lens[i] > 1048576) throw invalidToken();
     } else {
       if (!validToken(a)) throw invalidToken();
-      args.push(Buffer.from(a, "ascii"));
+      lens[i] = a.length; // printable ASCII: chars == bytes
     }
+    payloadLen += 4 + lens[i];
   }
-  if (args.length > 8) throw invalidToken();
-  let payloadLen = 1;
-  for (const a of args) payloadLen += 4 + a.length;
-  const frame = Buffer.alloc(4 + payloadLen);
+  const frame = Buffer.allocUnsafe(4 + payloadLen);
   frame.writeUInt32BE(payloadLen, 0);
-  frame[4] = args.length;
+  frame[4] = n + 1;
   let off = 5;
-  for (const a of args) {
-    frame.writeUInt32BE(a.length, off);
-    a.copy(frame, off + 4);
-    off += 4 + a.length;
+  frame.writeUInt32BE(c.name.length, off);
+  frame.write(c.name, off + 4, "ascii");
+  off += 4 + c.name.length;
+  for (let i = 0; i < n; i++) {
+    const a = c.args[i];
+    frame.writeUInt32BE(lens[i], off);
+    if (Buffer.isBuffer(a) || a instanceof Uint8Array)
+      frame.set(a, off + 4);
+    else if (BINARY_VALUE_CMDS.has(c.name) && i === n - 1)
+      frame.write(String(a), off + 4, "utf8");
+    else frame.write(a, off + 4, "ascii");
+    off += 4 + lens[i];
   }
   return frame;
+}
+
+// Exact-size copy of a latin1 slice. V8 sliced strings retain
+// the parent chunk, so a small value or partial-line remainder
+// carved from a large reply chunk would pin the whole chunk for
+// as long as the caller holds it. Only worth the copy when the
+// parent is much larger than the slice.
+function flattenSlice(s, start, end) {
+  if (end - start >= 13 && s.length > 8192 && (end - start) * 4 < s.length)
+    return Buffer.from(s.slice(start, end), "latin1").toString("latin1");
+  return s.slice(start, end);
 }
 
 // Parse one reply in place in s[start..end) — no line slice, the
@@ -257,11 +282,11 @@ function parseRange(s, start, end) {
   if (t === 43) { // + (intern the two hot replies: no slice allocation)
     if (end - start === 3 && s.charCodeAt(start + 1) === 79 && s.charCodeAt(start + 2) === 75) return "OK";
     if (end - start === 5 && s.startsWith("PONG", start + 1)) return "PONG";
-    return s.slice(start + 1, end);
+    return flattenSlice(s, start + 1, end);
   }
   if (t === 36) // $
     return end - start === 3 && s.charCodeAt(start + 1) === 45 && s.charCodeAt(start + 2) === 49
-      ? null : s.slice(start + 1, end);
+      ? null : flattenSlice(s, start + 1, end);
   if (t === 58) return parseIntRange(s, start + 1, end); // :
   if (t === 45 && s.startsWith("-ERR", start)) { // -
     let i = start + 4;
@@ -537,7 +562,7 @@ export class Client {
       // A queued pipeline cannot become bulk mid-chunk (bulk is only
       // taken on an idle connection), so no re-check needed here.
     }
-    this.#buf = start ? s.slice(start) : s;
+    this.#buf = start ? flattenSlice(s, start, s.length) : s;
     if (this.#buf.length > 65536) // no legit reply is this long without \n
       this.#failAll(err("protocol", "beat: reply line too long"));
   }
@@ -557,7 +582,9 @@ export class Client {
       this.#onFrame(payload);
       if (this.#closed) { this.#frameBuf = EMPTY_BUF; return; }
     }
-    this.#frameBuf = buf;
+    // Exact-size copy: a subarray leftover pins the whole chunk.
+    this.#frameBuf = buf.length && buf.byteOffset + buf.length < buf.buffer.byteLength
+      ? Buffer.from(buf) : buf;
   }
 
   #onFrame(payload) {
@@ -793,7 +820,7 @@ export class Client {
       }
     }
     b.idx = idx; b.arrayLeft = arrayLeft; b.arrayItems = arrayItems;
-    this.#buf = start ? s.slice(start) : s;
+    this.#buf = start ? flattenSlice(s, start, s.length) : s;
     if (this.#buf.length > 65536)
       this.#failAll(err("protocol", "beat: reply line too long"));
     return -2;
@@ -886,7 +913,13 @@ export class Client {
     if (this.#closed || !batch || batch.length === 0) return;
     let payload;
     if (batch.length === 1) payload = batch[0].line;
-    else if (this.#v2) payload = Buffer.concat(batch.map((p) => p.line));
+    else if (this.#v2) {
+      let total = 0;
+      for (const p of batch) total += p.line.length;
+      payload = Buffer.allocUnsafe(total);
+      let o = 0;
+      for (const p of batch) { p.line.copy(payload, o); o += p.line.length; }
+    }
     else {
       payload = "";
       for (const p of batch) payload += p.line;
@@ -1193,7 +1226,16 @@ class Subscription {
   #sock = null; #buf = ""; #acked = false; #closed = false;
   #v2 = false; #frameBuf = Buffer.alloc(0); #helloDone = false;
   #ackResolve = null; #ackReject = null; #ackTimer = null;
-  #waiters = []; #queue = []; #opts; #channel; #onMessage; #endError = null;
+  #waiters = []; #wHead = 0; #queue = []; #qHead = 0;
+  #opts; #channel; #onMessage; #endError = null;
+  // Head-index queues: shift() is O(backlog) per delivery.
+  #nextWaiter() {
+    if (this.#wHead >= this.#waiters.length) return undefined;
+    const w = this.#waiters[this.#wHead];
+    this.#waiters[this.#wHead++] = undefined;
+    if (this.#wHead === this.#waiters.length) { this.#waiters.length = 0; this.#wHead = 0; }
+    return w;
+  }
   constructor(opts, channel, onMessage) {
     this.#opts = opts; this.#channel = channel; this.#onMessage = onMessage;
   }
@@ -1266,7 +1308,7 @@ class Subscription {
         const message = Buffer.from(body.subarray(8 + chanLen, 8 + chanLen + msgLen));
         const item = { channel, message };
         this.#onMessage?.(message, channel);
-        const w = this.#waiters.shift();
+        const w = this.#nextWaiter();
         if (w) w.resolve({ value: item, done: false });
         else this.#queue.push(item);
       } else if (type === 43 && !this.#acked) { // +OK n ack
@@ -1280,7 +1322,8 @@ class Subscription {
       }
       // other frames (unsubscribe ack) are consumed silently
     }
-    this.#frameBuf = buf;
+    this.#frameBuf = buf.length && buf.byteOffset + buf.length < buf.buffer.byteLength
+      ? Buffer.from(buf) : buf;
   }
   #onLine(line) {
     if (this.#opts.protocol === 2 && !this.#helloDone) {
@@ -1312,21 +1355,36 @@ class Subscription {
     this.#deliver(line);
   }
   #deliver(line) {
+    // Manual token scan, no regex: three anchored matches per
+    // push allocated match arrays on the delivery hot path.
+    // Shapes, in order: "! chan msg", "+MSG chan msg" /
+    // "MSG chan msg", "chan msg", "$msg" / "+msg", else the
+    // whole line as message on the subscribed channel.
     let channel = this.#channel, message = line;
-    const m = line.match(/^! (\S+) (\S+)$/) || line.match(/^\+?MSG (\S+) (\S+)$/) || line.match(/^(\S+) (\S+)$/);
-    if (m) { channel = m[1]; message = m[2]; }
-    else if (line.startsWith("$")) message = line.slice(1);
-    else if (line.startsWith("+")) message = line.slice(1);
+    const twoTokens = (from) => {
+      const sp = line.indexOf(" ", from);
+      if (sp <= from || sp === line.length - 1) return false;
+      if (line.indexOf(" ", sp + 1) >= 0) return false;
+      channel = line.slice(from, sp);
+      message = line.slice(sp + 1);
+      return true;
+    };
+    if (line.startsWith("! ")) { if (!twoTokens(2)) twoTokens(0); }
+    else if (line.startsWith("+MSG ")) { if (!twoTokens(5)) twoTokens(0); }
+    else if (line.startsWith("MSG ")) { if (!twoTokens(4)) twoTokens(0); }
+    else if (!twoTokens(0) && (line[0] === "$" || line[0] === "+"))
+      message = line.slice(1);
     const item = { channel, message };
     this.#onMessage?.(message, channel);
-    const w = this.#waiters.shift();
+    const w = this.#nextWaiter();
     if (w) w.resolve({ value: item, done: false });
     else this.#queue.push(item);
   }
   #end(e) {
     if (this.#closed) return;
     this.#closed = true;
-    for (const w of this.#waiters.splice(0)) {
+    for (let i = this.#wHead; i < this.#waiters.length; i++) {
+      const w = this.#waiters[i];
       if (e) w.reject(e); else w.resolve({ value: undefined, done: true });
     }
     this.#endError = e;
@@ -1348,7 +1406,12 @@ class Subscription {
   [Symbol.asyncIterator]() {
     return {
       next: () => {
-        if (this.#queue.length) return Promise.resolve({ value: this.#queue.shift(), done: false });
+        if (this.#qHead < this.#queue.length) {
+          const value = this.#queue[this.#qHead];
+          this.#queue[this.#qHead++] = undefined;
+          if (this.#qHead === this.#queue.length) { this.#queue.length = 0; this.#qHead = 0; }
+          return Promise.resolve({ value, done: false });
+        }
         if (this.#closed) {
           return this.#endError ? Promise.reject(this.#endError)
             : Promise.resolve({ value: undefined, done: true });
@@ -1367,7 +1430,7 @@ class Subscription {
  * the pool never retries an operation.
  */
 export class Pool {
-  #idle = []; #waiters = []; #checkedOut = 0; #out = new Set(); #closed = false; #opts;
+  #idle = []; #waiters = []; #wHead = 0; #checkedOut = 0; #out = new Set(); #closed = false; #opts;
   constructor(opts = {}) {
     this.#opts = {
       size: opts.size > 0 ? opts.size : 8,
@@ -1419,7 +1482,7 @@ export class Pool {
     });
   }
   #removeWaiter(w) {
-    const i = this.#waiters.indexOf(w);
+    const i = this.#waiters.indexOf(w, this.#wHead);
     if (i >= 0) this.#waiters.splice(i, 1);
     w.cleanup();
   }
@@ -1442,9 +1505,12 @@ export class Pool {
     this.#wake();
   }
   #wake() {
-    while (!this.#closed && this.#waiters.length &&
+    // Head-index waiter queue: shift() per wake is O(waiters).
+    while (!this.#closed && this.#wHead < this.#waiters.length &&
            (this.#idle.length || this.#checkedOut + this.#idle.length < this.#opts.size)) {
-      const w = this.#waiters.shift();
+      const w = this.#waiters[this.#wHead];
+      this.#waiters[this.#wHead++] = undefined;
+      if (this.#wHead === this.#waiters.length) { this.#waiters.length = 0; this.#wHead = 0; }
       w.cleanup();
       this.#checkedOut++;
       this.#checkout().then(
@@ -1460,7 +1526,10 @@ export class Pool {
   async close() {
     if (this.#closed) return;
     this.#closed = true;
-    for (const w of this.#waiters.splice(0)) { w.cleanup(); w.reject(err("closed", "beat: pool closed")); }
+    for (let i = this.#wHead; i < this.#waiters.length; i++) {
+      const w = this.#waiters[i]; w.cleanup(); w.reject(err("closed", "beat: pool closed"));
+    }
+    this.#waiters.length = 0; this.#wHead = 0;
     await Promise.all(this.#idle.splice(0).map((c) => c.close().catch(() => {})));
     // Checked-out clients close on release.
   }

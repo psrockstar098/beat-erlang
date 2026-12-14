@@ -23,7 +23,9 @@
     "ramp": "node bench/ramp.mjs",
     "typecheck": "tsc --noEmit --strict --target es2022 --module nodenext --moduleResolution nodenext test/types.ts",
     "test:v2": "node --test test/v2.test.mjs",
-    "bench:v2": "node bench/bench-v2.mjs"
+    "bench:v2": "node bench/bench-v2.mjs",
+    "bench:scale": "node bench/scale-v2.mjs",
+    "bench:huge": "node bench/bench-huge.mjs"
   },
   "type": "module",
   "types": "./src/index.d.ts",
