@@ -135,14 +135,20 @@ over plaintext unless `allow_insecure_auth=True` (loopback dev); mTLS via
 Performance architecture: `BatchV2` encodes ops as they are added
 (`Struct.pack_into` headers into one growing buffer; bulk builders
 `gets`/`sets`/`incrs`; args ≥8KiB ride `sendmsg` as borrowed parts,
-never joined), hot GET/INCR/DEL frames are cached by key, sync
-replies land via `recv_into` and pipeline/batch results are lazy —
-`(ok, value)` entries materialize on first access from borrowed
-reply bytes (`results.values()` for one-pass bulk values). Asyncio
-plain-TCP uses a raw nonblocking socket (`add_reader`/`sendmsg`,
+never joined), hot GET/INCR/DEL frames are cached by key, MGET/MSET
+frames are parts joins, sync pipeline/batch borrow the builder TX
+buffer instead of copying it, sync replies land via `recv_into`
+and pipeline/batch results are lazy — `(ok, value)` entries
+materialize on first access from borrowed reply bytes
+(`results.values()` for one-pass bulk values). Asyncio plain-TCP
+uses a raw nonblocking socket (`add_reader`/`sendmsg`,
 backpressure via `add_writer`; TLS keeps streams), multiplexes
 concurrent calls FIFO on one connection and coalesces writes per
 tick under real concurrency; async pool hot ops round-robin.
+Pinned buffers are 81 KiB per sync connection and 16 KiB RX per
+async connection (both grow under burst and shrink back), and
+clients/pools are `__slots__` with no reference cycles, so pooled
+connections free by refcount.
 
 Round-trip elimination APIs (sync + async, pool delegates):
 `get_many(keys)` / `set_many(pairs)` — one MGET/MSET frame;
@@ -163,6 +169,16 @@ definition, ultra-raw secondary column and ramp:
 `BEAT_ADDR=127.0.0.1:5555 python3 bench/bench_focus4.py --ramp`.
 `bench/bench_v2.py` / `bench/RESULTS-v2.md` keep the older
 comparison against raw that reimplements the same architecture.
+Ultra pass (join builders, borrowed TX, small pinned buffers):
+`bench/RESULTS-ultra.md` — mock-target numbers only, because the
+real server did not build from that tree (dependency hash
+mismatch); re-measure against the real server before quoting.
+Connection ramp / scale proof, CI-gated on errors:
+`BEAT_ADDR=127.0.0.1:5555 python3 bench/bench_ramp.py`
+(default 256/1024/4096 connections; big proof:
+`BEAT_RAMP_CONNS=50000,100000,200000`, raise `ulimit -n` first).
+One Python client process is itself the ceiling at 50k+
+connections — see the limits in `bench/bench_ramp.py`.
 
 Tests: `python3 -m unittest test_beat_v2`. Real server:
 `BEAT_ADDR=127.0.0.1:5555 python3 test_real_v2.py`.
