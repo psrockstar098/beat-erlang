@@ -1,0 +1,14 @@
+.{
+    .name = .beat_httpz,
+    .version = "0.1.0",
+    .fingerprint = 0x58dabcf050e74435,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        // Bench checkout: pinned clone at upstream/ (http.zig
+        // 0e7d52126def9a59882f7d12d44b2d535ded2162). For a standalone
+        // checkout replace with:
+        //   zig fetch --save "git+https://github.com/karlseguin/http.zig#0e7d52126def9a59882f7d12d44b2d535ded2162"
+        .httpz = .{ .path = "upstream" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "README.md" },
+}

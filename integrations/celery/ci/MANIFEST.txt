@@ -1,0 +1,50 @@
+Celery-on-BEAT CI bundle - minimal copy set for the PR branch
+Copy these paths from ~/workspace/beat-integrations/celery/
+into the lab repo at integrations/celery/ (same relative paths).
+
+REQUIRED (run-ci.sh needs every one of these):
+  celery_beat/__init__.py               626 bytes
+  celery_beat/backend.py               9326 bytes
+  celery_beat/client.py               13678 bytes
+  celery_beat/transport.py            29734 bytes
+  celery_beat/_beat_v2.py            252974 bytes
+  bench/bench.py                      10866 bytes
+  bench/bench_app.py                   1977 bytes
+  bench/integration.py                 7647 bytes
+  bench/latency.py                     2472 bytes
+  bench/kill_durability.py             4699 bytes
+  tests/test_celery_beat.py           11733 bytes
+  ci/run-ci.sh                        24034 bytes
+  ci/PR-REPORT.md                     10851 bytes
+  ci/MANIFEST.txt                      2587 bytes
+  pyproject.toml                        465 bytes
+  README.md                            3628 bytes
+  TOTAL required                     387297 bytes
+
+OPTIONAL (context only, not needed by CI):
+  REPORT.md                           17551 bytes  (local bench history/report)
+
+DO NOT COPY:
+  run/            old logs, broker data dirs, extracted redis-bin
+                  (bench.py prefers run/redis-bin if present - its
+                  absence in CI is what makes it use apt redis-server)
+  .venv/          local virtualenv (CI creates its own, pinned)
+  vendor-beat-lab/  full lab clone incl. .git and built binaries;
+                  CI builds the server from the PR branch itself.
+                  Note celery_beat/_beat_v2.py IS required (vendored
+                  SDK import target/fallback; run-ci.sh syncs the
+                  lab sdk/python/beat_v2.py over it when present).
+  __pycache__/    anywhere
+  bench/probe.py, bench/run_matrix.py, bench/wal_levels.py
+                  local exploration/matrix drivers; run-ci.sh drives
+                  bench.py/integration.py/latency.py directly.
+                  (wal_levels.py imports upstream beat_v2 - only add
+                  it if a WAL-level probe cell is wanted later.)
+
+Notes for the PR branch:
+  - client.py includes the HELLO max_durability clamp (ephemeral
+    --no-wal fix); make sure the copied client.py is the current one.
+  - Workflow must build the server first (zig/zig-out/bin/beat-zig
+    or set BEAT_BIN), then run from repo root:
+      RESULTS_DIR="$PWD/celery-ci-results" bash integrations/celery/ci/run-ci.sh
+  - Upload celery-ci-results/ as a workflow artifact.
