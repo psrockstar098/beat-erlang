@@ -271,3 +271,185 @@ test("v2 audit: close is bounded when peer never replies", async () => {
   assert.ok(Date.now() - t0 < 2500, `close took ${Date.now() - t0}ms`);
   await mock.close();
 });
+
+// ------------------------------------------------- audit2: bounds
+// Backpressure, iterator caps, and batch-mutation cache safety
+// (2026-12-14 second pass). Each test pins a previously-unbounded
+// or stale-replay path.
+import { Batch, getCmd as getCmdV1, setCmd as setCmdV1 } from "../src/index.js";
+
+test("v1 audit2: maxPending bounds slots, pipeline counts sub-ops", async () => {
+  const mock = await startMock({ delayMs: 60 });
+  const c = await connect({ port: mock.port, timeoutMs: 2000, maxPending: 4 });
+  await c.set("k", "v");
+  const inflight = [c.get("k"), c.get("k"), c.get("k"), c.get("k")];
+  assert.equal(c.pendingCount, 4);
+  await assert.rejects(c.get("k"), (e) => kind(e) === "overloaded");
+  await assert.rejects(
+    c.pipeline([getCmdV1("k"), getCmdV1("k"), getCmdV1("k"), getCmdV1("k"), getCmdV1("k")]),
+    (e) => kind(e) === "overloaded"); // 5 slots > cap alone
+  assert.deepEqual(await Promise.all(inflight), ["v", "v", "v", "v"]);
+  assert.equal(c.pendingCount, 0); // slots released, cap not leaked
+  const r = await c.pipeline([getCmdV1("k"), getCmdV1("k")]);
+  assert.deepEqual(r.map((x) => x.value), ["v", "v"]);
+  assert.equal(c.pendingCount, 0);
+  await assert.rejects(connect({ port: mock.port, maxPending: -1 }),
+    (e) => kind(e) === "invalid_token");
+  await assert.rejects(connect({ port: mock.port, maxQueue: 1.5 }),
+    (e) => kind(e) === "invalid_token");
+  await c.close(); await mock.close();
+});
+
+test("v1 audit2: Batch field mutation cannot replay stale payload", async () => {
+  const mock = await startMock();
+  const c = await connect({ port: mock.port, timeoutMs: 2000 });
+  await c.set("ba", "A"); await c.set("bb", "B");
+  const batch = new Batch().get("ba");
+  assert.equal((await c.pipelineBatch(batch))[0].value, "A");
+  batch.cmds[0].args[0] = "bb"; // direct field mutation, no version bump
+  assert.equal((await c.pipelineBatch(batch))[0].value, "B");
+  batch.cmds.push(getCmdV1("ba")); // direct array mutation
+  const r = await c.pipelineBatch(batch);
+  assert.deepEqual(r.map((x) => x.value), ["B", "A"]);
+  batch.cmds[0] = setCmdV1("ba", "A2"); // replace a cmd object
+  const r2 = await c.pipelineBatch(batch);
+  assert.equal(r2[1].value, "A2");
+  await c.close(); await mock.close();
+});
+
+test("v1 audit2: iterator queue overflow closes with overloaded", async () => {
+  const srv = net.createServer((sock) => {
+    sock.on("data", (d) => {
+      if (d.toString().startsWith("SUBSCRIBE"))
+        sock.write("+OK\n! chan m1\n! chan m2\n! chan m3\n! chan m4\n");
+    });
+    sock.on("error", () => {});
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const errors = [];
+  const sub = await subscribe(
+    { host: "127.0.0.1", port: srv.address().port, timeoutMs: 1000, maxQueue: 2,
+      onError: (e) => errors.push(e.kind) },
+    "chan", () => {});
+  await sleep(80);
+  assert.equal(sub.closed, true); // overflow closed it, not unbounded growth
+  assert.deepEqual(errors, ["overloaded"]);
+  const it = sub[Symbol.asyncIterator]();
+  assert.equal((await it.next()).value.message, "m1"); // buffered drains first
+  assert.equal((await it.next()).value.message, "m2");
+  await assert.rejects(it.next(), (e) => kind(e) === "overloaded");
+  srv.closeAllConnections?.(); srv.close();
+});
+
+test("v1 audit2: pool waiter queue is bounded", async () => {
+  const fake = () => ({ closed: false, ping: async () => {}, close: async () => {} });
+  const pool = await Pool.create({ size: 1, prewarm: true, maxWaiters: 1,
+    dial: async () => fake() });
+  const held = await pool.acquire();
+  const waiter = pool.acquire(); // the one allowed waiter
+  await assert.rejects(pool.acquire(), (e) => kind(e) === "pool_exhausted");
+  pool.release(held);
+  const got = await waiter;
+  pool.release(got);
+  await pool.close();
+});
+
+test("v2 audit2: maxPending bounds slots; overloaded is NOT_EXECUTED", async () => {
+  const mock = await startMockV2({ delayMs: 60 });
+  const c = await ClientV2.connect({ port: mock.port, decode: "utf8", maxPending: 4 });
+  await c.set("k", "v");
+  const inflight = [c.get("k"), c.get("k"), c.get("k"), c.get("k")];
+  assert.equal(c.pendingCount, 4);
+  await assert.rejects(c.get("k"),
+    (e) => e.kind === "overloaded" && e.code === 11 && e.codeName === "OVERLOADED" &&
+      e.executionState === "NOT_EXECUTED" && e.retryable === true && !e.maybeCommitted);
+  assert.deepEqual(await Promise.all(inflight), ["v", "v", "v", "v"]);
+  assert.equal(c.pendingCount, 0);
+  await assert.rejects(
+    c.batch(new BatchV2().get("k").get("k").get("k").get("k").get("k")),
+    (e) => e.kind === "overloaded"); // batch counts sub-op slots
+  const r = await c.batch(new BatchV2().get("k").get("k"));
+  assert.deepEqual(r.map((x) => x.value), ["v", "v"]);
+  assert.equal(c.pendingCount, 0);
+  await assert.rejects(ClientV2.connect({ port: mock.port, maxPending: -1 }),
+    (e) => e.kind === "invalid");
+  await c.close(); await mock.close();
+});
+
+test("v2 audit2: pool burst queue bounded by maxPending", async () => {
+  const mock = await startMockV2();
+  const pool = await PoolV2.create({ port: mock.port, size: 1, decode: "utf8", maxPending: 2 });
+  await pool.set("k", "v");
+  const results = await Promise.allSettled([pool.get("k"), pool.get("k"), pool.get("k"), pool.get("k")]);
+  assert.deepEqual(results.map((r) => r.status),
+    ["fulfilled", "fulfilled", "rejected", "rejected"]);
+  assert.ok(results.slice(2).every((r) => r.reason.kind === "overloaded"));
+  await pool.close(); await mock.close();
+});
+
+test("v2 audit2: BatchV2 field/Buffer/opts mutation cannot replay stale plan", async () => {
+  const mock = await startMockV2();
+  const c = await ClientV2.connect({ port: mock.port, decode: "utf8" });
+  await c.set("ba", "A"); await c.set("bb", "B");
+  const batch = new BatchV2().get("ba");
+  assert.equal((await c.batch(batch))[0].value, "A");
+  batch.ops[0].key = "bb"; // direct field mutation, no version bump
+  assert.equal((await c.batch(batch))[0].value, "B");
+  batch.ops.push({ name: "get", key: "ba" }); // direct array mutation
+  assert.deepEqual((await c.batch(batch)).map((x) => x.value), ["B", "A"]);
+  // Buffer contents mutated in place.
+  const buf = Buffer.from("x1");
+  const b2 = new BatchV2().set("bk", buf).get("bk");
+  assert.equal((await c.batch(b2))[1].value, "x1");
+  buf[1] = "2".charCodeAt(0);
+  assert.equal((await c.batch(b2))[1].value, "x2");
+  // Direct hot op with a Buffer mutated in place (frame cache
+  // must not key on Buffer identity).
+  const direct = Buffer.from("d1");
+  await c.set("bd", direct);
+  assert.equal(await c.get("bd"), "d1");
+  direct[1] = "2".charCodeAt(0);
+  await c.set("bd", direct);
+  assert.equal(await c.get("bd"), "d2");
+  // Nested keys array mutated in place.
+  const b3 = new BatchV2().mGet(["ba"]);
+  assert.deepEqual((await c.batch(b3))[0].value, ["A"]);
+  b3.ops[0].keys[0] = "bb";
+  assert.deepEqual((await c.batch(b3))[0].value, ["B"]);
+  // opts added after planning (quiet changes reply slots).
+  const b4 = new BatchV2().set("bq", "1").get("bq");
+  assert.equal((await c.batch(b4))[0].quiet, undefined);
+  b4.ops[0].opts = { quiet: true };
+  const r4 = await c.batch(b4);
+  assert.equal(r4[0].quiet, true);
+  assert.equal(r4[1].value, "1");
+  await c.close(); await mock.close();
+});
+
+test("v2 audit2: iterator overflow, waiter cap, return() closes", async () => {
+  const mock = await startMockV2();
+  const errors = [];
+  const c = await ClientV2.connect({ port: mock.port, decode: "utf8",
+    onPushError: (e) => errors.push(e.kind) });
+  const sub = await c.subscribe("chanq", null, { maxQueue: 2 });
+  const it = sub[Symbol.asyncIterator]();
+  for (const m of ["m1", "m2", "m3", "m4"]) await c.publish("chanq", m);
+  await sleep(80);
+  assert.deepEqual(errors, ["overloaded"]);
+  assert.equal((await it.next()).value.message, "m1"); // buffered drains
+  assert.equal((await it.next()).value.message, "m2");
+  await assert.rejects(it.next(),
+    (e) => e.kind === "overloaded" && e.code === 11);
+  // Waiter cap + for-await return() closes the subscription.
+  const sub2 = await c.subscribe("chanw", null, { maxQueue: 1 });
+  const it2 = sub2[Symbol.asyncIterator]();
+  const pending = it2.next();
+  await assert.rejects(it2.next(), (e) => e.kind === "overloaded");
+  await it2.return();
+  assert.deepEqual(await pending, { value: undefined, done: true });
+  await c.publish("chanw", "after-close");
+  await sleep(40);
+  assert.equal(c.closed, false);
+  assert.equal(await c.get("missing"), null);
+  await c.close(); await mock.close();
+});

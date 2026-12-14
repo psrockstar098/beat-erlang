@@ -10,6 +10,17 @@
 // No hidden retries: a failed write may or may not have applied.
 // Reconnect is explicit and opt-in and retries dialing only, never
 // an operation (INCR/DEL replay could double-apply).
+//
+// Ownership and bounds (public contract): the caller owns every
+// command/batch object and may mutate it between calls — cached
+// payloads are snapshot-compared, never trusted by identity or
+// version, so a mutation is always seen. The SDK owns in-flight
+// entries until they settle. In-flight work is bounded by
+// maxPending slots (default 16384; a pipeline counts one slot per
+// sub-command): excess calls reject immediately with kind
+// "overloaded" and send nothing, instead of queueing unbounded
+// promises. maxPending: 0 opts out explicitly. Subscription
+// iterator queues are bounded by maxQueue (default 1024).
 
 import net from "node:net";
 import tls from "node:tls";
@@ -20,7 +31,7 @@ export class BeatError extends Error {
   constructor(kind, message, cause) {
     super(message);
     this.name = "BeatError";
-    this.kind = kind; // invalid_token|server|io|timeout|closed|protocol|pool_exhausted|tls|canceled
+    this.kind = kind; // invalid_token|server|io|timeout|closed|protocol|pool_exhausted|overloaded|tls|canceled
     if (cause !== undefined) this.cause = cause;
   }
 }
@@ -83,9 +94,11 @@ const TO_MEMBERS = (v) => {
 };
 // One entry shape everywhere (single hidden class): the reply loop
 // touches resolve/reject/map/arrayLeft on every op.
-function makeEntry(resolve, reject, map, line) {
-  return { resolve, reject, map, line, written: false, arrayLeft: 0, arrayItems: null, cleanup: null, deadline: 0, onAbort: null, pipe: null };
+function makeEntry(resolve, reject, map, line, slots = 1) {
+  return { resolve, reject, map, line, written: false, arrayLeft: 0, arrayItems: null, cleanup: null, deadline: 0, onAbort: null, pipe: null, slots };
 }
+const overloadedErr = (max) =>
+  err("overloaded", `beat: maxPending ${max} reached; call rejected, nothing sent (retry after in-flight work settles, or raise maxPending)`);
 // Circular FIFO for pending entries (measured ~2.4x head-index
 // array + slice compaction under concurrent drain/refill; drops
 // settled references immediately). Lazily allocated per client.
@@ -168,9 +181,12 @@ export const channelsCmd = (pattern) =>
 
 /** Reusable pipeline builder (twin of Go Batch). */
 export class Batch {
-  // version bumps on every mutation: pipelineBatch can trust a
-  // cached payload for (batch, version) without re-comparing every
-  // command. Mutating batch.cmds directly bypasses this — don't.
+  // Caller-owned and freely mutable, including batch.cmds and
+  // cmds[i].args in place: pipelineBatch snapshot-compares the
+  // cached payload against the current commands on every call, so
+  // no mutation can resend a stale payload. version bumps on
+  // add/reset and is kept as a change hint for callers; it is
+  // never trusted as a cache key on its own.
   constructor() { this.cmds = []; this.version = 0; }
   add(c) { this.cmds.push(c); this.version++; return this; }
   ping() { return this.add(pingCmd()); }
@@ -311,11 +327,27 @@ export class Client {
   #pipeCache = null; // {flat, count, payload, batch, version}
   #opts;
   #timeoutMs;
+  #maxPending;
+  #pendingSlots = 0; // admitted in-flight slots (pipeline = sub-op count)
   #reconnecting = null; #closePromise = null;
 
-  constructor(opts) { this.#opts = opts; this.#timeoutMs = opts.timeoutMs; }
+  constructor(opts) { this.#opts = opts; this.#timeoutMs = opts.timeoutMs; this.#maxPending = opts.maxPending; }
   get #idle() { return !this.#single && !this.#bulk && !this.#pending?.count; }
   get closed() { return this.#closed || this.#closing; }
+  /** In-flight slots admitted against maxPending (0 when idle). */
+  get pendingCount() { return this.#pendingSlots; }
+  // Admission is the backpressure gate: reserve n slots or reject
+  // before anything is queued or written. Release is idempotent
+  // per holder (slots zeroed) so settle/teardown races cannot
+  // double-release and silently raise the effective cap.
+  #admit(n) {
+    if (this.#maxPending > 0 && this.#pendingSlots + n > this.#maxPending) return false;
+    this.#pendingSlots += n;
+    return true;
+  }
+  #release(holder) {
+    if (holder?.slots) { this.#pendingSlots -= holder.slots; holder.slots = 0; }
+  }
   get addr() { return `${this.#opts.host}:${this.#opts.port}`; }
 
   static async connect(opts = {}) {
@@ -419,6 +451,7 @@ export class Client {
 
   #teardown(e) {
     this.#closed = true;
+    this.#pendingSlots = 0; // every holder below is settled here
     if (this.#outbox) this.#outbox.length = 0;
     const singleReject = this.#single ? this.#singleReject : null;
     const bulk = this.#bulk;
@@ -597,6 +630,7 @@ export class Client {
     }
   }
   #settleSingle(e, value) {
+    if (this.#single) this.#pendingSlots--; // the single slot
     const resolve = this.#singleResolve, reject = this.#singleReject, map = this.#singleMap;
     this.#single = false;
     this.#singleResolve = null; this.#singleReject = null; this.#singleMap = null;
@@ -644,6 +678,7 @@ export class Client {
           results[idx++] = { ok: false, error: e };
         } else {
           this.#bulk = null;
+          this.#release(b);
           b.reject(e);
           this.#failAll(err("protocol", "beat: reply stream desynced"));
           return -1;
@@ -664,10 +699,12 @@ export class Client {
   }
   #bulkDone(b) {
     this.#bulk = null;
+    this.#release(b);
     b.resolve(b.results);
   }
 
   #settle(p, e, value) {
+    this.#release(p);
     if (this.#pending?.peek() === p) this.#pending.pop();
     else if (this.#pending) { const i = this.#pending.indexOf(p); if (i >= 0) this.#pending.removeAt(i); }
     if (p.cleanup) p.cleanup();
@@ -683,7 +720,11 @@ export class Client {
     if (opts?.signal?.aborted) return Promise.reject(err("canceled", "beat: canceled")); // sends nothing
     if (!internal && !opts?.signal && this.#idle) return this.#singleOp(line, opts, null);
     return new Promise((resolve, reject) => {
-      this.#pushEntry(makeEntry(resolve, reject, null, line), opts);
+      // Internal control traffic (QUIT) bypasses admission: close()
+      // must work precisely when the client is saturated.
+      const entry = makeEntry(resolve, reject, null, line, internal ? 0 : 1);
+      if (!internal && !this.#admit(1)) return reject(overloadedErr(this.#maxPending));
+      this.#pushEntry(entry, opts);
     });
   }
 
@@ -692,6 +733,7 @@ export class Client {
   // the shared timer; expiry kills the connection like the
   // general path (reply stream can no longer be trusted in sync).
   #singleOp(line, opts, map) {
+    if (!this.#admit(1)) return Promise.reject(overloadedErr(this.#maxPending));
     return new Promise((resolve, reject) => {
       this.#single = true;
       this.#singleResolve = resolve;
@@ -723,6 +765,7 @@ export class Client {
           if (i >= 0) this.#pending.removeAt(i);
           const j = this.#outbox ? this.#outbox.indexOf(p) : -1;
           if (j >= 0) this.#outbox.splice(j, 1);
+          this.#release(p);
           if (p.cleanup) p.cleanup();
           p.reject(err("canceled", "beat: canceled"));
         } else {
@@ -794,21 +837,28 @@ export class Client {
    * the whole pipeline (results before the failure are lost to the
    * caller — check error.kind; writes may or may not have applied).
    * Every path is one pending entry/collector for the whole
-   * pipeline (idle bulk, or queued/signal general
-   * FIFO), replies filling results in place; repeated shapes reuse
-   * the prebuilt payload after a flat snapshot compare (or, for a
-   * reused Batch, a version check with no compare at all).
+   * pipeline (idle bulk, or queued/signal general FIFO), replies
+   * filling results in place. A repeated shape reuses the prebuilt
+   * payload only after a flat snapshot compare against the current
+   * commands — Batch objects included — so mutating a Batch, its
+   * cmds array, or a cmd's args between calls is always honored.
+   * The pipeline reserves cmds.length maxPending slots; if they do
+   * not fit it rejects "overloaded" before encoding or sending.
    */
   pipeline(cmds, opts) { return this.#pipeline(cmds, opts, null); }
   pipelineBatch(batch, opts) { return this.#pipeline(batch.cmds, opts, batch); }
   #pipeline(cmds, opts, batch) {
+    // Shed load before encoding: admission is checked now and
+    // reserved below in the same tick (no await in between, so the
+    // check cannot go stale). Empty pipelines reserve nothing.
+    if (cmds.length && this.#maxPending > 0 &&
+        this.#pendingSlots + cmds.length > this.#maxPending)
+      return Promise.reject(overloadedErr(this.#maxPending));
     let payload;
     const cached = this.#pipeCache;
-    if (batch && cached && cached.batch === batch && cached.version === batch.version) {
-      // Same Batch, unmutated since cached (version bumps on add/reset):
-      // payload is exact, no per-command compare.
-      payload = cached.payload;
-    } else if (cached && cached.count === cmds.length && flatEqual(cached.flat, cmds)) {
+    if (cached && cached.count === cmds.length && flatEqual(cached.flat, cmds)) {
+      // Snapshot compare, never identity/version: a caller may have
+      // mutated batch.cmds or cmds[i].args in place since caching.
       payload = cached.payload;
       if (batch) { cached.batch = batch; cached.version = batch.version; }
     } else {
@@ -835,11 +885,12 @@ export class Client {
     if (this.#closed || this.#closing) return Promise.reject(err("closed", "beat: client closed"));
     if (opts?.signal?.aborted) return Promise.reject(err("canceled", "beat: canceled"));
     if (cmds.length === 0) return Promise.resolve([]);
+    if (!this.#admit(cmds.length)) return Promise.reject(overloadedErr(this.#maxPending));
     if (!opts?.signal && this.#idle) {
       // Bulk fast path: one collector object, one write, replies
       // parsed straight into the results array in a chunk loop.
       return new Promise((resolve, reject) => {
-        const b = { resolve, reject, results: new Array(cmds.length), idx: 0, arrayLeft: 0, arrayItems: null, deadline: 0 };
+        const b = { resolve, reject, results: new Array(cmds.length), idx: 0, arrayLeft: 0, arrayItems: null, deadline: 0, slots: cmds.length };
         this.#bulk = b;
         const timeoutMs = opts?.timeoutMs ?? this.#timeoutMs;
         if (timeoutMs > 0) {
@@ -855,7 +906,7 @@ export class Client {
     // (#onPipeLine / #onPipeFrame), one deadline, one abort
     // listener, no per-command entry/closure.
     return new Promise((done, fail) => {
-      const entry = makeEntry(done, fail, null, "");
+      const entry = makeEntry(done, fail, null, "", cmds.length);
       entry.written = true;
       entry.pipe = { results: new Array(cmds.length), idx: 0, arrayLeft: 0, arrayItems: null };
       this.#pushEntry(entry, opts, true); // skipOutbox: payload written below
@@ -903,6 +954,7 @@ export class Client {
     if (opts?.signal?.aborted) return Promise.reject(err("canceled", "beat: canceled"));
     if (!opts?.signal && this.#idle) return this.#singleOp(line, opts, map ?? null);
     return new Promise((resolve, reject) => {
+      if (!this.#admit(1)) return reject(overloadedErr(this.#maxPending));
       this.#pushEntry(makeEntry(resolve, reject, map ?? null, line), opts);
     });
   }
@@ -1034,6 +1086,14 @@ export class Client {
  * Push lines understood: "! <channel> <message>" (docs/protocol.md),
  * "$<message>", "<channel> <message>". The subscribe ack
  * (+OK/+SUBSCRIBED/:n) is consumed, not delivered.
+ *
+ * Queue contract: deliveries queue for the async iterator from
+ * subscribe time (the handler, if any, also receives each one),
+ * bounded by maxQueue messages (default 1024, 0 = unlimited). A
+ * slower consumer than the publisher overflows explicitly — the
+ * subscription closes and the iterator rejects kind "overloaded"
+ * (a visible gap) instead of growing memory without bound.
+ * Concurrent next() waiters are bounded by the same cap.
  */
 export async function subscribe(opts, channel, onMessage) {
   if (!validToken(channel)) throw invalidToken();
@@ -1128,6 +1188,7 @@ class Subscription {
     this.#deliver(line);
   }
   #deliver(line) {
+    if (this.#closed) return; // overflow/close mid-chunk: drop the rest
     // Manual token scan, no regex. Shapes, in order:
     // "! chan msg", "+MSG chan msg" / "MSG chan msg",
     // "chan msg", "$msg" / "+msg", else the whole line as
@@ -1153,12 +1214,21 @@ class Subscription {
     try { this.#onMessage?.(message, channel); }
     catch (e) { try { this.#opts.onError?.(e); } catch {} }
     const w = this.#nextWaiter();
-    if (w) w.resolve({ value: item, done: false });
-    else this.#queue.push(item);
+    if (w) { w.resolve({ value: item, done: false }); return; }
+    const maxQueue = this.#opts.maxQueue;
+    if (maxQueue > 0 && this.#queue.length - this.#qHead >= maxQueue) {
+      const e = err("overloaded",
+        `beat: subscription iterator queue full (maxQueue ${maxQueue}); subscription closed, messages were dropped`);
+      try { this.#opts.onError?.(e); } catch {}
+      this.#end(e);
+      this.#sock?.destroy();
+      return;
+    }
+    this.#queue.push(item);
   }
   #end(e) {
     if (this.#closed) return;
-    this.#closed = true;
+    this.#closed = true; // buffered queue drains, then iterator ends/rejects
     for (let i = this.#wHead; i < this.#waiters.length; i++) {
       const w = this.#waiters[i];
       if (e) w.reject(e); else w.resolve({ value: undefined, done: true });
@@ -1181,12 +1251,19 @@ class Subscription {
           const value = this.#queue[this.#qHead];
           this.#queue[this.#qHead++] = undefined;
           if (this.#qHead === this.#queue.length) { this.#queue.length = 0; this.#qHead = 0; }
+          else if (this.#qHead >= 1024 && this.#qHead * 2 >= this.#queue.length) {
+            this.#queue = this.#queue.slice(this.#qHead); this.#qHead = 0;
+          }
           return Promise.resolve({ value, done: false });
         }
         if (this.#closed) {
           return this.#endError ? Promise.reject(this.#endError)
             : Promise.resolve({ value: undefined, done: true });
         }
+        const maxQueue = this.#opts.maxQueue;
+        if (maxQueue > 0 && this.#waiters.length - this.#wHead >= maxQueue)
+          return Promise.reject(err("overloaded",
+            `beat: too many concurrent iterator next() calls (maxQueue ${maxQueue})`));
         return new Promise((resolve, reject) => this.#waiters.push({ resolve, reject }));
       },
       return: async () => { await this.close(); return { value: undefined, done: true }; },
@@ -1205,8 +1282,15 @@ export class Pool {
   constructor(opts = {}) {
     if (opts.size !== undefined && (!Number.isInteger(opts.size) || opts.size < 1))
       throw err("invalid_token", "beat: pool size must be an integer >= 1");
+    if (opts.maxWaiters !== undefined &&
+        (!Number.isInteger(opts.maxWaiters) || opts.maxWaiters < 0))
+      throw err("invalid_token", "beat: pool maxWaiters must be an integer >= 0 (0 = unlimited)");
     this.#opts = {
       size: opts.size ?? 8,
+      // Acquire waiters are pending work too: bound them (default
+      // 1024) and reject pool_exhausted past the cap instead of
+      // queueing promises without limit behind a saturated pool.
+      maxWaiters: opts.maxWaiters ?? 1024,
       prewarm: !!opts.prewarm,
       pingOnAcquire: !!opts.pingOnAcquire,
       dial: opts.dial ?? null,
@@ -1259,6 +1343,10 @@ export class Pool {
       }
     }
     if (opts.tryOnly) throw err("pool_exhausted", "beat: pool exhausted");
+    if (this.#opts.maxWaiters > 0 &&
+        this.#waiters.length - this.#wHead >= this.#opts.maxWaiters)
+      throw err("pool_exhausted",
+        `beat: pool waiter queue full (maxWaiters ${this.#opts.maxWaiters})`);
     return new Promise((resolve, reject) => {
       const w = { resolve, reject, cleanup: () => {}, settled: false };
       if (opts.timeoutMs > 0) {
@@ -1429,8 +1517,14 @@ function normalizeOpts(opts = {}) {
   const timeoutMs = opts.timeoutMs ?? 0; // 0 = no timeout (Go parity)
   if (typeof timeoutMs !== "number" || Number.isNaN(timeoutMs) || timeoutMs < 0)
     throw err("invalid_token", "beat: timeoutMs must be a number >= 0");
+  const maxPending = opts.maxPending ?? 16384;
+  if (!Number.isInteger(maxPending) || maxPending < 0)
+    throw err("invalid_token", "beat: maxPending must be an integer >= 0 (0 = unlimited)");
+  const maxQueue = opts.maxQueue ?? 1024;
+  if (!Number.isInteger(maxQueue) || maxQueue < 0)
+    throw err("invalid_token", "beat: maxQueue must be an integer >= 0 (0 = unlimited)");
   return {
-    host, port, timeoutMs,
+    host, port, timeoutMs, maxPending, maxQueue,
     tls: opts.tls ?? null, // {ca, cert, key, servername, rejectUnauthorized}
     signal: opts.signal ?? null,
     pattern: !!opts.pattern, // subscribe(): PSUBSCRIBE glob

@@ -13,7 +13,7 @@ import {
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
 type Expect<T extends true> = T;
 
-const opts: ConnectOptions = { addr: "127.0.0.1:5555", timeoutMs: 5000, localAddress: "127.0.0.1" };
+const opts: ConnectOptions = { addr: "127.0.0.1:5555", timeoutMs: 5000, localAddress: "127.0.0.1", maxPending: 1024, maxQueue: 64 };
 const op: OpOptions = { timeoutMs: 100 };
 
 async function checks(): Promise<void> {
@@ -53,7 +53,9 @@ async function checks(): Promise<void> {
   const generic: ReplyValue = await c.command("GET", "k");
   void generic;
 
-  const pool = await Pool.create({ ...opts, size: 4, prewarm: true });
+  const pending: number = c.pendingCount;
+  void pending;
+  const pool = await Pool.create({ ...opts, size: 4, prewarm: true, maxWaiters: 16 });
   const pooled: string | null = await pool.do((client) => client.get("k"));
   void pooled;
   await pool.close();
@@ -79,7 +81,9 @@ async function checks(): Promise<void> {
   void closed;
 
   const v2: ClientV2 = await connectV2({ addr: "127.0.0.1:5555", decode: "utf8",
-    onPushError: (e) => void e });
+    maxPending: 1024, maxQueue: 64, onPushError: (e) => void e });
+  const sub2 = await v2.subscribe("chan", undefined, { maxQueue: 8 });
+  await sub2.close();
   const b2 = new BatchV2().hSet("h", "f", "v").hGetAll("h").scan("pre")
     .members("s", { cursor: 0n, count: 10, quiet: true }).channels().stats();
   await v2.batch(b2);
