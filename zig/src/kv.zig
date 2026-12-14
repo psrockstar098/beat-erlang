@@ -87,6 +87,16 @@ pub const PublishForwardFn = *const fn (ctx: *anyopaque, channel: []const u8, ms
 /// read. `set` must not be passed a slice that aliases this
 /// value's own storage; it defends against that anyway by copying
 /// first when the source overlaps the current contents.
+///
+/// Heap layout: ptr[0..8], len u32[8..12], capacity u24[12..15].
+/// The spare 3 bytes remember the allocation size so an overwrite
+/// that fits the existing allocation reuses it in place — zero
+/// alloc/free on the steady-state SET path (a 16-byte value, just
+/// past inline, previously duped + freed on every overwrite:
+/// 1.0 allocs/op in frame_bench). Capacity above u24 max (16 MiB,
+/// past the 1 MiB v2 value cap) records 0, which disables reuse
+/// for that entry and frees by len; otherwise freeing uses the
+/// recorded capacity, so the allocator sees its exact slice.
 pub const SmallValue = extern struct {
     buf: [15]u8 = undefined,
     len_or_tag: u8 = 0,
@@ -94,12 +104,28 @@ pub const SmallValue = extern struct {
     pub const inline_capacity = 15;
     const heap_tag: u8 = 0xff;
 
-    fn heapSlice(self: *const SmallValue) []u8 {
+    fn heapPtr(self: *const SmallValue) [*]u8 {
         var ptr: [*]u8 = undefined;
-        var len: u32 = undefined;
         @memcpy(std.mem.asBytes(&ptr), self.buf[0..8]);
+        return ptr;
+    }
+    fn heapLen(self: *const SmallValue) u32 {
+        var len: u32 = undefined;
         @memcpy(std.mem.asBytes(&len), self.buf[8..12]);
-        return ptr[0..len];
+        return len;
+    }
+    fn heapCap(self: *const SmallValue) u32 {
+        return @as(u32, self.buf[12]) |
+            (@as(u32, self.buf[13]) << 8) |
+            (@as(u32, self.buf[14]) << 16);
+    }
+    fn heapSlice(self: *const SmallValue) []u8 {
+        return self.heapPtr()[0..self.heapLen()];
+    }
+    /// The full allocation, for freeing (len may be < capacity
+    /// after an in-place shrink).
+    fn heapAllocSlice(self: *const SmallValue) []u8 {
+        return self.heapPtr()[0..self.heapCap()];
     }
 
     fn setHeap(self: *SmallValue, owned: []u8) void {
@@ -107,7 +133,49 @@ pub const SmallValue = extern struct {
         const len: u32 = @intCast(owned.len);
         @memcpy(self.buf[0..8], std.mem.asBytes(&ptr));
         @memcpy(self.buf[8..12], std.mem.asBytes(&len));
+        // >u24: cap 0 = reuse disabled, free by len (below).
+        const cap: u32 = if (owned.len <= 0xff_ffff) len else 0;
+        self.buf[12] = @truncate(cap);
+        self.buf[13] = @truncate(cap >> 8);
+        self.buf[14] = @truncate(cap >> 16);
         self.len_or_tag = heap_tag;
+    }
+
+    /// True when `value` can be committed into the existing
+    /// storage with no allocation: inline-sized, or heap with
+    /// enough recorded capacity. Used by PreparedValuePut to
+    /// skip the up-front dupe on overwrites.
+    fn canReuseFor(self: *const SmallValue, value: []const u8) bool {
+        if (value.len <= inline_capacity) return true;
+        return self.isHeap() and self.heapCap() >= value.len;
+    }
+
+    /// Infallible overwrite; caller proved canReuseFor(value).
+    /// copyForwards so a source aliasing the current heap
+    /// contents still lands correctly.
+    fn setReuse(self: *SmallValue, allocator: std.mem.Allocator, value: []const u8) void {
+        if (value.len <= inline_capacity) {
+            // Keep the heap allocation when there is one: the
+            // next >15B overwrite then reuses it instead of
+            // allocating again (small/large alternation stays
+            // zero-alloc after the first heap value). The entry
+            // already paid for that allocation; slice() reads
+            // len bytes from it either way.
+            if (self.isHeap() and self.heapCap() > 0) {
+                std.mem.copyForwards(u8, self.heapPtr()[0..value.len], value);
+                const len: u32 = @intCast(value.len);
+                @memcpy(self.buf[8..12], std.mem.asBytes(&len));
+                return;
+            }
+            self.deinit(allocator);
+            @memcpy(self.buf[0..value.len], value);
+            self.len_or_tag = @intCast(value.len);
+            return;
+        }
+        std.debug.assert(self.isHeap() and self.heapCap() >= value.len);
+        std.mem.copyForwards(u8, self.heapPtr()[0..value.len], value);
+        const len: u32 = @intCast(value.len);
+        @memcpy(self.buf[8..12], std.mem.asBytes(&len));
     }
 
     fn isHeap(self: *const SmallValue) bool {
@@ -131,7 +199,7 @@ pub const SmallValue = extern struct {
     }
 
     pub fn deinit(self: *SmallValue, allocator: std.mem.Allocator) void {
-        if (self.isHeap()) allocator.free(self.heapSlice());
+        if (self.isHeap()) allocator.free(if (self.heapCap() > 0) self.heapAllocSlice() else self.heapSlice());
         self.len_or_tag = 0;
     }
 
@@ -148,10 +216,8 @@ pub const SmallValue = extern struct {
                 return self.set(allocator, copy);
             }
         }
-        if (value.len <= inline_capacity) {
-            self.deinit(allocator);
-            @memcpy(self.buf[0..value.len], value);
-            self.len_or_tag = @intCast(value.len);
+        if (self.canReuseFor(value)) {
+            self.setReuse(allocator, value);
             return;
         }
         // Heap path: allocate before freeing the old value so an OOM
@@ -843,11 +909,21 @@ pub const Store = struct {
     const PreparedValuePut = struct {
         slot: PreparedSlot(SmallValue),
         value: SmallValue,
+        /// Overwrite that fits the existing entry's storage:
+        /// no up-front dupe was made; commit copies `source`
+        /// in place. `source` must stay alive until commit —
+        /// every caller commits synchronously under the shard
+        /// mutex in the same call that prepared (wire slice,
+        /// replication payload, snapshot record), with only the
+        /// WAL append in between, which does not touch it.
+        reuse_source: ?[]const u8 = null,
         committed: bool = false,
 
         fn commit(self: *@This(), allocator: std.mem.Allocator) void {
             self.committed = true;
-            if (self.slot.existing) |existing| {
+            if (self.reuse_source) |source| {
+                self.slot.existing.?.setReuse(allocator, source);
+            } else if (self.slot.existing) |existing| {
                 // The prepared value already copied the source
                 // bytes, so freeing the old value cannot alias.
                 existing.deinit(allocator);
@@ -875,6 +951,11 @@ pub const Store = struct {
     ) !PreparedValuePut {
         var slot = try prepareSlotHash(SmallValue, &shard.values, self.allocator, key, hash);
         errdefer slot.discard(&shard.values, self.allocator);
+        if (slot.existing) |existing| {
+            if (existing.canReuseFor(value)) {
+                return .{ .slot = slot, .value = .{}, .reuse_source = value };
+            }
+        }
         return .{
             .slot = slot,
             .value = try SmallValue.init(self.allocator, value),
@@ -1241,9 +1322,15 @@ pub const Store = struct {
             if (new_entry_wide > std.math.maxInt(i64)) return error.Overflow;
             const node_value: i64 = @intCast(new_entry_wide);
 
-            var slot = try prepareSlotHash(crdt.PNCounter, &shard.counters, self.allocator, key, hash);
-            const created_counter = slot.existing == null;
-            const counter = slot.commit(crdt.PNCounter.init());
+            // Single probe on the hot path: `existing` above
+            // already found the counter; prepareSlotHash would
+            // probe the same map again for the same key.
+            var created_counter = false;
+            const counter: *crdt.PNCounter = if (existing) |c| c else blk: {
+                var slot = try prepareSlotHash(crdt.PNCounter, &shard.counters, self.allocator, key, hash);
+                created_counter = slot.existing == null;
+                break :blk slot.commit(crdt.PNCounter.init());
+            };
             errdefer if (created_counter) self.removeCounterLocked(shard, key, hash);
             // Resolve the half, allocating the neg box before
             // the WAL append so commit cannot fail after it.
@@ -2067,6 +2154,11 @@ pub const Store = struct {
         // items.len cannot distinguish stack from heap storage
         // (unchecked appends then wrote past the stack buffer).
         spilled: bool = false,
+        /// Record building switched off (applyBin with no WAL
+        /// and no replicator: the record would be built, copied
+        /// and thrown away on every v2 write). Appends become
+        /// no-ops; items() is empty and must not be consumed.
+        disabled: bool = false,
 
         fn items(self: *SmallBuf) []u8 {
             if (self.spilled) return self.heap.items;
@@ -2076,6 +2168,7 @@ pub const Store = struct {
             try self.appendSlice(allocator, &.{byte});
         }
         fn appendSlice(self: *SmallBuf, allocator: std.mem.Allocator, bytes: []const u8) !void {
+            if (self.disabled) return;
             if (self.spilled) {
                 try self.heap.appendSlice(allocator, bytes);
                 return;
@@ -2100,6 +2193,7 @@ pub const Store = struct {
         /// capacity branch + error union per field (5-7 per
         /// write) was measurable on the deep-pipeline path.
         fn ensure(self: *SmallBuf, allocator: std.mem.Allocator, additional: usize) !void {
+            if (self.disabled) return;
             if (self.spilled) {
                 try self.heap.ensureUnusedCapacity(allocator, additional);
                 return;
@@ -2110,6 +2204,7 @@ pub const Store = struct {
             self.spilled = true;
         }
         fn appendByteUnchecked(self: *SmallBuf, byte: u8) void {
+            if (self.disabled) return;
             if (self.spilled) {
                 self.heap.appendAssumeCapacity(byte);
             } else {
@@ -2118,6 +2213,7 @@ pub const Store = struct {
             }
         }
         fn appendSliceUnchecked(self: *SmallBuf, bytes: []const u8) void {
+            if (self.disabled) return;
             if (self.spilled) {
                 self.heap.appendSliceAssumeCapacity(bytes);
             } else {
@@ -2665,7 +2761,10 @@ pub const Store = struct {
                 scope = try allocator.dupe(u8, scope_buf.items());
             }
 
-            var record: SmallBuf = .{};
+            // No WAL + no replicator => nobody consumes the
+            // record (idem dedup state is in-memory either way);
+            // skip building/copying it per write.
+            var record: SmallBuf = .{ .disabled = self.wal == null and self.replicate_fn == null };
             defer record.deinit(allocator);
             var commit: BinCommit = .none;
             var committed = false;
@@ -2728,8 +2827,11 @@ pub const Store = struct {
                     if (new_entry_wide > std.math.maxInt(i64)) return error.Overflow;
                     const node_value: i64 = @intCast(new_entry_wide);
 
-                    var slot = try prepareSlotHash(crdt.PNCounter, &shard.counters, allocator, key, hash);
-                    const counter = slot.commit(crdt.PNCounter.init());
+                    // Single probe: reuse `existing` (see incrShard).
+                    const counter: *crdt.PNCounter = if (existing) |c| c else blk: {
+                        var slot = try prepareSlotHash(crdt.PNCounter, &shard.counters, allocator, key, hash);
+                        break :blk slot.commit(crdt.PNCounter.init());
+                    };
                     const half: *crdt.GCounter = if (negative) blk: {
                         if (counter.neg == null) {
                             const neg = try allocator.create(crdt.GCounter);
@@ -4314,8 +4416,22 @@ test "kv: small value sso boundaries" {
     try testing.expect(v.isHeap());
     try testing.expectEqualStrings("1234567890123456", v.slice());
 
-    try v.set(alloc, "tiny"); // back inline, heap freed
-    try testing.expect(!v.isHeap());
+    // Overwrite that fits the heap allocation reuses it in
+    // place (same pointer, zero alloc); a small value keeps
+    // the allocation for the next large overwrite.
+    const heap_ptr = v.slice().ptr;
+    try v.set(alloc, "ABCDEFGHIJKLMNOP"); // 16 bytes, same size
+    try testing.expectEqual(heap_ptr, v.slice().ptr);
+    try testing.expectEqualStrings("ABCDEFGHIJKLMNOP", v.slice());
+    try v.set(alloc, "tiny");
+    try testing.expect(v.isHeap());
+    try testing.expectEqualStrings("tiny", v.slice());
+    try v.set(alloc, "1234567890123456");
+    try testing.expectEqual(heap_ptr, v.slice().ptr);
+    // Growing past capacity reallocates and stays correct.
+    try v.set(alloc, "12345678901234567890");
+    try testing.expectEqualStrings("12345678901234567890", v.slice());
+    try v.set(alloc, "tiny");
     try testing.expectEqualStrings("tiny", v.slice());
 
     // Aliasing: set from a slice of our own storage.

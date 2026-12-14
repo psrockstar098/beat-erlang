@@ -232,6 +232,9 @@ const SubCtx = struct {
     server: *EpollServer,
     ref: u64,
     channel: []u8,
+    /// Next subscription of the same connection (reactor
+    /// registry list; see EpollServer.subs).
+    next: ?*SubCtx = null,
     is_pattern: bool = false,
     refs: std.atomic.Value(u32) = .init(1),
     queued_bytes: std.atomic.Value(usize) = .init(0),
@@ -463,10 +466,15 @@ pub const EpollServer = struct {
     wake_fd: sys.fd_t = -1,
     inbox_mutex: sys.Mutex = .{},
     inbox: std.ArrayList(InboxMsg) = .empty,
-    /// This reactor's subscriptions (reactor-thread only;
-    /// publishers never touch the registry, only SubCtx
-    /// atomics + the inbox). Scanned on SUBSCRIBE/disconnect.
-    subs: std.ArrayList(*SubCtx) = .empty,
+    /// This reactor's subscriptions by connection ref ->
+    /// intrusive SubCtx list (reactor-thread only; publishers
+    /// never touch the registry, only SubCtx atomics + the
+    /// inbox). The old flat ArrayList was scanned whole on
+    /// every SUBSCRIBE/UNSUBSCRIBE/disconnect: with 10k
+    /// subscribers on a reactor, each disconnect cost a 10k
+    /// scan and churn was O(n^2). Lazy: reactors with no v1
+    /// subscribers pay nothing.
+    subs: ?std.AutoHashMap(u64, *SubCtx) = null,
     /// Live v2 connections by slot ref (reactor thread only).
     /// Allocated lazily on the first v2 connection so v1-only
     /// reactors pay nothing.
@@ -485,21 +493,6 @@ pub const EpollServer = struct {
         multi_reactor: bool = false,
         worker_id: u16 = 0,
         executor: ?LineExecutor = null,
-        /// Cross-reactor pub/sub delivery inbox + wake eventfd.
-        /// Publishers (any reactor, VM host import, threaded path)
-        /// append formatted "! channel msg" lines here under
-        /// inbox_mutex and signal wake_fd on the empty->non-empty
-        /// transition; this reactor drains into connection out
-        /// buffers in its own loop, so delivery never writes a
-        /// socket or touches slot state off-reactor. Idle cost:
-        /// one fd per reactor, no polling.
-        wake_fd: sys.fd_t = -1,
-        inbox_mutex: sys.Mutex = .{},
-        inbox: std.ArrayList(InboxMsg) = .empty,
-        /// This reactor's subscriptions (reactor-thread only;
-        /// publishers never touch the registry, only SubCtx
-        /// atomics + the inbox). Scanned on SUBSCRIBE/disconnect.
-        subs: std.ArrayList(*SubCtx) = .empty,
         round_visit_budget: usize = max_conn_visits_per_round,
         round_command_budget: usize = max_commands_per_round,
         round_time_budget_ms: i64 = 0,
@@ -613,11 +606,22 @@ pub const EpollServer = struct {
         // drop queued deliveries. Publishers racing deinit are
         // out of contract (servers stop before store teardown),
         // but refcounts keep even that from freeing early.
-        for (self.subs.items) |sub| {
-            _ = self.store.unsubscribe(sub.channel, sub.subscriber());
-            SubCtx.release(sub);
+        if (self.subs) |*subs| {
+            var it = subs.valueIterator();
+            while (it.next()) |head| {
+                var cur: ?*SubCtx = head.*;
+                while (cur) |sub| {
+                    cur = sub.next;
+                    if (sub.is_pattern) {
+                        _ = self.store.unsubscribePattern(sub.channel, sub.subscriber());
+                    } else {
+                        _ = self.store.unsubscribe(sub.channel, sub.subscriber());
+                    }
+                    SubCtx.release(sub);
+                }
+            }
+            subs.deinit();
         }
-        self.subs.deinit(self.allocator);
         for (self.inbox.items) |msg| {
             self.allocator.free(msg.bytes);
             if (msg.sub) |sub| SubCtx.release(sub);
@@ -941,17 +945,29 @@ pub const EpollServer = struct {
         }
     }
 
+    /// This connection's subscription list head, if any.
+    fn subHead(self: *EpollServer, ref: u64) ?*SubCtx {
+        if (self.subs) |*subs| return subs.get(ref);
+        return null;
+    }
+
     /// SUBSCRIBE for connection `id`: idempotent per channel,
     /// reply `+OK <n>` with this connection's subscription
     /// count after subscribing (spec). Reactor thread only.
+    /// Walks only this connection's list, never every
+    /// subscriber on the reactor.
     fn subscribeConn(self: *EpollServer, id: u32, channel: []const u8, is_pattern: bool) void {
         const slot = self.slotPtr(id);
         const ref = makeRef(id, slot.gen);
         var count: usize = 0;
-        for (self.subs.items) |sub| {
-            if (sub.ref != ref) continue;
+        var cur = self.subHead(ref);
+        while (cur) |sub| : (cur = sub.next) {
             count += 1;
             if (sub.is_pattern == is_pattern and std.mem.eql(u8, sub.channel, channel)) {
+                // Idempotent re-subscribe: reply the total
+                // count, so finish the walk first.
+                var rest = sub.next;
+                while (rest) |r| : (rest = r.next) count += 1;
                 self.replyOkCount(id, count);
                 return;
             }
@@ -975,7 +991,9 @@ pub const EpollServer = struct {
             self.markDead(id);
             return;
         };
-        self.subs.append(self.allocator, sub) catch {
+        if (self.subs == null)
+            self.subs = std.AutoHashMap(u64, *SubCtx).init(self.allocator);
+        const gop = self.subs.?.getOrPut(ref) catch {
             if (is_pattern) {
                 _ = self.store.unsubscribePattern(channel, sub.subscriber());
             } else {
@@ -985,6 +1003,8 @@ pub const EpollServer = struct {
             self.markDead(id);
             return;
         };
+        sub.next = if (gop.found_existing) gop.value_ptr.* else null;
+        gop.value_ptr.* = sub;
         self.replyOkCount(id, count + 1);
     }
 
@@ -993,26 +1013,43 @@ pub const EpollServer = struct {
     fn unsubscribeSome(self: *EpollServer, id: u32, channel: ?[]const u8, is_pattern: bool) void {
         const slot = self.slotPtr(id);
         const ref = makeRef(id, slot.gen);
-        var i: usize = 0;
-        while (i < self.subs.items.len) {
-            const sub = self.subs.items[i];
-            const match = sub.ref == ref and sub.is_pattern == is_pattern and
-                (channel == null or std.mem.eql(u8, sub.channel, channel.?));
-            if (!match) {
-                i += 1;
-                continue;
-            }
-            _ = self.subs.swapRemove(i);
-            if (sub.is_pattern) {
-                _ = self.store.unsubscribePattern(sub.channel, sub.subscriber());
-            } else {
-                _ = self.store.unsubscribe(sub.channel, sub.subscriber());
-            }
-            SubCtx.release(sub);
-        }
         var count: usize = 0;
-        for (self.subs.items) |sub| {
-            if (sub.ref == ref) count += 1;
+        if (self.subs) |*subs| {
+            if (subs.fetchRemove(ref)) |entry| {
+                // Rebuild the kept list in place; reinsert its
+                // head only if anything remains.
+                var kept_head: ?*SubCtx = null;
+                var kept_tail: ?*SubCtx = null;
+                var cur: ?*SubCtx = entry.value;
+                while (cur) |sub| {
+                    const next = sub.next;
+                    const match = sub.is_pattern == is_pattern and
+                        (channel == null or std.mem.eql(u8, sub.channel, channel.?));
+                    if (match) {
+                        if (sub.is_pattern) {
+                            _ = self.store.unsubscribePattern(sub.channel, sub.subscriber());
+                        } else {
+                            _ = self.store.unsubscribe(sub.channel, sub.subscriber());
+                        }
+                        SubCtx.release(sub);
+                    } else {
+                        count += 1;
+                        sub.next = null;
+                        if (kept_tail) |tail| {
+                            tail.next = sub;
+                        } else {
+                            kept_head = sub;
+                        }
+                        kept_tail = sub;
+                    }
+                    cur = next;
+                }
+                if (kept_head) |head| {
+                    // Capacity cannot shrink on fetchRemove, so
+                    // reinserting the same key cannot allocate.
+                    subs.putAssumeCapacity(ref, head);
+                }
+            }
         }
         self.replyOkCount(id, count);
     }
@@ -1029,20 +1066,19 @@ pub const EpollServer = struct {
     /// in-flight deliveries hold their own references.
     fn unsubscribeConn(self: *EpollServer, id: u32, gen: u32) void {
         const ref = makeRef(id, gen);
-        var i: usize = 0;
-        while (i < self.subs.items.len) {
-            const sub = self.subs.items[i];
-            if (sub.ref != ref) {
-                i += 1;
-                continue;
+        if (self.subs) |*subs| {
+            if (subs.fetchRemove(ref)) |entry| {
+                var cur: ?*SubCtx = entry.value;
+                while (cur) |sub| {
+                    cur = sub.next;
+                    if (sub.is_pattern) {
+                        _ = self.store.unsubscribePattern(sub.channel, sub.subscriber());
+                    } else {
+                        _ = self.store.unsubscribe(sub.channel, sub.subscriber());
+                    }
+                    SubCtx.release(sub);
+                }
             }
-            _ = self.subs.swapRemove(i);
-            if (sub.is_pattern) {
-                _ = self.store.unsubscribePattern(sub.channel, sub.subscriber());
-            } else {
-                _ = self.store.unsubscribe(sub.channel, sub.subscriber());
-            }
-            SubCtx.release(sub);
         }
     }
 
@@ -1502,10 +1538,7 @@ pub const EpollServer = struct {
 
     fn hasV1Subs(self: *EpollServer, id: u32) bool {
         const ref = makeRef(id, self.slotPtr(id).gen);
-        for (self.subs.items) |sub| {
-            if (sub.ref == ref) return true;
-        }
-        return false;
+        return self.subHead(ref) != null;
     }
 
     /// `HELLO 2` text upgrade (spec 6 path 1). Returns false if

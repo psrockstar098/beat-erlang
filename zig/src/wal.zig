@@ -644,13 +644,16 @@ pub const Wal = struct {
     /// the test at the bottom of this file.
     fn checksumHexParts(parts: []const []const u8) [16]u8 {
         var lanes: [4]u64 = @splat(0xcbf29ce484222325);
-        var pos: usize = 0;
+        // Lane of the next byte, carried across parts. The old
+        // form recomputed (pos + i) % 4 per tail byte — a
+        // division on every record's alignment/tail bytes.
+        var lane: usize = 0;
         for (parts) |part| {
             var i: usize = 0;
             // Align to a lane-group boundary first.
-            while (i < part.len and (pos + i) % 4 != 0) : (i += 1) {
-                const lane = (pos + i) % 4;
+            while (i < part.len and lane != 0) : (i += 1) {
                 lanes[lane] = (lanes[lane] ^ part[i]) *% 0x100000001b3;
+                lane = (lane + 1) & 3;
             }
             while (i + 4 <= part.len) : (i += 4) {
                 lanes[0] = (lanes[0] ^ part[i]) *% 0x100000001b3;
@@ -659,10 +662,9 @@ pub const Wal = struct {
                 lanes[3] = (lanes[3] ^ part[i + 3]) *% 0x100000001b3;
             }
             while (i < part.len) : (i += 1) {
-                const lane = (pos + i) % 4;
                 lanes[lane] = (lanes[lane] ^ part[i]) *% 0x100000001b3;
+                lane = (lane + 1) & 3;
             }
-            pos += part.len;
         }
         const h = lanes[0] ^ lanes[1] ^ lanes[2] ^ lanes[3];
         var out: [16]u8 = undefined;

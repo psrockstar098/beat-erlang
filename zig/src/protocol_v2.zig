@@ -294,7 +294,12 @@ pub const Server = struct {
     /// never every subscription on the node. Bucket keys are
     /// owned dupes, removed with their last subscriber.
     exact_subs: std.StringHashMap(std.ArrayList(*Sub)),
-    pattern_subs: std.ArrayList(*Sub) = .empty,
+    /// Pattern subscriptions bucketed by literal prefix
+    /// (first up-to-4 bytes before `*`/`?`; empty key =
+    /// wildcard-led, always a candidate). Publish checks
+    /// buckets channel[0..k], k=0..4, instead of glob-scanning
+    /// every pattern subscription on the node.
+    pattern_subs: std.StringHashMap(std.ArrayList(*Sub)),
     sub_count: std.atomic.Value(usize) = .init(0),
     channel_seq: std.StringHashMap(u64),
     next_sub_id: std.atomic.Value(u64) = .init(1),
@@ -332,6 +337,7 @@ pub const Server = struct {
             .epoch = epoch,
             .started_ms = sys.milliNow(),
             .exact_subs = std.StringHashMap(std.ArrayList(*Sub)).init(allocator),
+            .pattern_subs = std.StringHashMap(std.ArrayList(*Sub)).init(allocator),
             .channel_seq = std.StringHashMap(u64).init(allocator),
         };
         // v1 PUBLISH also reaches v2 subscribers.
@@ -348,8 +354,13 @@ pub const Server = struct {
             self.allocator.free(entry.key_ptr.*);
         }
         self.exact_subs.deinit();
-        for (self.pattern_subs.items) |sub| self.destroySub(sub);
-        self.pattern_subs.deinit(self.allocator);
+        var pit = self.pattern_subs.iterator();
+        while (pit.next()) |entry| {
+            for (entry.value_ptr.items) |sub| self.destroySub(sub);
+            entry.value_ptr.deinit(self.allocator);
+            self.allocator.free(entry.key_ptr.*);
+        }
+        self.pattern_subs.deinit();
         var it = self.channel_seq.keyIterator();
         while (it.next()) |k| self.allocator.free(k.*);
         self.channel_seq.deinit();
@@ -513,20 +524,25 @@ pub const Server = struct {
                 if (queued) delivered += 1;
             }
         }
-        // Pattern subscriptions: scanned (glob match cannot be
-        // indexed by channel), but exact subscribers of other
-        // channels are never touched.
-        for (self.pattern_subs.items) |sub| {
-            const pattern = sub.pattern.?;
-            if (!patternMatch(pattern, channel)) continue;
-            if (msg.len > sub.max_push_payload) continue;
-            const body_len = 2 + channel.len + 2 + pattern.len + 8 + 8 + msg.len;
-            if (body_len > sub.max_frame_body) continue;
-            const frame = frameFor(&stack_frame, &heap_frame, self.allocator, channel, pattern, seq, epoch, msg) orelse continue;
-            sub.sink.retain();
-            const queued = sub.sink.deliver(frame);
-            sub.sink.release();
-            if (queued) delivered += 1;
+        // Pattern subscriptions: literal-prefix buckets only
+        // (channel[0..k], k=0..4); patterns whose literal
+        // prefix cannot match this channel are never touched.
+        const max_k = @min(4, channel.len);
+        var k: usize = 0;
+        while (k <= max_k) : (k += 1) {
+            const bucket = self.pattern_subs.get(channel[0..k]) orelse continue;
+            for (bucket.items) |sub| {
+                const pattern = sub.pattern.?;
+                if (!patternMatch(pattern, channel)) continue;
+                if (msg.len > sub.max_push_payload) continue;
+                const body_len = 2 + channel.len + 2 + pattern.len + 8 + 8 + msg.len;
+                if (body_len > sub.max_frame_body) continue;
+                const frame = frameFor(&stack_frame, &heap_frame, self.allocator, channel, pattern, seq, epoch, msg) orelse continue;
+                sub.sink.retain();
+                const queued = sub.sink.deliver(frame);
+                sub.sink.release();
+                if (queued) delivered += 1;
+            }
         }
         if (delivered > 0)
             _ = self.stats[shard % stats_shards].pushes.fetchAdd(delivered, .monotonic);
@@ -536,8 +552,26 @@ pub const Server = struct {
     fn addSub(self: *Server, sub: *Sub) !void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        if (sub.pattern != null) {
-            try self.pattern_subs.append(self.allocator, sub);
+        if (sub.pattern) |pattern| {
+            var buf: [4]u8 = undefined;
+            const key = patternBucketKey(pattern, &buf);
+            const gop = try self.pattern_subs.getOrPut(key);
+            if (!gop.found_existing) {
+                gop.key_ptr.* = self.allocator.dupe(u8, key) catch |err| {
+                    _ = self.pattern_subs.remove(key);
+                    return err;
+                };
+                gop.value_ptr.* = .empty;
+            }
+            gop.value_ptr.append(self.allocator, sub) catch |err| {
+                if (gop.value_ptr.items.len == 0) {
+                    const kv = self.pattern_subs.fetchRemove(key).?;
+                    var list = kv.value;
+                    list.deinit(self.allocator);
+                    self.allocator.free(kv.key);
+                }
+                return err;
+            };
         } else {
             const gop = try self.exact_subs.getOrPut(sub.channel);
             if (!gop.found_existing) {
@@ -566,10 +600,20 @@ pub const Server = struct {
             self.mutex.lock();
             defer self.mutex.unlock();
             if (is_pattern) {
-                for (self.pattern_subs.items, 0..) |sub, i| {
-                    if (sub.id == sub_id) {
-                        removed = self.pattern_subs.swapRemove(i);
-                        break;
+                var buf: [4]u8 = undefined;
+                const key = patternBucketKey(channel, &buf);
+                if (self.pattern_subs.getPtr(key)) |bucket| {
+                    for (bucket.items, 0..) |sub, i| {
+                        if (sub.id == sub_id) {
+                            removed = bucket.swapRemove(i);
+                            break;
+                        }
+                    }
+                    if (removed != null and bucket.items.len == 0) {
+                        const kv = self.pattern_subs.fetchRemove(key).?;
+                        var list = kv.value;
+                        list.deinit(self.allocator);
+                        self.allocator.free(kv.key);
                     }
                 }
             } else if (self.exact_subs.getPtr(channel)) |bucket| {
@@ -638,6 +682,17 @@ pub fn configure(store: *Store, config: Config) !*Server {
 
 pub fn serverFor(store: *Store) *Server {
     return configure(store, .{}) catch @panic("protocol_v2: out of memory creating server");
+}
+
+/// Literal-prefix bucket key for a pattern: first up-to-4
+/// bytes before `*`/`?` (v2 glob has no escapes/classes).
+fn patternBucketKey(pattern: []const u8, buf: *[4]u8) []const u8 {
+    var n: usize = 0;
+    while (n < pattern.len and n < 4) : (n += 1) {
+        if (pattern[n] == '*' or pattern[n] == '?') break;
+        buf[n] = pattern[n];
+    }
+    return buf[0..n];
 }
 
 /// Glob match for pattern subscriptions: `*` matches any byte
