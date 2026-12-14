@@ -1,0 +1,879 @@
+diff --git a/src/Config.zig b/src/Config.zig
+index d8ca8a0..772277a 100644
+--- a/src/Config.zig
++++ b/src/Config.zig
+@@ -283,6 +283,7 @@ const CommonOptions = .{
+     .{ .name = "log_filter_scopes", .type = log.FilterRule, .multiple = true, .validator = logFilterValidator, .deprecated = "use --log-filter" },
+     .{ .name = "user_agent_suffix", .type = ?[]const u8 },
+     .{ .name = "http_cache_dir", .type = ?[]const u8, .path = true },
++    .{ .name = "http_cache_beat", .type = ?[]const u8 },
+     .{ .name = "http_cache_entry_limit", .type = ?u32, .default = 1000 },
+     .{ .name = "http_debug", .type = bool },
+     .{ .name = "http_curves", .type = ?[:0]const u8, .validator = httpCurvesValidator },
+@@ -902,6 +903,16 @@ pub fn httpCacheDir(self: *const Config) ?[]const u8 {
+     };
+ }
+ 
++/// Shared BEAT cache address (host:port[/namespace]). When set, it takes
++/// precedence over --http-cache-dir: the cache is shared across processes
++/// instead of living in a per-process SQLite file.
++pub fn httpCacheBeat(self: *const Config) ?[]const u8 {
++    return switch (self.mode) {
++        inline .serve, .fetch, .mcp, .agent => |*opts| opts.http_cache_beat,
++        else => null,
++    };
++}
++
+ pub fn httpDebug(self: *const Config) bool {
+     return switch (self.mode) {
+         inline .serve, .fetch, .mcp, .agent => |*opts| opts.http_debug,
+diff --git a/src/help.zon b/src/help.zon
+index 1bc1307..9686c11 100644
+--- a/src/help.zon
++++ b/src/help.zon
+@@ -562,6 +562,12 @@
+     \\                         Worker never runs.
+     \\
+     \\             none        Request none of them, overriding the default.
++    \\  --http-cache-beat <HOST:PORT[/NAMESPACE]>
++    \\          Address of a BEAT server to use as a shared HTTP cache for
++    \\          network resources, shared across browser processes. Takes
++    \\          precedence over --http-cache-dir. The namespace isolates
++    \\          tenants sharing one server.
++    \\          Defaults to no shared caching.
+     \\  --http-cache-dir <PATH>
+     \\          Directory used as a filesystem cache for network resources. Omitting
+     \\          this disables caching.
+diff --git a/src/network/cache/BeatCache.zig b/src/network/cache/BeatCache.zig
+new file mode 100644
+index 0000000..5284f3e
+--- /dev/null
++++ b/src/network/cache/BeatCache.zig
+@@ -0,0 +1,765 @@
++// Copyright (C) 2023-2026  Lightpanda (Selecy SAS)
++//
++// This program is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Affero General Public License as
++// published by the Free Software Foundation, either version 3 of the
++// License, or (at your option) any later version.
++//
++// Prototype shared-cache backend: the HTTP cache lives in a BEAT server
++// (protocol v2 over TCP) instead of a per-process SQLite file, so a fleet
++// of browser processes shares one warm cache. Opt-in via
++// --http-cache-beat=host:port[/namespace]; the SQLite backend stays the
++// default and is untouched. RFC 9111 storability/freshness decisions are
++// made by Cache.zig before this backend is called, exactly as for SQLite;
++// this file only stores and returns entries, mirroring SqliteCache's
++// get/put/renew/evict semantics (one variant per URL, Vary digest check,
++// expired-with-validators => revalidate).
++//
++// Failure contract: BEAT being down, slow, or corrupt is a cache miss,
++// never a page failure. Every operation swallows transport errors, drops
++// the connection, and opens a 1s circuit breaker so a dead server does
++// not tax every request.
++//
++// Layout (namespace defaults to "lp"):
++//   <ns>:lp1:<sha256(url)>:m      entry metadata (commit point, written last)
++//   <ns>:lp1:<sha256(url)>:b<i>   body chunks
++//   <ns>:lp1:<sha256(url)>:s      V8 script cache (body-hash checked)
++// BEAT v2 caps values at 1 MiB, so bodies chunk. Chunks are 48 KiB, not
++// the 768 KiB the cap allows: measured against the BEAT server, GET
++// replies above ~64 KiB hit a ~40ms delayed-ACK latency cliff while
++// 48 KiB replies return in ~0.1ms. Revisit if the server coalesces
++// writes / sets TCP_NODELAY. Every key carries a TTL so orphaned chunks
++// from a crashed writer expire on their own; readers verify body length
++// and SHA-256 and treat any missing/torn chunk as a miss.
++
++const std = @import("std");
++const lp = @import("lightpanda");
++
++const sys_net = @import("../../sys/net.zig");
++const Http = @import("../http.zig");
++const Cache = @import("Cache.zig");
++
++const log = lp.log;
++const posix = std.posix;
++const Sha256 = std.crypto.hash.sha2.Sha256;
++const CacheGetRequest = Cache.CacheGetRequest;
++const RenewResponse = Cache.RenewResponse;
++const CachePutRequest = Cache.CachePutRequest;
++const CacheGetResult = Cache.CacheGetResult;
++const CachedResponse = Cache.CachedResponse;
++
++pub const BeatCache = @This();
++
++const chunk_size = 48 * 1024;
++const max_script_cache = 900 * 1024;
++// BEAT v2 TTL is milliseconds, capped at 2^31-1 (~24.8 days); immutable
++// assets (max-age=31536000) must cap storage TTL and revalidate after.
++const max_ttl_ms: i64 = 20 * 86400 * 1000;
++const io_timeout_ms = 250;
++const breaker_ms = 1000;
++
++allocator: std.mem.Allocator,
++address: sys_net.IpAddress,
++namespace: []u8,
++privatecache: bool,
++conns: [pool_size]Conn = @splat(.{}),
++next_conn: std.atomic.Value(u32) = .init(0),
++
++// A small connection pool: subresources load in parallel, and a single
++// connection behind one mutex would serialize every cache lookup in the
++// process (SQLite's pool does not have this problem). Each operation
++// holds one connection for its whole chunk sequence.
++const pool_size = 4;
++const Conn = struct {
++    mutex: std.Io.Mutex = .init,
++    sock: ?posix.socket_t = null,
++    breaker_until_ms: u64 = 0,
++};
++
++fn acquire(self: *BeatCache) *Conn {
++    const i = self.next_conn.fetchAdd(1, .monotonic) % pool_size;
++    const conn = &self.conns[i];
++    conn.mutex.lockUncancelable(lp.io);
++    return conn;
++}
++
++/// `spec` is host:port or host:port/namespace. Host must be an IP literal
++/// in this prototype (no DNS). Connecting is lazy: a BEAT server that is
++/// down at startup must not stop the browser from starting.
++pub fn init(allocator: std.mem.Allocator, spec: []const u8, privatecache: bool) !BeatCache {
++    const slash = std.mem.findScalar(u8, spec, '/');
++    const host_port = if (slash) |i| spec[0..i] else spec;
++    const namespace = if (slash) |i| spec[i + 1 ..] else "lp";
++    if (namespace.len == 0 or namespace.len > 64) return error.InvalidBeatNamespace;
++
++    const colon = std.mem.findScalarLast(u8, host_port, ':') orelse
++        return error.InvalidBeatAddress;
++    const port = std.fmt.parseInt(u16, host_port[colon + 1 ..], 10) catch
++        return error.InvalidBeatAddress;
++    const address = sys_net.IpAddress.parse(host_port[0..colon], port) catch
++        return error.InvalidBeatAddress;
++
++    return .{
++        .allocator = allocator,
++        .address = address,
++        .namespace = try allocator.dupe(u8, namespace),
++        .privatecache = privatecache,
++    };
++}
++
++pub fn deinit(self: *BeatCache) void {
++    for (&self.conns) |*conn| {
++        conn.mutex.lockUncancelable(lp.io);
++        dropConn(conn);
++        conn.mutex.unlock(lp.io);
++    }
++    self.allocator.free(self.namespace);
++}
++
++/// TTL expiry is the maintenance story; there is no entry-count limit
++/// (BEAT has no size-bounded eviction yet -- a known gap for a fleet
++/// cache, where TTL-only can grow unbounded inside the TTL window).
++pub fn maintenance(self: *BeatCache, now: u64) void {
++    _ = self;
++    _ = now;
++}
++
++pub fn clear(self: *BeatCache) !void {
++    // No namespace scan in the prototype: entries expire by TTL. A real
++    // implementation would SCAN <ns>:lp1:* and DEL, or rotate namespace.
++    _ = self;
++    log.warn(.cache, "beat clear is a no-op", .{});
++}
++
++pub fn evict(self: *BeatCache, url: []const u8) void {
++    const conn = self.acquire();
++    defer conn.mutex.unlock(lp.io);
++    var key_buf: [160]u8 = undefined;
++    const key = self.metaKey(&key_buf, url);
++    _ = self.callLocked(conn, .del, key, "") catch return;
++}
++
++pub fn get(self: *BeatCache, arena: std.mem.Allocator, body_allocator: std.mem.Allocator, req: CacheGetRequest) !CacheGetResult {
++    const conn = self.acquire();
++    defer conn.mutex.unlock(lp.io);
++    return self.getLocked(conn, arena, body_allocator, req) catch |err| {
++        log.debug(.cache, "beat get failed as miss", .{ .url = req.url, .err = err });
++        return .miss;
++    };
++}
++
++fn getLocked(self: *BeatCache, conn: *Conn, arena: std.mem.Allocator, body_allocator: std.mem.Allocator, req: CacheGetRequest) !CacheGetResult {
++    var key_buf: [160]u8 = undefined;
++    const key = self.metaKey(&key_buf, req.url);
++    const raw = (try self.callLocked(conn, .get, key, "")) orelse return .miss;
++    defer self.allocator.free(raw);
++    const meta = Meta.decode(arena, raw) catch return .miss;
++
++    if (meta.private and !self.privatecache) return .miss;
++
++    const expired = meta.must_revalidate or blk: {
++        const age = (req.timestamp -| meta.stored_at) +| meta.age_at_store;
++        break :blk age >= meta.max_age;
++    };
++    const has_validators = meta.etag != null or meta.last_modified != null;
++    if (expired and !has_validators) return .stale;
++
++    if (!std.mem.eql(u8, &meta.vary_digest, &varyDigest(meta.headers, req.request_headers))) {
++        return .miss;
++    }
++
++    // Body last: nothing after it can fail and leak it.
++    const body = try body_allocator.alloc(u8, meta.body_len);
++    errdefer body_allocator.free(body);
++    var off: usize = 0;
++    var i: u32 = 0;
++    while (i < meta.chunk_count) : (i += 1) {
++        var chunk_key_buf: [176]u8 = undefined;
++        const chunk_key = self.chunkKey(&chunk_key_buf, req.url, i);
++        const chunk = (try self.callLocked(conn, .get, chunk_key, "")) orelse {
++            body_allocator.free(body);
++            return .miss;
++        };
++        defer self.allocator.free(chunk);
++        if (off + chunk.len > body.len) {
++            body_allocator.free(body);
++            return .miss;
++        }
++        @memcpy(body[off..][0..chunk.len], chunk);
++        off += chunk.len;
++    }
++    if (off != body.len) {
++        body_allocator.free(body);
++        return .miss;
++    }
++    var digest: [Sha256.digest_length]u8 = undefined;
++    Sha256.hash(body, &digest, .{});
++    if (!std.mem.eql(u8, &digest, &meta.body_sha256)) {
++        body_allocator.free(body);
++        return .miss;
++    }
++
++    const script = self.getScriptCacheLocked(conn, arena, req.url, &digest);
++
++    return if (expired)
++        .{ .revalidate = .{
++            .status = meta.status,
++            .headers = meta.headers,
++            .content_type = meta.content_type,
++            .etag = meta.etag,
++            .last_modified = meta.last_modified,
++            .script_cache = if (script) |s| s.bytes else null,
++            .script_cache_muted = if (script) |s| s.muted else false,
++            .data = .{ .buffer = body },
++        } }
++    else
++        .{ .hit = .{
++            .status = meta.status,
++            .headers = meta.headers,
++            .content_type = meta.content_type,
++            .etag = meta.etag,
++            .last_modified = meta.last_modified,
++            .script_cache = if (script) |s| s.bytes else null,
++            .script_cache_muted = if (script) |s| s.muted else false,
++            .data = .{ .buffer = body },
++        } };
++}
++
++pub fn put(self: *BeatCache, req: CachePutRequest, body: []const u8) !void {
++    // A shared cache must not replay one process's private entry to
++    // another. Private entries are simply not stored in BEAT (the fleet
++    // loses that hit; correctness wins). Per-tenant namespaces are the
++    // way to share a BEAT server safely, not private entries.
++    if (req.private) return;
++
++    const conn = self.acquire();
++    defer conn.mutex.unlock(lp.io);
++    self.putLocked(conn, req, body) catch |err| {
++        log.debug(.cache, "beat put failed", .{ .url = req.url, .err = err });
++    };
++}
++
++fn putLocked(self: *BeatCache, conn: *Conn, req: CachePutRequest, body: []const u8) !void {
++    const ttl_ms = storageTtlMs(req.cache_control.max_age);
++    const chunk_count: u32 = @intCast((body.len + chunk_size - 1) / chunk_size);
++
++    var digest: [Sha256.digest_length]u8 = undefined;
++    Sha256.hash(body, &digest, .{});
++
++    // Chunks first, metadata last: the metadata write is the commit
++    // point, so a reader never sees a partial body.
++    var i: u32 = 0;
++    while (i < chunk_count) : (i += 1) {
++        const start = i * chunk_size;
++        const chunk = body[start..@min(body.len, start + chunk_size)];
++        var key_buf: [176]u8 = undefined;
++        const key = self.chunkKey(&key_buf, req.url, i);
++        try self.setexLocked(conn, key, ttl_ms, chunk);
++    }
++
++    const meta: Meta = .{
++        .status = req.status,
++        .stored_at = req.stored_at,
++        .age_at_store = req.age_at_store,
++        .max_age = req.cache_control.max_age,
++        .must_revalidate = req.cache_control.must_revalidate,
++        .private = false,
++        .content_type = req.content_type,
++        .etag = req.etag,
++        .last_modified = req.last_modified,
++        .vary_digest = varyDigest(req.headers, req.request_headers),
++        .headers = req.headers,
++        .body_len = body.len,
++        .chunk_count = chunk_count,
++        .body_sha256 = digest,
++    };
++    const encoded = try meta.encode(self.allocator);
++    defer self.allocator.free(encoded);
++    var key_buf: [160]u8 = undefined;
++    try self.setexLocked(conn, self.metaKey(&key_buf, req.url), ttl_ms, encoded);
++}
++
++pub fn putScriptCache(self: *BeatCache, url: []const u8, body: []const u8, bytes: []const u8, muted: bool) !void {
++    if (bytes.len > max_script_cache) return;
++    const conn = self.acquire();
++    defer conn.mutex.unlock(lp.io);
++
++    var digest: [Sha256.digest_length]u8 = undefined;
++    Sha256.hash(body, &digest, .{});
++    const value = try self.allocator.alloc(u8, Sha256.digest_length + 1 + bytes.len);
++    defer self.allocator.free(value);
++    @memcpy(value[0..Sha256.digest_length], &digest);
++    value[Sha256.digest_length] = @intFromBool(muted);
++    @memcpy(value[Sha256.digest_length + 1 ..], bytes);
++
++    var key_buf: [160]u8 = undefined;
++    // Match SqliteCache: the script cache is only valid for this body,
++    // enforced by the stored body hash checked on read.
++    self.setexLocked(conn, self.scriptKey(&key_buf, url), max_ttl_ms, value) catch |err| {
++        log.debug(.cache, "beat putScriptCache failed", .{ .url = url, .err = err });
++    };
++}
++
++const ScriptCache = struct { bytes: []const u8, muted: bool };
++
++fn getScriptCacheLocked(self: *BeatCache, conn: *Conn, arena: std.mem.Allocator, url: []const u8, body_digest: *const [Sha256.digest_length]u8) ?ScriptCache {
++    var key_buf: [160]u8 = undefined;
++    const raw = (self.callLocked(conn, .get, self.scriptKey(&key_buf, url), "") catch return null) orelse return null;
++    defer self.allocator.free(raw);
++    if (raw.len < Sha256.digest_length + 1) return null;
++    if (!std.mem.eql(u8, raw[0..Sha256.digest_length], body_digest)) return null;
++    return .{
++        .bytes = arena.dupe(u8, raw[Sha256.digest_length + 1 ..]) catch return null,
++        .muted = raw[Sha256.digest_length] != 0,
++    };
++}
++
++pub fn renew(self: *BeatCache, arena: std.mem.Allocator, req: RenewResponse) !void {
++    const conn = self.acquire();
++    defer conn.mutex.unlock(lp.io);
++    self.renewLocked(conn, arena, req) catch |err| {
++        log.debug(.cache, "beat renew failed", .{ .url = req.url, .err = err });
++    };
++}
++
++fn renewLocked(self: *BeatCache, conn: *Conn, arena: std.mem.Allocator, req: RenewResponse) !void {
++    var key_buf: [160]u8 = undefined;
++    const key = self.metaKey(&key_buf, req.url);
++    const raw = (try self.callLocked(conn, .get, key, "")) orelse return;
++    defer self.allocator.free(raw);
++    var meta = Meta.decode(arena, raw) catch return;
++
++    // The 304's headers replace stored ones with the same name, except
++    // content-length, which describes the 304 itself. (Same merge as
++    // SqliteCache.renew.)
++    var headers: std.ArrayList(Http.Header) = .empty;
++    for (meta.headers) |stored| {
++        const replaced = for (req.headers) |h| {
++            if (std.mem.eql(u8, h.name, stored.name) and
++                !std.mem.eql(u8, h.name, "content-length")) break true;
++        } else false;
++        if (!replaced) try headers.append(arena, stored);
++    }
++    for (req.headers) |h| {
++        if (!std.mem.eql(u8, h.name, "content-length")) {
++            try headers.append(arena, h);
++        }
++    }
++    meta.headers = headers.items;
++    meta.vary_digest = varyDigest(meta.headers, req.request_headers);
++
++    const directive = req.directive();
++    meta.stored_at = directive.timestamp;
++    meta.age_at_store = directive.age_at_store;
++    if (directive.max_age) |v| meta.max_age = v;
++    if (directive.must_revalidate) |v| meta.must_revalidate = v;
++    if (directive.content_type) |v| meta.content_type = v;
++    if (directive.etag) |v| meta.etag = v;
++    if (directive.last_modified) |v| meta.last_modified = v;
++
++    const ttl_ms = storageTtlMs(meta.max_age);
++    const encoded = try meta.encode(self.allocator);
++    defer self.allocator.free(encoded);
++    try self.setexLocked(conn, key, ttl_ms, encoded);
++    // Keep the chunks alive as long as the renewed metadata.
++    var i: u32 = 0;
++    while (i < meta.chunk_count) : (i += 1) {
++        var chunk_key_buf: [176]u8 = undefined;
++        var args: [8]u8 = undefined;
++        std.mem.writeInt(i64, &args, ttl_ms, .little);
++        _ = self.callLocked(conn, .expire, self.chunkKey(&chunk_key_buf, req.url, i), &args) catch {};
++    }
++}
++
++/// Freshness plus a day of stale-validator retention (so no-cache /
++/// must-revalidate entries can still revalidate), clamped to BEAT's TTL
++/// range. Passing seconds where BEAT expects milliseconds silently
++/// expires everything in ~1s -- this conversion is the whole point.
++fn storageTtlMs(max_age_s: u64) i64 {
++    const seconds = @min(max_age_s +| 86400, 20 * 86400);
++    return @max(@as(i64, @intCast(seconds)) * 1000, 60_000);
++}
++
++fn metaKey(self: *BeatCache, buf: []u8, url: []const u8) []const u8 {
++    return self.entryKey(buf, url, ":m");
++}
++
++fn scriptKey(self: *BeatCache, buf: []u8, url: []const u8) []const u8 {
++    return self.entryKey(buf, url, ":s");
++}
++
++fn chunkKey(self: *BeatCache, buf: []u8, url: []const u8, i: u32) []const u8 {
++    var suffix_buf: [16]u8 = undefined;
++    const suffix = std.fmt.bufPrint(&suffix_buf, ":b{d}", .{i}) catch unreachable;
++    return self.entryKey(buf, url, suffix);
++}
++
++fn entryKey(self: *BeatCache, buf: []u8, url: []const u8, suffix: []const u8) []const u8 {
++    var digest: [Sha256.digest_length]u8 = undefined;
++    Sha256.hash(url, &digest, .{});
++    const hex = std.fmt.bytesToHex(digest, .lower);
++    return std.fmt.bufPrint(buf, "{s}:lp1:{s}{s}", .{ self.namespace, hex, suffix }) catch unreachable;
++}
++
++// Same digest SqliteCache computes: request values for the names the
++// response's Vary lists, absent header counts as empty.
++fn varyDigest(headers: []const Http.Header, request_headers: []const Http.Header) [Sha256.digest_length]u8 {
++    var sha: Sha256 = .init(.{});
++    for (headers) |h| {
++        if (!std.mem.eql(u8, h.name, "vary")) continue;
++        var it = std.mem.splitScalar(u8, h.value, ',');
++        while (it.next()) |part| {
++            const name = std.mem.trim(u8, part, &std.ascii.whitespace);
++            for (request_headers) |rh| {
++                if (std.ascii.eqlIgnoreCase(rh.name, name)) {
++                    sha.update(rh.value);
++                    break;
++                }
++            }
++            sha.update("\n");
++        }
++    }
++    return sha.finalResult();
++}
++
++// -- entry metadata ------------------------------------------------------
++
++const Meta = struct {
++    status: u16,
++    stored_at: u64,
++    age_at_store: u64,
++    max_age: u64,
++    must_revalidate: bool,
++    private: bool,
++    content_type: []const u8,
++    etag: ?[]const u8,
++    last_modified: ?[]const u8,
++    vary_digest: [Sha256.digest_length]u8,
++    headers: []const Http.Header,
++    body_len: usize,
++    chunk_count: u32,
++    body_sha256: [Sha256.digest_length]u8,
++
++    fn encode(self: Meta, allocator: std.mem.Allocator) ![]u8 {
++        var out: std.Io.Writer.Allocating = .init(allocator);
++        errdefer out.deinit();
++        const w = &out.writer;
++        try w.writeByte(1); // version
++        try w.writeInt(u16, self.status, .little);
++        try w.writeInt(u64, self.stored_at, .little);
++        try w.writeInt(u64, self.age_at_store, .little);
++        try w.writeInt(u64, self.max_age, .little);
++        try w.writeByte(@intFromBool(self.must_revalidate));
++        try w.writeByte(@intFromBool(self.private));
++        try writeStr(w, self.content_type);
++        try writeOptStr(w, self.etag);
++        try writeOptStr(w, self.last_modified);
++        try w.writeAll(&self.vary_digest);
++        try w.writeInt(u16, @intCast(self.headers.len), .little);
++        for (self.headers) |h| {
++            try writeStr(w, h.name);
++            try writeStr(w, h.value);
++        }
++        try w.writeInt(u64, self.body_len, .little);
++        try w.writeInt(u32, self.chunk_count, .little);
++        try w.writeAll(&self.body_sha256);
++        return out.toOwnedSlice();
++    }
++
++    fn decode(arena: std.mem.Allocator, raw: []const u8) !Meta {
++        var r: Reader = .{ .buf = raw };
++        if (try r.byte() != 1) return error.CorruptEntry;
++        var meta: Meta = undefined;
++        meta.status = try r.int(u16);
++        meta.stored_at = try r.int(u64);
++        meta.age_at_store = try r.int(u64);
++        meta.max_age = try r.int(u64);
++        meta.must_revalidate = try r.byte() != 0;
++        meta.private = try r.byte() != 0;
++        meta.content_type = try arena.dupe(u8, try r.str());
++        meta.etag = if (try r.optStr()) |v| try arena.dupe(u8, v) else null;
++        meta.last_modified = if (try r.optStr()) |v| try arena.dupe(u8, v) else null;
++        @memcpy(&meta.vary_digest, try r.bytes(Sha256.digest_length));
++        const count = try r.int(u16);
++        const headers = try arena.alloc(Http.Header, count);
++        for (headers) |*h| {
++            h.name = try arena.dupe(u8, try r.str());
++            h.value = try arena.dupe(u8, try r.str());
++        }
++        meta.headers = headers;
++        meta.body_len = @intCast(try r.int(u64));
++        meta.chunk_count = try r.int(u32);
++        @memcpy(&meta.body_sha256, try r.bytes(Sha256.digest_length));
++        if (meta.chunk_count != (meta.body_len + chunk_size - 1) / chunk_size) {
++            return error.CorruptEntry;
++        }
++        return meta;
++    }
++
++    fn writeStr(w: *std.Io.Writer, s: []const u8) !void {
++        try w.writeInt(u32, @intCast(s.len), .little);
++        try w.writeAll(s);
++    }
++
++    fn writeOptStr(w: *std.Io.Writer, s: ?[]const u8) !void {
++        if (s) |v| {
++            try writeStr(w, v);
++        } else {
++            try w.writeInt(u32, 0xFFFF_FFFF, .little);
++        }
++    }
++
++    const Reader = struct {
++        buf: []const u8,
++        pos: usize = 0,
++
++        fn bytes(self: *Reader, n: usize) ![]const u8 {
++            if (self.pos + n > self.buf.len) return error.CorruptEntry;
++            defer self.pos += n;
++            return self.buf[self.pos..][0..n];
++        }
++
++        fn byte(self: *Reader) !u8 {
++            return (try self.bytes(1))[0];
++        }
++
++        fn int(self: *Reader, comptime T: type) !T {
++            return std.mem.readInt(T, (try self.bytes(@sizeOf(T)))[0..@sizeOf(T)], .little);
++        }
++
++        fn str(self: *Reader) ![]const u8 {
++            return self.bytes(try self.int(u32));
++        }
++
++        fn optStr(self: *Reader) !?[]const u8 {
++            const len = try self.int(u32);
++            if (len == 0xFFFF_FFFF) return null;
++            return try self.bytes(len);
++        }
++    };
++};
++
++// -- BEAT protocol v2 client (GET/SETEX/DEL/EXPIRE only) -----------------
++//
++// Frame: 8-byte little-endian header (opcode, flags, key_len u16,
++// body_len u32), then key, then args. Replies use the same header with a
++// type byte instead of opcode: 0=OK, 1=VALUE, 2=INT, 3=BOOL, 4=NULL,
++// 7=ERROR. HELLO negotiation is mandatory before any other op.
++
++const Op = enum(u8) { hello = 0x00, get = 0x02, del = 0x04, expire = 0x0E, setex = 0x10 };
++
++fn setexLocked(self: *BeatCache, conn: *Conn, key: []const u8, ttl_ms: i64, value: []const u8) !void {
++    var ttl: [8]u8 = undefined;
++    std.mem.writeInt(i64, &ttl, ttl_ms, .little);
++    // Args are ttl + value; send as one frame via two writes.
++    const sock = try self.ensureConnLocked(conn);
++    try self.writeFrameHeaderLocked(conn, sock, .setex, key, 8 + value.len);
++    sys_net.writeAll(sock, &ttl) catch |err| return self.failLocked(conn, err);
++    sys_net.writeAll(sock, value) catch |err| return self.failLocked(conn, err);
++    const reply = try self.readReplyLocked(conn, sock);
++    defer if (reply.body) |b| self.allocator.free(b);
++    if (reply.typ != 0) return self.failLocked(conn, error.BeatProtocol);
++}
++
++/// Returns the VALUE body (owned by caller), or null for NULL/OK/INT/BOOL.
++fn callLocked(self: *BeatCache, conn: *Conn, op: Op, key: []const u8, args: []const u8) !?[]u8 {
++    const sock = try self.ensureConnLocked(conn);
++    try self.writeFrameHeaderLocked(conn, sock, op, key, args.len);
++    if (args.len > 0) {
++        sys_net.writeAll(sock, args) catch |err| return self.failLocked(conn, err);
++    }
++    const reply = try self.readReplyLocked(conn, sock);
++    return switch (reply.typ) {
++        1 => reply.body,
++        0, 2, 3, 4 => blk: {
++            if (reply.body) |b| self.allocator.free(b);
++            break :blk null;
++        },
++        else => {
++            if (reply.body) |b| self.allocator.free(b);
++            return self.failLocked(conn, error.BeatProtocol);
++        },
++    };
++}
++
++fn writeFrameHeaderLocked(self: *BeatCache, conn: *Conn, sock: posix.socket_t, op: Op, key: []const u8, args_len: usize) !void {
++    var header: [8]u8 = undefined;
++    header[0] = @backingInt(op);
++    header[1] = 0; // flags: no QUIET, no id, no ext
++    std.mem.writeInt(u16, header[2..4], @intCast(key.len), .little);
++    std.mem.writeInt(u32, header[4..8], @intCast(key.len + args_len), .little);
++    sys_net.writeAll(sock, &header) catch |err| return self.failLocked(conn, err);
++    sys_net.writeAll(sock, key) catch |err| return self.failLocked(conn, err);
++}
++
++const Reply = struct { typ: u8, body: ?[]u8 };
++
++fn readReplyLocked(self: *BeatCache, conn: *Conn, sock: posix.socket_t) !Reply {
++    var header: [8]u8 = undefined;
++    readExact(sock, &header) catch |err| return self.failLocked(conn, err);
++    const typ = header[0];
++    const flags = header[1];
++    const body_len = std.mem.readInt(u32, header[4..8], .little);
++    if (body_len > 16 * 1024 * 1024) return self.failLocked(conn, error.BeatProtocol);
++    // We never send ids, so replies carry none; a PUSH (type 8) would
++    // mean someone subscribed on our connection. HAS_EXT (0x10) is
++    // normal: write replies carry a small extension block (durability /
++    // epoch info) ahead of the body, which we strip and ignore.
++    if (flags & ~@as(u8, 0x10) != 0 or typ == 7 or typ == 8) {
++        // Drain best-effort is pointless: the stream is desynced for us.
++        return self.failLocked(conn, error.BeatProtocol);
++    }
++    if (body_len == 0) return .{ .typ = typ, .body = null };
++    const raw = try self.allocator.alloc(u8, body_len);
++    errdefer self.allocator.free(raw);
++    readExact(sock, raw) catch |err| return self.failLocked(conn, err);
++    if (flags & 0x10 == 0) return .{ .typ = typ, .body = raw };
++    if (raw.len < 2) return self.failLocked(conn, error.BeatProtocol);
++    const ext_len = std.mem.readInt(u16, raw[0..2], .little);
++    if (ext_len < 2 or ext_len > raw.len) return self.failLocked(conn, error.BeatProtocol);
++    if (ext_len == raw.len) {
++        self.allocator.free(raw);
++        return .{ .typ = typ, .body = null };
++    }
++    const body = try self.allocator.dupe(u8, raw[ext_len..]);
++    self.allocator.free(raw);
++    return .{ .typ = typ, .body = body };
++}
++
++fn readExact(sock: posix.socket_t, buf: []u8) !void {
++    var pos: usize = 0;
++    while (pos < buf.len) {
++        const n = try posix.read(sock, buf[pos..]);
++        if (n == 0) return error.ConnectionClosed;
++        pos += n;
++    }
++}
++
++fn ensureConnLocked(self: *BeatCache, conn: *Conn) !posix.socket_t {
++    if (conn.sock) |sock| return sock;
++    if (lp.datetime.milliTimestamp(.boot) < conn.breaker_until_ms) {
++        return error.BeatCircuitOpen;
++    }
++    const sock = sys_net.connect(&self.address) catch |err| return self.failLocked(conn, err);
++    conn.sock = sock;
++    errdefer dropConn(conn);
++
++    if (@hasDecl(posix.TCP, "NODELAY")) {
++        posix.setsockopt(sock, posix.IPPROTO.TCP, posix.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {};
++    }
++    const timeout = std.mem.toBytes(posix.timeval{
++        .sec = io_timeout_ms / 1000,
++        .usec = (io_timeout_ms % 1000) * 1000,
++    });
++    posix.setsockopt(sock, posix.SOL.SOCKET, posix.SO.RCVTIMEO, &timeout) catch {};
++    posix.setsockopt(sock, posix.SOL.SOCKET, posix.SO.SNDTIMEO, &timeout) catch {};
++
++    // HELLO: fixed 40-byte body (proto min/max, features, limits, client
++    // id) plus SDK name/version TLVs. Features: none required -- GET,
++    // SETEX, DEL, EXPIRE need no negotiated feature.
++    var hello: [40]u8 = @splat(0);
++    std.mem.writeInt(u16, hello[0..2], 2, .little); // proto min
++    std.mem.writeInt(u16, hello[2..4], 2, .little); // proto max
++    std.mem.writeInt(u32, hello[4..8], 0x3FF, .little); // features supported
++    std.mem.writeInt(u32, hello[8..12], 0, .little); // features required
++    std.mem.writeInt(u32, hello[12..16], 16 * 1024 * 1024, .little); // max frame recv
++    std.mem.writeInt(u32, hello[16..20], 1024 * 1024, .little); // max value recv
++    std.mem.writeInt(u32, hello[20..24], 256 * 1024, .little); // max push recv
++    const tlvs = "\x02\x0f\x00lightpanda-beat\x03\x05\x00" ++ "0.1.0";
++    try self.writeFrameHeaderLocked(conn, sock, .hello, "", hello.len + tlvs.len);
++    sys_net.writeAll(sock, &hello) catch |err| return self.failLocked(conn, err);
++    sys_net.writeAll(sock, tlvs) catch |err| return self.failLocked(conn, err);
++    const reply = try self.readReplyLocked(conn, sock);
++    defer if (reply.body) |b| self.allocator.free(b);
++    if (reply.typ != 0 or reply.body == null or reply.body.?.len < 50 or
++        std.mem.readInt(u16, reply.body.?[0..2], .little) != 2)
++    {
++        return self.failLocked(conn, error.BeatProtocol);
++    }
++    log.info(.cache, "beat cache connected", .{ .namespace = self.namespace });
++    return sock;
++}
++
++fn failLocked(self: *BeatCache, conn: *Conn, err: anyerror) anyerror {
++    _ = self;
++    dropConn(conn);
++    conn.breaker_until_ms = lp.datetime.milliTimestamp(.boot) + breaker_ms;
++    return err;
++}
++
++fn dropConn(conn: *Conn) void {
++    if (conn.sock) |sock| {
++        sys_net.close(sock);
++        conn.sock = null;
++    }
++}
++
++const testing = @import("../../testing.zig");
++
++test "BeatCache: meta encode/decode roundtrip" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++
++    const headers = [_]Http.Header{
++        .{ .name = "cache-control", .value = "max-age=3600" },
++        .{ .name = "vary", .value = "accept-encoding" },
++    };
++    const meta: Meta = .{
++        .status = 200,
++        .stored_at = 1000,
++        .age_at_store = 5,
++        .max_age = 3600,
++        .must_revalidate = false,
++        .private = false,
++        .content_type = "text/javascript",
++        .etag = "\"v1\"",
++        .last_modified = null,
++        .vary_digest = varyDigest(&headers, &.{
++            .{ .name = "Accept-Encoding", .value = "gzip" },
++        }),
++        .headers = &headers,
++        .body_len = chunk_size + 1,
++        .chunk_count = 2,
++        .body_sha256 = @splat(7),
++    };
++    const encoded = try meta.encode(testing.allocator);
++    defer testing.allocator.free(encoded);
++
++    const decoded = try Meta.decode(arena.allocator(), encoded);
++    try testing.expectEqual(200, decoded.status);
++    try testing.expectEqual(3600, decoded.max_age);
++    try testing.expectEqual("text/javascript", decoded.content_type);
++    try testing.expectEqual("\"v1\"", decoded.etag.?);
++    try testing.expectEqual(null, decoded.last_modified);
++    try testing.expectEqual(2, decoded.headers.len);
++    try testing.expectEqual("accept-encoding", decoded.headers[1].value);
++    try testing.expectEqual(chunk_size + 1, decoded.body_len);
++    try testing.expectEqual(2, decoded.chunk_count);
++    try testing.expectEqualSlices(u8, &meta.vary_digest, &decoded.vary_digest);
++
++    // A torn/corrupt entry is a miss, never a crash.
++    try testing.expectError(error.CorruptEntry, Meta.decode(arena.allocator(), encoded[0..10]));
++}
++
++test "BeatCache: storage TTL is milliseconds and capped" {
++    // no-cache (max_age 0) still retains validators for a day.
++    try testing.expectEqual(86400 * 1000, storageTtlMs(0));
++    try testing.expectEqual((3600 + 86400) * 1000, storageTtlMs(3600));
++    // immutable max-age=31536000 caps at 20 days, inside BEAT's
++    // 2^31-1 ms TTL limit.
++    try testing.expectEqual(max_ttl_ms, storageTtlMs(31536000));
++    try testing.expect(storageTtlMs(31536000) < 2147483647);
++}
++
++test "BeatCache: address parsing" {
++    var cache = try BeatCache.init(testing.allocator, "127.0.0.1:5655/tenant-a", false);
++    defer cache.deinit();
++    try testing.expectEqual("tenant-a", cache.namespace);
++
++    var defaulted = try BeatCache.init(testing.allocator, "127.0.0.1:5655", false);
++    defer defaulted.deinit();
++    try testing.expectEqual("lp", defaulted.namespace);
++
++    try testing.expectError(error.InvalidBeatAddress, BeatCache.init(testing.allocator, "localhost:5655", false));
++    try testing.expectError(error.InvalidBeatAddress, BeatCache.init(testing.allocator, "127.0.0.1", false));
++}
+diff --git a/src/network/cache/Cache.zig b/src/network/cache/Cache.zig
+index 25914ed..675d2b3 100644
+--- a/src/network/cache/Cache.zig
++++ b/src/network/cache/Cache.zig
+@@ -22,6 +22,7 @@ const lp = @import("lightpanda");
+ const Http = @import("../http.zig");
+ 
+ const SqliteCache = @import("SqliteCache.zig");
++const BeatCache = @import("BeatCache.zig");
+ 
+ pub var noop: Cache = .{ .kind = .noop };
+ 
+@@ -34,12 +35,32 @@ pub const Cache = @This();
+ kind: union(enum) {
+     noop: void,
+     sqlite: SqliteCache,
++    beat: BeatCache,
+ },
+ /// Act as a private cache (RFC 9111): store Set-Cookie responses (with it
+ /// stripped) and responses marked private or sent with Authorization.
+ private_cache: bool = false,
+ 
+ pub fn init(allocator: std.mem.Allocator, config: *const lp.Config) !Cache {
++    if (config.httpCacheBeat()) |beat_address| {
++        const beat = BeatCache.init(
++            allocator,
++            beat_address,
++            config.experimentalFeatures().privatecache,
++        ) catch |err| {
++            log.err(.cache, "failed to init", .{
++                .kind = "BeatCache",
++                .address = beat_address,
++                .err = err,
++            });
++            return err;
++        };
++        return .{
++            .kind = .{ .beat = beat },
++            .private_cache = config.experimentalFeatures().privatecache,
++        };
++    }
++
+     const cache_path = config.httpCacheDir() orelse {
+         return .{ .kind = .noop };
+     };
+diff --git a/src/sys/net.zig b/src/sys/net.zig
+index 1e11e5b..b59209f 100644
+--- a/src/sys/net.zig
++++ b/src/sys/net.zig
+@@ -332,6 +332,12 @@ fn errnoError(e: posix.E) anyerror {
+         .NOTSOCK => error.NotASocket,
+         .NOTCONN => error.SocketNotConnected,
+         .CONNABORTED => error.ConnectionAborted,
++        // Expected outcomes for a client connect(), not bugs: routing
++        // them through unexpectedErrno dumps a stack trace per refusal.
++        .CONNREFUSED => error.ConnectionRefused,
++        .TIMEDOUT => error.ConnectionTimedOut,
++        .HOSTUNREACH => error.HostUnreachable,
++        .NETUNREACH => error.NetworkUnreachable,
+         .INTR => error.Interrupted,
+         else => posix.unexpectedErrno(e),
+     };

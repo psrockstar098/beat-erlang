@@ -1,0 +1,12 @@
+upstream_repo: https://github.com/lightpanda-io/browser.git
+base_commit: 8e661c539a09da62982b753a7c84fbee6d690ff5
+base_commit_subject: Merge pull request #4977 from navidemad/codex/advent-dialog-focusing
+browser_version: 1.1.0-dev.1+8e661c5
+patch: beatcache.patch EXTRACTED 2026-12-14 (879 lines, 5 files, reverse-apply check OK); own CI run still pending
+patch_files_expected:
+  M src/Config.zig (+11)
+  M src/help.zon (+6)
+  M src/network/cache/Cache.zig (+21)
+  M src/sys/net.zig (+6)
+  A src/network/cache/BeatCache.zig (765 lines incl. 3 unit tests; copy also at ../beat-cache/BeatCache.zig)
+diffstat_tracked: 4 files changed, 44 insertions(+), 0 deletions

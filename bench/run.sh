@@ -91,9 +91,22 @@ if [[ -d "$ROOT/integrations/socketio" ]]; then
     sleep 2
   }
   cd "$ROOT"
-  export RESULTS_DIR="$HERE/results/socketio"; run_lane socketio 900 bash integrations/socketio/ci/run-ci.sh
-  export RESULTS_DIR="$HERE/results/celery"; run_lane celery 900 bash integrations/celery/ci/run-ci.sh
-  export RESULTS_DIR="$HERE/results"; run_lane http-zig 700 bash integrations/http-zig/ci/run-ci.sh
+  if [[ -d "$ROOT/integrations/lightpanda" ]]; then
+    # Lightpanda own CI run first (Dominic approved 2026-12-14): release
+    # build dominates (est. 20-30 min lane), so it runs ALONE in this job;
+    # other lanes skipped this run. Job timeout 45 min, pre-steps ~5 min,
+    # so lane budget 33 min / cap 2040s leaves artifact-upload room.
+    export BEAT_BIN="$ROOT/zig/zig-out/bin/beat-zig"
+    export BUILD_MODE=release LIGHTPANDA_BUDGET_MIN=33
+    export RESULTS_DIR="$HERE/results/lightpanda"
+    run_lane lightpanda 2040 bash integrations/lightpanda/ci/run-ci.sh
+    cp "$HERE/results/lightpanda/lightpanda-summary.md" "$HERE/results/" 2>/dev/null || true
+    cp "$HERE/results/lightpanda/lightpanda-results.json" "$HERE/results/" 2>/dev/null || true
+  else
+    export RESULTS_DIR="$HERE/results/socketio"; run_lane socketio 900 bash integrations/socketio/ci/run-ci.sh
+    export RESULTS_DIR="$HERE/results/celery"; run_lane celery 900 bash integrations/celery/ci/run-ci.sh
+    export RESULTS_DIR="$HERE/results"; run_lane http-zig 700 bash integrations/http-zig/ci/run-ci.sh
+  fi
   cat "$SUM"
   if ls "$HERE/results"/*summary.md >/dev/null 2>&1; then exit 0; fi
   echo "no integration summaries produced; failing" >&2; exit 1
