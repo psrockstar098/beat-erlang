@@ -345,34 +345,14 @@ test("hash verbs exact semantics (v1)", async () => {
   await c.close();
 });
 
-test("HELLO 2: binary + empty + large values, hash binary", async () => {
-  const c = await connect({ ...opts, protocol: 2 });
-  const k = uniq("bin"), h = uniq("hb");
-  const payload = Buffer.from([0, 1, 2, 10, 32, 255, 0, 65]);
-  await c.set(k, payload);
-  assert.deepEqual(await c.get(k), payload);
-  await c.set(k, Buffer.alloc(0));
-  assert.deepEqual(await c.get(k), Buffer.alloc(0));
-  const big = Buffer.alloc(100000, 0x61);
-  await c.set(k, big);
-  assert.deepEqual(await c.get(k), big);
-  assert.equal(await c.hset(h, "f", payload), true);
-  assert.deepEqual(await c.hget(h, "f"), payload);
-  assert.deepEqual(await c.hgetAll(h), { f: payload });
-  assert.equal(await c.hincrBy(h, "n", 7), 7);
-  await c.ping();
-  await c.close();
-});
-
-test("v1 GET of binary value -> server error, conn usable", async () => {
-  const c2 = await connect({ ...opts, protocol: 2 });
-  const k = uniq("binv1");
-  await c2.set(k, Buffer.from([0, 65]));
-  await c2.close();
-  const c = await connect(opts);
-  await assert.rejects(c.get(k), (e) => kind(e) === "server");
-  await c.ping();
-  await c.close();
+test("protocol:2 interim framing fails fast (not served; use beat-js/v2)", async () => {
+  // The real server answers HELLO 2 with a binary v2 HELLO frame;
+  // the interim verb-frame protocol is superseded. Binary values
+  // are covered by the v2 suite (test/v2.test.mjs).
+  await assert.rejects(connect({ ...opts, protocol: 2 }),
+    (e) => kind(e) === "protocol" && /beat-js\/v2/.test(e.message));
+  await assert.rejects(subscribe({ ...opts, protocol: 2 }, "chan"),
+    (e) => kind(e) === "protocol");
 });
 
 test("psubscribe + channels + unsubscribe counts", async () => {

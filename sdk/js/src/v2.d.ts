@@ -112,7 +112,9 @@ export type PipelineResult<T = unknown> =
   | { ok: true; value: T; quiet?: boolean }
   | { ok: false; error: BeatV2Error };
 
-/** Reusable BATCH envelope; one WAL barrier for all sub-ops, not a transaction. */
+/** Reusable BATCH envelope; one WAL barrier for all sub-ops, not a
+ *  transaction. Plans are cached per (client, HELLO) by version:
+ *  mutating ops[i] fields directly bypasses the cache key — don't. */
 export class BatchV2 {
   ops: OpDescriptor[];
   readonly version: number;
@@ -131,7 +133,15 @@ export class BatchV2 {
   delSet(key: string, member: string, opts?: OpOptions): this;
   hasSet(key: string, member: string, opts?: OpOptions): this;
   card(key: string, opts?: OpOptions): this;
-  members(key: string, opts?: OpOptions): this;
+  members(key: string, opts?: OpOptions & { cursor?: bigint | number; count?: number }): this;
+  addSetEx(key: string, ttlMs: number, member: string, opts?: OpOptions): this;
+  hDel(key: string, field: string, opts?: OpOptions): this;
+  hGetAll(key: string, opts?: OpOptions): this;
+  hLen(key: string, opts?: OpOptions): this;
+  hIncrBy(key: string, field: string, delta: number | bigint, opts?: OpOptions): this;
+  scan(prefix?: string, opts?: OpOptions & { cursor?: bigint | number; count?: number }): this;
+  channels(pattern?: string, opts?: OpOptions): this;
+  stats(opts?: OpOptions): this;
   expire(key: string, ttlMs: number, opts?: OpOptions): this;
   ttl(key: string, opts?: OpOptions): this;
   setEx(key: string, ttlMs: number, value: string | Buffer, opts?: OpOptions): this;
@@ -155,7 +165,14 @@ export interface ConnectV2Options {
   featuresRequired?: number; clientId?: Buffer | Uint8Array;
   clientName?: string; authToken?: string | Buffer;
   allowInsecureAuth?: boolean; allowV1Fallback?: boolean;
+  /** AUTH even when the server does not require it. */
+  authAlways?: boolean;
   autoReconnect?: boolean;
+  /** Aborts dial/HELLO/auth; after connect it no longer applies. */
+  signal?: AbortSignal;
+  /** Sink for exceptions thrown by push/gap handlers (they never
+   *  kill the connection). */
+  onPushError?: (err: unknown, msg: PushMessage) => void;
   /** Auto-batch concurrent bursts into one BATCH envelope (default true). */
   autoBatch?: boolean;
   onPush?: (msg: PushMessage) => void;
@@ -206,7 +223,7 @@ export class ClientV2 {
   expire(key: string, ttlMs: number, opts?: OpOptions): Promise<boolean>;
   ttl(key: string, opts?: OpOptions): Promise<number>;
   setEx(key: string, ttlMs: number, value: string | Buffer, opts?: OpOptions): Promise<undefined>;
-  addSetEx(key: string, ttlMs: number, member: string, opts?: OpOptions): Promise<undefined>;
+  addSetEx(key: string, ttlMs: number, member: string, opts?: OpOptions): Promise<number>;
   publish(channel: string, message: string | Buffer, opts?: OpOptions): Promise<number>;
   channels(pattern?: string, opts?: OpOptions): Promise<Array<Buffer | string>>;
   stats(opts?: OpOptions): Promise<Map<string, unknown>>;
@@ -223,6 +240,7 @@ export class ClientV2 {
   mGet(keys: Array<string | Buffer>, opts?: OpOptions):
     Promise<Array<Buffer | string | null>>;
   mSet(pairs: Array<[string | Buffer, string | Buffer]>, opts?: OpOptions): Promise<number>;
+  /** opts: timeoutMs/signal only (per-sub-op durability etc. go on descriptors). */
   pipeline(ops: BatchV2 | OpDescriptor[], opts?: OpOptions):
     Promise<PipelineResult[]>;
   batch(ops: BatchV2 | OpDescriptor[], opts?: OpOptions):
@@ -249,7 +267,33 @@ export class PoolV2 {
   close(): Promise<void>;
   get(key: string, opts?: OpOptions): Promise<Buffer | string | null>;
   set(key: string, value: string | Buffer, opts?: OpOptions): Promise<undefined>;
+  del(key: string, opts?: OpOptions): Promise<number>;
   incr(key: string, opts?: OpOptions): Promise<number | bigint>;
+  publish(channel: string, message: string | Buffer, opts?: OpOptions): Promise<number>;
+  ping(payload?: string | Buffer, opts?: OpOptions): Promise<Buffer | string | undefined>;
+  getString(key: string, opts?: OpOptions): Promise<string | null>;
+  incrBy(key: string, delta: number | bigint, opts?: OpOptions): Promise<number | bigint>;
+  decrBy(key: string, delta: number | bigint, opts?: OpOptions): Promise<number | bigint>;
+  setCtr(key: string, value: number | bigint, opts?: OpOptions): Promise<undefined>;
+  addSet(key: string, member: string, opts?: OpOptions): Promise<number>;
+  delSet(key: string, member: string, opts?: OpOptions): Promise<number>;
+  hasSet(key: string, member: string, opts?: OpOptions): Promise<boolean>;
+  card(key: string, opts?: OpOptions): Promise<number>;
+  members(key: string, opts?: OpOptions): Promise<Array<Buffer | string>>;
+  expire(key: string, ttlMs: number, opts?: OpOptions): Promise<boolean>;
+  ttl(key: string, opts?: OpOptions): Promise<number>;
+  setEx(key: string, ttlMs: number, value: string | Buffer, opts?: OpOptions): Promise<undefined>;
+  addSetEx(key: string, ttlMs: number, member: string, opts?: OpOptions): Promise<number>;
+  channels(pattern?: string, opts?: OpOptions): Promise<Array<Buffer | string>>;
+  stats(opts?: OpOptions): Promise<Map<string, unknown>>;
+  hSet(key: string, field: string, value: string | Buffer, opts?: OpOptions): Promise<undefined>;
+  hGet(key: string, field: string, opts?: OpOptions): Promise<Buffer | string | null>;
+  hDel(key: string, field: string, opts?: OpOptions): Promise<number>;
+  hGetAll(key: string, opts?: OpOptions): Promise<Map<string, unknown>>;
+  hLen(key: string, opts?: OpOptions): Promise<number>;
+  hIncrBy(key: string, field: string, delta: number | bigint, opts?: OpOptions): Promise<number | bigint>;
+  mGet(keys: Array<string | Buffer>, opts?: OpOptions): Promise<Array<Buffer | string | null>>;
+  mSet(pairs: Array<[string | Buffer, string | Buffer]>, opts?: OpOptions): Promise<number>;
   pipeline(ops: BatchV2 | OpDescriptor[], opts?: OpOptions): Promise<PipelineResult[]>;
   batch(ops: BatchV2 | OpDescriptor[], opts?: OpOptions): Promise<PipelineResult[]>;
 }

@@ -49,7 +49,10 @@ export function dialRetryable(e) {
 
 // ---------------------------------------------------------------- tokens
 export function validToken(t, max = 256) {
-  if (typeof t === "number") t = String(t);
+  if (typeof t === "number") {
+    if (!Number.isFinite(t)) return false; // NaN/Infinity are not tokens
+    t = String(t);
+  }
   if (typeof t !== "string" || t.length === 0 || t.length > max) return false;
   for (let i = 0; i < t.length; i++) {
     const c = t.charCodeAt(i);
@@ -71,7 +74,7 @@ const TO_MEMBERS = (v) => {
   if (Array.isArray(v)) {
     return v.map((x) => {
       if (typeof x === "string") return x;
-      if (Buffer.isBuffer(x)) return x.toString("utf8"); // HELLO 2 bulk
+      if (Buffer.isBuffer(x)) return x.toString("utf8");
       throw err("protocol", `beat: unexpected MEMBERS reply ${JSON.stringify(v)}`);
     });
   }
@@ -83,7 +86,6 @@ const TO_MEMBERS = (v) => {
 function makeEntry(resolve, reject, map, line) {
   return { resolve, reject, map, line, written: false, arrayLeft: 0, arrayItems: null, cleanup: null, deadline: 0, onAbort: null, pipe: null };
 }
-const EMPTY_BUF = Buffer.alloc(0);
 // Circular FIFO for pending entries (measured ~2.4x head-index
 // array + slice compaction under concurrent drain/refill; drops
 // settled references immediately). Lazily allocated per client.
@@ -134,7 +136,7 @@ const sharedLine = { getKey: null, getLine: null, setKey: null, setVal: null,
 // Extensible: cmd("ANYNAME", ...args) works for any current/future
 // protocol command; typed constructors below are thin wrappers.
 export function cmd(name, ...args) {
-  // Buffer/Uint8Array args pass through (HELLO 2 binary values).
+  // Buffer/Uint8Array args pass through (rejected by v1 line validation).
   for (let i = 0; i < args.length; i++)
     if (typeof args[i] !== "string" && !Buffer.isBuffer(args[i]) && !(args[i] instanceof Uint8Array))
       args[i] = String(args[i]);
@@ -203,7 +205,11 @@ function buildLine(c) {
   if (!c || !CMD_NAME.test(c.name)) throw invalidToken();
   let line = c.name;
   for (let i = 0; i < c.args.length; i++) {
-    const a = c.args[i];
+    let a = c.args[i];
+    if (typeof a === "number") {
+      if (!Number.isFinite(a)) throw invalidToken();
+      a = String(a);
+    }
     // SET value / PUBLISH message may be 1-4096 bytes (docs/protocol.md);
     // every other token is 1-256.
     const max = (c.name === "SET" || c.name === "PUBLISH" || c.name === "HSET") && i === c.args.length - 1 ? 4096 : 256;
@@ -211,54 +217,6 @@ function buildLine(c) {
     line += " " + a;
   }
   return line + "\n";
-}
-
-// Build one HELLO 2 request frame: u32be payload len, u8 argc,
-// argc x (u32be len + bytes). Values (SET/PUBLISH/HSET last arg)
-// may be Buffer/Uint8Array or string, 0..1 MiB arbitrary bytes;
-// every other arg is a printable token.
-const BINARY_VALUE_CMDS = new Set(["SET", "PUBLISH", "HSET"]);
-function buildFrame(c) {
-  if (!c || !CMD_NAME.test(c.name)) throw invalidToken();
-  // Validate and size first, then write straight into the one
-  // frame allocation: no per-arg Buffer, no second copy.
-  const n = c.args.length;
-  if (n + 1 > 8) throw invalidToken();
-  const lens = new Array(n);
-  let payloadLen = 1 + 4 + c.name.length;
-  for (let i = 0; i < n; i++) {
-    const a = c.args[i];
-    const isValue = BINARY_VALUE_CMDS.has(c.name) && i === n - 1;
-    if (Buffer.isBuffer(a) || a instanceof Uint8Array) {
-      if (!isValue || a.length > 1048576) throw invalidToken();
-      lens[i] = a.length;
-    } else if (isValue) {
-      lens[i] = Buffer.byteLength(String(a), "utf8");
-      if (lens[i] > 1048576) throw invalidToken();
-    } else {
-      if (!validToken(a)) throw invalidToken();
-      lens[i] = a.length; // printable ASCII: chars == bytes
-    }
-    payloadLen += 4 + lens[i];
-  }
-  const frame = Buffer.allocUnsafe(4 + payloadLen);
-  frame.writeUInt32BE(payloadLen, 0);
-  frame[4] = n + 1;
-  let off = 5;
-  frame.writeUInt32BE(c.name.length, off);
-  frame.write(c.name, off + 4, "ascii");
-  off += 4 + c.name.length;
-  for (let i = 0; i < n; i++) {
-    const a = c.args[i];
-    frame.writeUInt32BE(lens[i], off);
-    if (Buffer.isBuffer(a) || a instanceof Uint8Array)
-      frame.set(a, off + 4);
-    else if (BINARY_VALUE_CMDS.has(c.name) && i === n - 1)
-      frame.write(String(a), off + 4, "utf8");
-    else frame.write(a, off + 4, "ascii");
-    off += 4 + lens[i];
-  }
-  return frame;
 }
 
 // Exact-size copy of a latin1 slice. V8 sliced strings retain
@@ -332,8 +290,6 @@ function flatEqual(flat, cmds) {
 export class Client {
   #sock = null;
   #buf = ""; // leftover partial line (replies are ASCII, <= 8192+)
-  #v2 = false; // HELLO 2 negotiated (opts.protocol === 2)
-  #frameBuf = EMPTY_BUF; // leftover partial frame bytes
   #pending = null; // Ring of makeEntry() objects (general path, lazy)
   // Sole in-flight op on an idle connection (seq fast path): fields,
   // not an entry object — no per-op allocation beyond the promise.
@@ -355,6 +311,7 @@ export class Client {
   #pipeCache = null; // {flat, count, payload, batch, version}
   #opts;
   #timeoutMs;
+  #reconnecting = null; #closePromise = null;
 
   constructor(opts) { this.#opts = opts; this.#timeoutMs = opts.timeoutMs; }
   get #idle() { return !this.#single && !this.#bulk && !this.#pending?.count; }
@@ -376,6 +333,7 @@ export class Client {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
         sock.destroy();
         reject(e);
       };
@@ -404,37 +362,16 @@ export class Client {
         this.#sock = sock;
         this.#closed = false;
         this.#buf = "";
-        this.#v2 = false;
-        this.#frameBuf = EMPTY_BUF;
         sock.on("data", (d) => this.#onData(d));
         sock.on("error", (e) => this.#failAll(err("io", `beat: io error: ${e.message}`, e)));
         sock.on("close", () => {
           if (!this.#closed) this.#failAll(err("io", "beat: connection closed by peer"));
         });
-        if (this.#opts.protocol === 2) {
-          // HELLO 2 handshake in v1 framing, then framed. The
-          // internal enqueue reply is the +HELLO 2 status line;
-          // leftover buffered bytes become frame input.
-          this.#enqueue("HELLO 2\n", null, true).then((v) => {
-            if (settled) return;
-            if (v !== "HELLO 2") return fail(err("protocol", `beat: expected +HELLO 2, got ${JSON.stringify(v)}`));
-            settled = true;
-            clearTimeout(timer);
-            signal?.removeEventListener("abort", onAbort);
-            this.#v2 = true;
-            if (this.#buf) {
-              const leftover = Buffer.from(this.#buf, "latin1");
-              this.#buf = "";
-              this.#onFrameData(leftover);
-            }
-            resolve();
-          }, fail);
-        } else {
+
           settled = true;
           clearTimeout(timer);
           signal?.removeEventListener("abort", onAbort);
           resolve();
-        }
       });
     });
   }
@@ -442,23 +379,34 @@ export class Client {
   // Redial in place with the original options, bounded dial backoff.
   // Does NOT replay the failed operation: re-issuing is the caller's
   // call (idempotent SET/GET yes; INCR/DEL need a check first).
-  async reconnect(backoff = defaultBackoff()) {
-    this.#teardown(err("closed", "beat: client closed"));
-    this.#sock?.destroy();
-    this.#sock = null;
-    await dialWithBackoff(this.#opts, backoff, async () => { await this.#dial(); return this; });
-    return this;
+  reconnect(backoff = defaultBackoff()) {
+    // Concurrent reconnects share one redial; two racing dials
+    // would leak a socket and split the pending queue.
+    if (this.#reconnecting) return this.#reconnecting;
+    this.#closePromise = null;
+    this.#reconnecting = (async () => {
+      this.#teardown(err("closed", "beat: client closed"));
+      this.#sock?.destroy();
+      this.#sock = null;
+      await dialWithBackoff(this.#opts, backoff, async () => { await this.#dial(); return this; });
+      return this;
+    })().finally(() => { this.#reconnecting = null; });
+    return this.#reconnecting;
   }
 
-  async close() {
-    if (this.#closed || this.#closing) { this.#sock?.destroy(); return; }
+  close() {
+    if (this.#closePromise) return this.#closePromise; // concurrent close shares
+    this.#closePromise = this.#closeOnce();
+    return this.#closePromise;
+  }
+  async #closeOnce() {
+    if (this.#reconnecting) await this.#reconnecting.catch(() => {});
+    if (this.#closed) { this.#sock?.destroy(); return; }
     this.#closing = true; // closed immediately, like Go; QUIT is internal
     try {
       // Best-effort QUIT, bounded so close() never hangs on a dead peer.
       await Promise.race([
-        (this.#v2
-          ? Promise.resolve(this.#sock?.write(Buffer.from([0, 0, 0, 10, 1, 0, 0, 0, 4, 81, 85, 73, 84])))
-          : this.#enqueue("QUIT\n", null, true)).catch(() => {}),
+        this.#enqueue("QUIT\n", null, true).catch(() => {}),
         new Promise((r) => setTimeout(r, 250).unref?.()),
       ]);
     } finally {
@@ -533,7 +481,6 @@ export class Client {
   }
 
   #onData(d) {
-    if (this.#v2) return this.#onFrameData(d);
     // Replies are printable ASCII; latin1 keeps byte==char, no decode cost surprises.
     const chunk = d.toString("latin1");
     const s = this.#buf ? this.#buf + chunk : chunk;
@@ -567,116 +514,6 @@ export class Client {
       this.#failAll(err("protocol", "beat: reply line too long"));
   }
 
-  #onFrameData(d) {
-    let buf = this.#frameBuf.length ? Buffer.concat([this.#frameBuf, d]) : d;
-    for (;;) {
-      if (buf.length < 4) break;
-      const payloadLen = buf.readUInt32BE(0);
-      if (payloadLen === 0 || payloadLen > 268435456) {
-        this.#failAll(err("protocol", "beat: reply frame too large"));
-        return;
-      }
-      if (buf.length < 4 + payloadLen) break;
-      const payload = buf.subarray(4, 4 + payloadLen);
-      buf = buf.subarray(4 + payloadLen);
-      this.#onFrame(payload);
-      if (this.#closed) { this.#frameBuf = EMPTY_BUF; return; }
-    }
-    // Exact-size copy: a subarray leftover pins the whole chunk.
-    this.#frameBuf = buf.length && buf.byteOffset + buf.length < buf.buffer.byteLength
-      ? Buffer.from(buf) : buf;
-  }
-
-  #onFrame(payload) {
-    const p = this.#pending?.peek();
-    if (!p) { this.#failAll(err("protocol", "beat: unsolicited reply frame")); return; }
-    if (p.pipe) return this.#onPipeFrame(p, payload);
-    try {
-      const type = payload[0];
-      const body = payload.subarray(1);
-      if (type === 43) this.#settle(p, null, body.toString("utf8")); // +
-      else if (type === 45) { // -
-        const text = body.toString("utf8");
-        throw new ServerError(text.startsWith("ERR ") ? text.slice(4) : text);
-      } else if (type === 58) { // : i64be
-        if (body.length !== 8) throw err("protocol", "beat: bad integer frame");
-        this.#settle(p, null, Number(body.readBigInt64BE(0)));
-      } else if (type === 36) { // $ bulk
-        if (body.length < 4) throw err("protocol", "beat: bad bulk frame");
-        const len = body.readUInt32BE(0);
-        if (len === 0xffffffff) this.#settle(p, null, null);
-        else if (body.length !== 4 + len) throw err("protocol", "beat: bad bulk frame");
-        else this.#settle(p, null, Buffer.from(body.subarray(4)));
-      } else if (type === 42) { // * array of bulks
-        if (body.length < 4) throw err("protocol", "beat: bad array frame");
-        const n = body.readUInt32BE(0);
-        const items = new Array(n);
-        let off = 4;
-        for (let i = 0; i < n; i++) {
-          if (off + 4 > body.length) throw err("protocol", "beat: bad array frame");
-          const len = body.readUInt32BE(off);
-          off += 4;
-          if (off + len > body.length) throw err("protocol", "beat: bad array frame");
-          items[i] = Buffer.from(body.subarray(off, off + len));
-          off += len;
-        }
-        if (off !== body.length) throw err("protocol", "beat: bad array frame");
-        this.#settle(p, null, items);
-      } else {
-        throw err("protocol", `beat: unknown reply frame type ${type}`);
-      }
-    } catch (e) {
-      if (e.kind === "server") this.#settle(p, e);
-      else { this.#settle(p, e); this.#failAll(err("protocol", "beat: reply stream desynced")); }
-    }
-  }
-
-  #onPipeFrame(p, payload) {
-    const pipe = p.pipe;
-    try {
-      const type = payload[0];
-      const body = payload.subarray(1);
-      if (type === 43) pipe.results[pipe.idx++] = { ok: true, value: body.toString("utf8") };
-      else if (type === 45) {
-        const text = body.toString("utf8");
-        pipe.results[pipe.idx++] = {
-          ok: false,
-          error: new ServerError(text.startsWith("ERR ") ? text.slice(4) : text),
-        };
-      } else if (type === 58) {
-        if (body.length !== 8) throw err("protocol", "beat: bad integer frame");
-        pipe.results[pipe.idx++] = { ok: true, value: Number(body.readBigInt64BE(0)) };
-      } else if (type === 36) {
-        if (body.length < 4) throw err("protocol", "beat: bad bulk frame");
-        const len = body.readUInt32BE(0);
-        if (len === 0xffffffff) pipe.results[pipe.idx++] = { ok: true, value: null };
-        else if (body.length !== 4 + len) throw err("protocol", "beat: bad bulk frame");
-        else pipe.results[pipe.idx++] = { ok: true, value: Buffer.from(body.subarray(4)) };
-      } else if (type === 42) {
-        if (body.length < 4) throw err("protocol", "beat: bad array frame");
-        const n = body.readUInt32BE(0);
-        const items = new Array(n);
-        let off = 4;
-        for (let i = 0; i < n; i++) {
-          if (off + 4 > body.length) throw err("protocol", "beat: bad array frame");
-          const len = body.readUInt32BE(off);
-          off += 4;
-          if (off + len > body.length) throw err("protocol", "beat: bad array frame");
-          items[i] = Buffer.from(body.subarray(off, off + len));
-          off += len;
-        }
-        if (off !== body.length) throw err("protocol", "beat: bad array frame");
-        pipe.results[pipe.idx++] = { ok: true, value: items };
-      } else {
-        throw err("protocol", `beat: unknown reply frame type ${type}`);
-      }
-      if (pipe.idx === pipe.results.length) this.#settle(p, null, pipe.results);
-    } catch (e) {
-      this.#settle(p, e);
-      this.#failAll(err("protocol", "beat: reply stream desynced"));
-    }
-  }
-
   #onLine(s, start, end) {
     if (this.#single) return this.#singleLine(s, start, end);
     const p = this.#pending?.peek();
@@ -690,7 +527,7 @@ export class Client {
       }
       if (s.charCodeAt(start) === 42) { // *n array reply (e.g. MEMBERS)
         const n = parseIntRange(s, start + 1, end);
-        if (n < -1) throw err("protocol", `beat: bad array reply ${JSON.stringify(s.slice(start, end))}`);
+        if (n < -1 || n > 1000000) throw err("protocol", `beat: bad array reply ${JSON.stringify(s.slice(start, end))}`);
         if (n <= 0) { this.#settle(p, null, n === -1 ? null : []); return; }
         p.arrayLeft = n;
         p.arrayItems = [];
@@ -719,7 +556,7 @@ export class Client {
         }
       } else if (s.charCodeAt(start) === 42) { // *n array reply
         const n = parseIntRange(s, start + 1, end);
-        if (n < -1) throw err("protocol", `beat: bad array reply ${JSON.stringify(s.slice(start, end))}`);
+        if (n < -1 || n > 1000000) throw err("protocol", `beat: bad array reply ${JSON.stringify(s.slice(start, end))}`);
         if (n <= 0) pipe.results[pipe.idx++] = { ok: true, value: n === -1 ? null : [] };
         else { pipe.arrayLeft = n; pipe.arrayItems = []; }
       } else {
@@ -747,7 +584,7 @@ export class Client {
       }
       if (s.charCodeAt(start) === 42) { // *n array reply
         const n = parseIntRange(s, start + 1, end);
-        if (n < -1) throw err("protocol", `beat: bad array reply ${JSON.stringify(s.slice(start, end))}`);
+        if (n < -1 || n > 1000000) throw err("protocol", `beat: bad array reply ${JSON.stringify(s.slice(start, end))}`);
         if (n <= 0) { this.#settleSingle(null, n === -1 ? null : []); return; }
         this.#singleArrayLeft = n;
         this.#singleArrayItems = [];
@@ -795,7 +632,7 @@ export class Client {
           }
         } else if (s.charCodeAt(start) === 42) { // *n
           const n = parseIntRange(s, start + 1, end);
-          if (n < -1) throw err("protocol", `beat: bad array reply ${JSON.stringify(s.slice(start, end))}`);
+          if (n < -1 || n > 1000000) throw err("protocol", `beat: bad array reply ${JSON.stringify(s.slice(start, end))}`);
           if (n <= 0) results[idx++] = { ok: true, value: n === -1 ? null : [] };
           else { arrayLeft = n; arrayItems = []; }
         } else {
@@ -844,7 +681,7 @@ export class Client {
     if (this.#closed || (this.#closing && !internal))
       return Promise.reject(err("closed", "beat: client closed"));
     if (opts?.signal?.aborted) return Promise.reject(err("canceled", "beat: canceled")); // sends nothing
-    if (!this.#v2 && !internal && !opts?.signal && this.#idle) return this.#singleOp(line, opts, null);
+    if (!internal && !opts?.signal && this.#idle) return this.#singleOp(line, opts, null);
     return new Promise((resolve, reject) => {
       this.#pushEntry(makeEntry(resolve, reject, null, line), opts);
     });
@@ -913,24 +750,17 @@ export class Client {
     if (this.#closed || !batch || batch.length === 0) return;
     let payload;
     if (batch.length === 1) payload = batch[0].line;
-    else if (this.#v2) {
-      let total = 0;
-      for (const p of batch) total += p.line.length;
-      payload = Buffer.allocUnsafe(total);
-      let o = 0;
-      for (const p of batch) { p.line.copy(payload, o); o += p.line.length; }
-    }
     else {
       payload = "";
       for (const p of batch) payload += p.line;
     }
     for (const p of batch) p.written = true;
-    batch.length = 0; // reuse the outbox array
+    if (batch.length > 512) this.#outbox = []; // release burst backing store
+    else batch.length = 0; // reuse the outbox array
     this.#sock.write(payload); // write errors surface via socket 'error'
   }
 
   #lineFor(c) {
-    if (this.#v2) return buildFrame(c); // validates; throws invalid_token
     const last = this.#lastLine;
     if (last && last.name === c.name && last.args.length === c.args.length) {
       let same = true;
@@ -939,7 +769,7 @@ export class Client {
       if (same) return last.line; // already validated when built
     }
     const line = buildLine(c); // validates; throws invalid_token
-    this.#lastLine = { name: c.name, args: c.args, line };
+    this.#lastLine = { name: c.name, args: c.args.slice(), line }; // copy: caller may mutate c.args in place
     return line;
   }
 
@@ -964,7 +794,7 @@ export class Client {
    * the whole pipeline (results before the failure are lost to the
    * caller — check error.kind; writes may or may not have applied).
    * Every path is one pending entry/collector for the whole
-   * pipeline (idle bulk, HELLO 2 framed, or queued/signal general
+   * pipeline (idle bulk, or queued/signal general
    * FIFO), replies filling results in place; repeated shapes reuse
    * the prebuilt payload after a flat snapshot compare (or, for a
    * reused Batch, a version check with no compare at all).
@@ -993,17 +823,19 @@ export class Client {
           flat.push(c.name, c.args.length);
           for (let j = 0; j < c.args.length; j++) flat.push(c.args[j]);
         }
-        payload = this.#v2 ? Buffer.concat(parts) : parts.join("");
-        this.#pipeCache = {
+        payload = parts.join("");
+        // Cap retained cache: a 100k-op pipeline payload held per
+        // idle client is memory that scales with connection count.
+        this.#pipeCache = payload.length <= 65536 ? {
           flat, count: cmds.length, payload,
           batch: batch ?? null, version: batch ? batch.version : -1,
-        };
+        } : null;
       } catch (e) { return Promise.reject(e); }
     }
     if (this.#closed || this.#closing) return Promise.reject(err("closed", "beat: client closed"));
     if (opts?.signal?.aborted) return Promise.reject(err("canceled", "beat: canceled"));
     if (cmds.length === 0) return Promise.resolve([]);
-    if (!this.#v2 && !opts?.signal && this.#idle) {
+    if (!opts?.signal && this.#idle) {
       // Bulk fast path: one collector object, one write, replies
       // parsed straight into the results array in a chunk loop.
       return new Promise((resolve, reject) => {
@@ -1017,7 +849,7 @@ export class Client {
         this.#sock.write(payload);
       });
     }
-    // General path (HELLO 2 framed, queued behind in-flight ops,
+    // General path (queued behind in-flight ops,
     // or abort signal): still ONE pending entry for the whole
     // pipeline — replies fill results[idx++] in place
     // (#onPipeLine / #onPipeFrame), one deadline, one abort
@@ -1036,22 +868,14 @@ export class Client {
   // Fast paths: per-verb prepared-line cache, no cmd object, reply
   // mapped in settle (no extra promise layer).
   #op0(name, opts, map) {
-    if (this.#v2) {
-      const p = this.commandOpts(cmd(name), opts);
-      return map ? p.then(map) : p;
-    }
     return this.#enqueueMapped(`${name}\n`, opts, map);
   }
   #op3(name, a, b, c, opts, map) {
-    // Three-arg verbs (hash): generic path, v1 line or v2 frame.
+    // Three-arg verbs (hash): generic path.
     const p = this.commandOpts(cmd(name, a, b, c), opts);
     return map ? p.then(map) : p;
   }
   #op1(name, a, opts, map) {
-    if (this.#v2) {
-      const p = this.commandOpts(cmd(name, a), opts);
-      return map ? p.then(map) : p;
-    }
     const slot = this.#fastCache?.[name];
     let line;
     if (slot && slot.a === a && slot.b === undefined) line = slot.line;
@@ -1063,10 +887,6 @@ export class Client {
     return this.#enqueueMapped(line, opts, map);
   }
   #op2(name, a, b, opts, map) {
-    if (this.#v2) {
-      const p = this.commandOpts(cmd(name, a, b), opts);
-      return map ? p.then(map) : p;
-    }
     if (typeof b !== "string") b = String(b);
     const slot = this.#fastCache?.[name];
     let line;
@@ -1081,7 +901,7 @@ export class Client {
   #enqueueMapped(line, opts, map) {
     if (this.#closed || this.#closing) return Promise.reject(err("closed", "beat: client closed"));
     if (opts?.signal?.aborted) return Promise.reject(err("canceled", "beat: canceled"));
-    if (!this.#v2 && !opts?.signal && this.#idle) return this.#singleOp(line, opts, map ?? null);
+    if (!opts?.signal && this.#idle) return this.#singleOp(line, opts, map ?? null);
     return new Promise((resolve, reject) => {
       this.#pushEntry(makeEntry(resolve, reject, map ?? null, line), opts);
     });
@@ -1090,7 +910,7 @@ export class Client {
   ping(opts) { return this.#op0("PING", opts, TO_PONG); }
   /** -> string value, or null when missing. Counters read as decimal. */
   get(key, opts) {
-    if (!this.#v2 && !opts && !this.#closed && !this.#closing && this.#idle) {
+    if (!opts && !this.#closed && !this.#closing && this.#idle) {
       let line = this.#hotGetLine;
       if (key !== this.#hotGetKey) {
         if (sharedLine.getKey === key) line = sharedLine.getLine;
@@ -1106,7 +926,6 @@ export class Client {
     return this.#op1("GET", key, opts);
   }
   set(key, value, opts) {
-    if (this.#v2) return this.#op2("SET", key, value, opts, TO_VOID);
     if (!opts && !this.#closed && !this.#closing && this.#idle) {
       let line = this.#hotSetLine;
       if (key !== this.#hotSetKey || value !== this.#hotSetVal) {
@@ -1127,7 +946,7 @@ export class Client {
   del(key, opts) { return this.#op1("DEL", key, opts, TO_BOOL); }
   /** -> new counter total (number; exact up to 2^53). */
   incr(key, opts) {
-    if (!this.#v2 && !opts && !this.#closed && !this.#closing && this.#idle) {
+    if (!opts && !this.#closed && !this.#closing && this.#idle) {
       let line = this.#hotIncrLine;
       if (key !== this.#hotIncrKey) {
         if (sharedLine.incrKey === key) line = sharedLine.incrLine;
@@ -1149,7 +968,7 @@ export class Client {
   delSet(key, member, opts) { return this.#op2("DELSET", key, member, opts, TO_BOOL); }
   /** EXPIRE key seconds -> true when the key existed (accepts :0/:1 or +OK). */
   expire(key, seconds, opts) {
-    if (!Number.isInteger(seconds)) return Promise.reject(invalidToken());
+    if (!Number.isSafeInteger(seconds)) return Promise.reject(invalidToken());
     return this.#op2("EXPIRE", key, seconds, opts, TO_EXPIRE);
   }
   /** PUBLISH channel message -> receiver count (0 when server replies +OK). */
@@ -1163,14 +982,14 @@ export class Client {
   incrBy(key, delta, opts) {
     // NaN/Infinity/floats are valid *tokens* but not valid deltas:
     // sending one earns a non-integer reply and desyncs the client.
-    if (!Number.isInteger(delta)) return Promise.reject(invalidToken());
+    if (!Number.isSafeInteger(delta)) return Promise.reject(invalidToken());
     return this.#op2("INCRBY", key, delta, opts);
   }
   /** DECR key -> new counter total. */
   decr(key, opts) { return this.#op1("DECR", key, opts); }
   /** HSET key field value -> true when the field is new. */
   hset(key, field, value, opts) { return this.#op3("HSET", key, field, value, opts, TO_BOOL); }
-  /** HGET key field -> value (Buffer with protocol 2) or null. */
+  /** HGET key field -> value or null. */
   hget(key, field, opts) { return this.#op2("HGET", key, field, opts); }
   /** HDEL key field -> true when the field was removed. */
   hdel(key, field, opts) { return this.#op2("HDEL", key, field, opts, TO_BOOL); }
@@ -1181,7 +1000,9 @@ export class Client {
     if (Array.isArray(items)) {
       for (let i = 0; i + 1 < items.length; i += 2) {
         const f = Buffer.isBuffer(items[i]) ? items[i].toString("utf8") : items[i];
-        out[f] = items[i + 1];
+        if (f === "__proto__")
+          Object.defineProperty(out, f, { value: items[i + 1], enumerable: true, writable: true, configurable: true });
+        else out[f] = items[i + 1];
       }
     }
     return out;
@@ -1190,7 +1011,7 @@ export class Client {
   hlen(key, opts) { return this.#op1("HLEN", key, opts); }
   /** HINCRBY key field delta -> exact new field value. */
   hincrBy(key, field, delta, opts) {
-    if (!Number.isInteger(delta)) return Promise.reject(invalidToken());
+    if (!Number.isSafeInteger(delta)) return Promise.reject(invalidToken());
     return this.#op3("HINCRBY", key, field, delta, opts);
   }
   /** CHANNELS [pattern] -> sorted channel names with exact
@@ -1224,7 +1045,6 @@ export async function subscribe(opts, channel, onMessage) {
 
 class Subscription {
   #sock = null; #buf = ""; #acked = false; #closed = false;
-  #v2 = false; #frameBuf = Buffer.alloc(0); #helloDone = false;
   #ackResolve = null; #ackReject = null; #ackTimer = null;
   #waiters = []; #wHead = 0; #queue = []; #qHead = 0;
   #opts; #channel; #onMessage; #endError = null;
@@ -1241,8 +1061,9 @@ class Subscription {
   }
   get closed() { return this.#closed; }
   _open() {
-    const { host, port, timeoutMs, tls: tlsOpts, localAddress } = this.#opts;
+    const { host, port, timeoutMs, tls: tlsOpts, localAddress, signal } = this.#opts;
     return new Promise((resolve, reject) => {
+      if (signal?.aborted) return reject(err("canceled", "beat: canceled"));
       const sock = tlsOpts
         ? tls.connect({ host, port, localAddress, servername: tlsOpts.servername ?? (net.isIP(host) ? undefined : host), ...tlsOpts })
         : net.connect({ host, port, localAddress });
@@ -1252,6 +1073,10 @@ class Subscription {
       // SUBSCRIBE replies -ERR, and that must reject, not hand back a
       // dead subscription. The deadline covers connect + ack.
       const timer = timeoutMs > 0 ? setTimeout(() => { sock.destroy(); reject(err("timeout", "beat: subscribe timeout")); }, timeoutMs) : null;
+      signal?.addEventListener("abort", () => {
+        if (!this.#acked) { sock.destroy(); this.#ackReject?.(err("canceled", "beat: canceled")); }
+        else { this.#end(); sock.destroy(); }
+      }, { once: true });
       timer?.unref?.();
       this.#ackTimer = timer;
       this.#ackResolve = () => { clearTimeout(timer); resolve(); };
@@ -1264,11 +1089,9 @@ class Subscription {
       });
       sock.once(tlsOpts ? "secureConnect" : "connect", () => {
         opened = true;
-        if (this.#opts.protocol === 2) sock.write("HELLO 2\n");
-        else sock.write(`${this.#opts.pattern ? "PSUBSCRIBE" : "SUBSCRIBE"} ${this.#channel}\n`);
+        sock.write(`${this.#opts.pattern ? "PSUBSCRIBE" : "SUBSCRIBE"} ${this.#channel}\n`);
       });
       sock.on("data", (d) => {
-        if (this.#v2) return this.#onFrameData(d);
         const chunk = d.toString("latin1");
         const s = this.#buf ? this.#buf + chunk : chunk;
         let start = 0;
@@ -1281,66 +1104,16 @@ class Subscription {
           start = nl + 1;
           this.#onLine(line);
         }
-        this.#buf = start < s.length ? s.slice(start) : "";
+        this.#buf = start < s.length ? flattenSlice(s, start, s.length) : "";
+        if (this.#buf.length > 262144) { // no legit push line is this long
+          this.#end(err("protocol", "beat: push line too long"));
+          sock.destroy();
+        }
       });
       sock.on("close", () => { if (!this.#acked) this.#ackReject?.(err("io", "beat: connection closed by peer")); this.#end(); });
     });
   }
-  #onFrameData(d) {
-    let buf = this.#frameBuf.length ? Buffer.concat([this.#frameBuf, d]) : d;
-    for (;;) {
-      if (buf.length < 4) break;
-      const payloadLen = buf.readUInt32BE(0);
-      if (payloadLen === 0 || payloadLen > 268435456) {
-        this.#end(err("protocol", "beat: reply frame too large"));
-        this.#sock?.destroy();
-        return;
-      }
-      if (buf.length < 4 + payloadLen) break;
-      const payload = buf.subarray(4, 4 + payloadLen);
-      buf = buf.subarray(4 + payloadLen);
-      const type = payload[0];
-      const body = payload.subarray(1);
-      if (type === 33) { // ! delivery
-        const chanLen = body.readUInt32BE(0);
-        const channel = body.subarray(4, 4 + chanLen).toString("utf8");
-        const msgLen = body.readUInt32BE(4 + chanLen);
-        const message = Buffer.from(body.subarray(8 + chanLen, 8 + chanLen + msgLen));
-        const item = { channel, message };
-        this.#onMessage?.(message, channel);
-        const w = this.#nextWaiter();
-        if (w) w.resolve({ value: item, done: false });
-        else this.#queue.push(item);
-      } else if (type === 43 && !this.#acked) { // +OK n ack
-        this.#acked = true;
-        this.#ackResolve?.();
-      } else if (type === 45) {
-        const text = body.toString("utf8");
-        const e = new ServerError(text.startsWith("ERR ") ? text.slice(4) : text);
-        if (!this.#acked) this.#ackReject?.(e);
-        this.#end(e); this.#sock?.destroy(); return;
-      }
-      // other frames (unsubscribe ack) are consumed silently
-    }
-    this.#frameBuf = buf.length && buf.byteOffset + buf.length < buf.buffer.byteLength
-      ? Buffer.from(buf) : buf;
-  }
   #onLine(line) {
-    if (this.#opts.protocol === 2 && !this.#helloDone) {
-      if (line === "+HELLO 2") {
-        this.#helloDone = true;
-        this.#v2 = true;
-        const verb = this.#opts.pattern ? "PSUBSCRIBE" : "SUBSCRIBE";
-        this.#sock.write(buildFrame(cmd(verb, this.#channel)));
-        return;
-      }
-      const e = line.startsWith("-ERR")
-        ? new ServerError(line.slice(4).replace(/^ /, ""))
-        : err("protocol", `beat: expected +HELLO 2, got ${JSON.stringify(line)}`);
-      this.#ackReject?.(e);
-      this.#end(e); this.#sock?.destroy();
-      return;
-    }
     if (!this.#acked) {
       if (line.startsWith("-ERR")) {
         const e = new ServerError(line.slice(4).replace(/^ /, ""));
@@ -1355,16 +1128,15 @@ class Subscription {
     this.#deliver(line);
   }
   #deliver(line) {
-    // Manual token scan, no regex: three anchored matches per
-    // push allocated match arrays on the delivery hot path.
-    // Shapes, in order: "! chan msg", "+MSG chan msg" /
-    // "MSG chan msg", "chan msg", "$msg" / "+msg", else the
-    // whole line as message on the subscribed channel.
+    // Manual token scan, no regex. Shapes, in order:
+    // "! chan msg", "+MSG chan msg" / "MSG chan msg",
+    // "chan msg", "$msg" / "+msg", else the whole line as
+    // message on the subscribed channel. The message is the
+    // rest of the line and may itself contain spaces.
     let channel = this.#channel, message = line;
     const twoTokens = (from) => {
       const sp = line.indexOf(" ", from);
       if (sp <= from || sp === line.length - 1) return false;
-      if (line.indexOf(" ", sp + 1) >= 0) return false;
       channel = line.slice(from, sp);
       message = line.slice(sp + 1);
       return true;
@@ -1372,10 +1144,14 @@ class Subscription {
     if (line.startsWith("! ")) { if (!twoTokens(2)) twoTokens(0); }
     else if (line.startsWith("+MSG ")) { if (!twoTokens(5)) twoTokens(0); }
     else if (line.startsWith("MSG ")) { if (!twoTokens(4)) twoTokens(0); }
-    else if (!twoTokens(0) && (line[0] === "$" || line[0] === "+"))
-      message = line.slice(1);
+    else if (line[0] === "$" || line[0] === "+")
+      message = line.slice(1); // "$msg" / "+msg" on the subscribed channel
+    else twoTokens(0);
     const item = { channel, message };
-    this.#onMessage?.(message, channel);
+    // A throwing handler must not kill the subscription or crash
+    // the process from inside the socket data handler.
+    try { this.#onMessage?.(message, channel); }
+    catch (e) { try { this.#opts.onError?.(e); } catch {} }
     const w = this.#nextWaiter();
     if (w) w.resolve({ value: item, done: false });
     else this.#queue.push(item);
@@ -1393,12 +1169,7 @@ class Subscription {
     if (this.#closed) return;
     if (!this.#acked) this.#ackReject?.(err("closed", "beat: subscription closed"));
     try {
-      if (this.#v2) {
-        const verb = this.#opts.pattern ? "PUNSUBSCRIBE" : "UNSUBSCRIBE";
-        this.#sock?.write(buildFrame(cmd(verb, this.#channel)));
-      } else {
-        this.#sock?.write(`${this.#opts.pattern ? "PUNSUBSCRIBE" : "UNSUBSCRIBE"} ${this.#channel}\n`);
-      }
+      this.#sock?.write(`${this.#opts.pattern ? "PUNSUBSCRIBE" : "UNSUBSCRIBE"} ${this.#channel}\n`);
     } catch {}
     this.#end();
     this.#sock?.destroy();
@@ -1432,8 +1203,10 @@ class Subscription {
 export class Pool {
   #idle = []; #waiters = []; #wHead = 0; #checkedOut = 0; #out = new Set(); #closed = false; #opts;
   constructor(opts = {}) {
+    if (opts.size !== undefined && (!Number.isInteger(opts.size) || opts.size < 1))
+      throw err("invalid_token", "beat: pool size must be an integer >= 1");
     this.#opts = {
-      size: opts.size > 0 ? opts.size : 8,
+      size: opts.size ?? 8,
       prewarm: !!opts.prewarm,
       pingOnAcquire: !!opts.pingOnAcquire,
       dial: opts.dial ?? null,
@@ -1443,9 +1216,11 @@ export class Pool {
   static async create(opts) {
     const p = new Pool(opts);
     if (p.#opts.prewarm) {
-      try {
-        for (let i = 0; i < p.#opts.size; i++) p.#idle.push(await p.#dial());
-      } catch (e) { await p.close(); throw e; }
+      const settled = await Promise.allSettled(
+        Array.from({ length: p.#opts.size }, () => p.#dial()));
+      for (const r of settled) if (r.status === "fulfilled") p.#idle.push(r.value);
+      const bad = settled.find((r) => r.status === "rejected");
+      if (bad) { await p.close(); throw bad.reason; }
     }
     return p;
   }
@@ -1457,21 +1232,41 @@ export class Pool {
   async acquire(opts = {}) {
     if (this.#closed) throw err("closed", "beat: pool closed");
     if (opts.signal?.aborted) throw err("canceled", "beat: canceled");
-    // Fast path: idle client or room to dial.
+    // Fast path: idle client or room to dial. timeoutMs/signal
+    // bound the dial/ping too, not just the waiter queue; a
+    // checkout that lands after the bound returns to the pool
+    // instead of leaking as a phantom checkout.
     if (this.#idle.length || this.#checkedOut + this.#idle.length < this.#opts.size) {
       this.#checkedOut++;
-      try { const c = await this.#checkout(); this.#out.add(c); return c; }
-      catch (e) { this.#checkedOut--; this.#wake(); throw e; }
+      const checkout = this.#checkout();
+      try {
+        const c = await this.#bounded(checkout, opts);
+        if (this.#closed) {
+          this.#checkedOut--; c.close().catch(() => {});
+          throw err("closed", "beat: pool closed");
+        }
+        this.#out.add(c); return c;
+      } catch (e) {
+        if (e.kind === "timeout" || e.kind === "canceled")
+          checkout.then(
+            (c) => { this.#checkedOut--;
+              if (this.#closed || c.closed) c.close().catch(() => {});
+              else this.#idle.push(c);
+              this.#wake(); },
+            () => { this.#checkedOut--; this.#wake(); });
+        else { this.#checkedOut--; this.#wake(); }
+        throw e;
+      }
     }
     if (opts.tryOnly) throw err("pool_exhausted", "beat: pool exhausted");
     return new Promise((resolve, reject) => {
-      const w = { resolve, reject, cleanup: () => {} };
+      const w = { resolve, reject, cleanup: () => {}, settled: false };
       if (opts.timeoutMs > 0) {
-        w.timer = setTimeout(() => { this.#removeWaiter(w); reject(err("timeout", "beat: pool acquire timeout")); }, opts.timeoutMs);
+        w.timer = setTimeout(() => { w.settled = true; this.#removeWaiter(w); reject(err("timeout", "beat: pool acquire timeout")); }, opts.timeoutMs);
         w.timer.unref?.();
       }
       if (opts.signal) {
-        w.onAbort = () => { this.#removeWaiter(w); reject(err("canceled", "beat: canceled")); };
+        w.onAbort = () => { w.settled = true; this.#removeWaiter(w); reject(err("canceled", "beat: canceled")); };
         opts.signal.addEventListener("abort", w.onAbort, { once: true });
       }
       w.cleanup = () => {
@@ -1494,6 +1289,23 @@ export class Pool {
     }
     return c ?? this.#dial();
   }
+  #bounded(promise, opts) {
+    if (!(opts.timeoutMs > 0) && !opts.signal) return promise;
+    return new Promise((resolve, reject) => {
+      const timer = opts.timeoutMs > 0
+        ? setTimeout(() => { cleanup(); reject(err("timeout", "beat: pool acquire timeout")); }, opts.timeoutMs)
+        : null;
+      timer?.unref?.();
+      const onAbort = () => { cleanup(); reject(err("canceled", "beat: canceled")); };
+      const cleanup = () => {
+        if (timer) clearTimeout(timer);
+        opts.signal?.removeEventListener("abort", onAbort);
+      };
+      opts.signal?.addEventListener("abort", onAbort, { once: true });
+      promise.then((c) => { cleanup(); resolve(c); },
+                   (e) => { cleanup(); reject(e); });
+    });
+  }
   tryAcquire(opts = {}) { return this.acquire({ ...opts, tryOnly: true }); }
   release(c) {
     // Double/foreign release would idle one client twice and hand the
@@ -1511,11 +1323,24 @@ export class Pool {
       const w = this.#waiters[this.#wHead];
       this.#waiters[this.#wHead++] = undefined;
       if (this.#wHead === this.#waiters.length) { this.#waiters.length = 0; this.#wHead = 0; }
-      w.cleanup();
+      // Keep w.timer/onAbort armed during checkout: the bound
+      // covers dial/ping, and w.settled tells the landing
+      // checkout to return the client instead of handing it out.
       this.#checkedOut++;
       this.#checkout().then(
-        (c) => { this.#out.add(c); w.resolve(c); },
-        (e) => { this.#checkedOut--; this.#wake(); w.reject(e); });
+        (c) => {
+          w.cleanup();
+          if (w.settled || this.#closed) {
+            this.#checkedOut--;
+            if (this.#closed || c.closed) c.close().catch(() => {});
+            else this.#idle.push(c);
+            if (!w.settled) w.reject(err("closed", "beat: pool closed"));
+            this.#wake(); return;
+          }
+          w.settled = true;
+          this.#out.add(c); w.resolve(c);
+        },
+        (e) => { w.cleanup(); this.#checkedOut--; this.#wake(); if (!w.settled) { w.settled = true; w.reject(e); } });
     }
   }
   /** Ergonomic default: acquire, run fn(client), release. */
@@ -1541,7 +1366,7 @@ export function defaultBackoff() {
 }
 function normalizeBackoff(b = {}) {
   return {
-    maxAttempts: Math.max(1, b.maxAttempts ?? 1),
+    maxAttempts: Math.max(1, Math.floor(b.maxAttempts ?? 1) || 1),
     initialMs: b.initialMs > 0 ? b.initialMs : 100,
     maxMs: b.maxMs > 0 ? b.maxMs : 5000,
     multiplier: b.multiplier >= 1 ? b.multiplier : 2,
@@ -1559,7 +1384,12 @@ async function dialWithBackoff(opts, policy, dialFn) {
       let d = Math.min(delay, b.maxMs);
       if (b.jitter > 0) d *= 1 - b.jitter + 2 * b.jitter * Math.random();
       b.onRetry?.(attempt, e, d);
-      await new Promise((r) => setTimeout(r, d));
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, d);
+        opts.signal?.addEventListener("abort", () => {
+          clearTimeout(timer); reject(err("canceled", "beat: canceled"));
+        }, { once: true });
+      });
       if (opts.signal?.aborted) throw err("canceled", "beat: canceled");
       delay *= b.multiplier;
     }
@@ -1575,23 +1405,36 @@ export function connect(opts) { return Client.connect(opts); }
 function normalizeOpts(opts = {}) {
   // Accept "host:port" string, {addr:"host:port"}, or {host, port}.
   if (typeof opts === "string") opts = { addr: opts };
+  if (opts.protocol === 2)
+    // The interim HELLO 2 verb-frame protocol this client used to
+    // speak is superseded and not served by the server (it replies
+    // with a binary v2 HELLO frame): fail fast instead of hanging
+    // until the connect timeout. Binary values live in beat-js/v2.
+    throw err("protocol",
+      "beat: protocol:2 (interim HELLO 2 framing) is not served; use ClientV2 from beat-js/v2");
   let { host = "127.0.0.1", port = 5555 } = opts;
   if (opts.addr) {
-    const m = opts.addr.match(/^\[(.+)\]:(\d+)$/); // [::1]:5555
+    const m = String(opts.addr).match(/^\[(.+)\]:(\d+)$/); // [::1]:5555
     if (m) { host = m[1]; port = Number(m[2]); }
     else {
-      const i = opts.addr.lastIndexOf(":");
-      host = opts.addr.slice(0, i);
-      port = Number(opts.addr.slice(i + 1));
+      const i = String(opts.addr).lastIndexOf(":");
+      if (i <= 0) throw err("invalid_token", `beat: addr must be host:port, got ${JSON.stringify(opts.addr)}`);
+      host = String(opts.addr).slice(0, i);
+      port = Number(String(opts.addr).slice(i + 1));
     }
   }
+  if (typeof host !== "string" || !host ||
+      !Number.isInteger(port) || port < 0 || port > 65535)
+    throw err("invalid_token", `beat: invalid host/port ${JSON.stringify(host)}:${port}`);
+  const timeoutMs = opts.timeoutMs ?? 0; // 0 = no timeout (Go parity)
+  if (typeof timeoutMs !== "number" || Number.isNaN(timeoutMs) || timeoutMs < 0)
+    throw err("invalid_token", "beat: timeoutMs must be a number >= 0");
   return {
-    host, port,
-    timeoutMs: opts.timeoutMs ?? 0, // 0 = no timeout (Go parity)
+    host, port, timeoutMs,
     tls: opts.tls ?? null, // {ca, cert, key, servername, rejectUnauthorized}
     signal: opts.signal ?? null,
-    protocol: opts.protocol === 2 ? 2 : 1, // 2 = HELLO 2 binary framing
     pattern: !!opts.pattern, // subscribe(): PSUBSCRIBE glob
+    onError: opts.onError ?? null, // subscribe(): handler-throw sink
     // Source address to bind before connecting. Many-connection
     // clients spread across loopback aliases (127.0.0.1..8) to get
     // a fresh ephemeral-port space per source IP.

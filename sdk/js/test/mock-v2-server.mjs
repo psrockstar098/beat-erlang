@@ -13,7 +13,7 @@ const QUIET_OK = new Set([...W, OP.PUBLISH]);
 const HASH = new Set([OP.HSET, OP.HGET, OP.HDEL, OP.HGETALL, OP.HLEN, OP.HINCRBY]);
 
 export function startMockV2({ features = ALL_FEATURES, maxFrameBody = 16 * 1024 * 1024,
-  authToken = null, epoch = 42n, mode = "v2" } = {}) {
+  authToken = null, epoch = 42n, mode = "v2", delayMs = 0 } = {}) {
   const kv = new Map(), ctr = new Map(), sets = new Map(), hash = new Map(), exp = new Map();
   const subs = new Map(), psubs = new Map(), seqs = new Map(), dedup = new Map();
   const alive = (k) => {
@@ -202,8 +202,13 @@ export function startMockV2({ features = ALL_FEATURES, maxFrameBody = 16 * 1024 
         psubs.get(k).add(conn.sock); conn.pchans.add(k);
         out = reply(REPLY.OK, Buffer.alloc(0), o); break;
       case OP.UNSUBSCRIBE:
-        if (k) { subs.get(k)?.delete(conn.sock); conn.chans.delete(k); }
-        else { for (const c of conn.chans) subs.get(c)?.delete(conn.sock); conn.chans.clear(); }
+        if (k) {
+          subs.get(k)?.delete(conn.sock); conn.chans.delete(k);
+          psubs.get(k)?.delete(conn.sock); conn.pchans.delete(k);
+        } else {
+          for (const c of conn.chans) subs.get(c)?.delete(conn.sock); conn.chans.clear();
+          for (const c of conn.pchans) psubs.get(c)?.delete(conn.sock); conn.pchans.clear();
+        }
         out = reply(REPLY.OK, Buffer.alloc(0), o); break;
       case OP.CHANNELS: {
         const pat = k ?? "";
@@ -430,7 +435,11 @@ export function startMockV2({ features = ALL_FEATURES, maxFrameBody = 16 * 1024 
         if (conn.quit) { sock.write(Buffer.concat(out)); sock.end(); return; }
       }
       buf = off < buf.length ? Buffer.from(buf.subarray(off)) : Buffer.alloc(0);
-      if (out.length) sock.write(Buffer.concat(out));
+      if (out.length) {
+        const payload = Buffer.concat(out);
+        if (delayMs > 0) setTimeout(() => { if (!sock.destroyed) sock.write(payload); }, delayMs);
+        else sock.write(payload);
+      }
     });
     sock.on("close", () => {
       for (const c of conn.chans) subs.get(c)?.delete(sock);

@@ -46,6 +46,12 @@ bytes; values (`SET` value, `PUBLISH` message) 1–4096 bytes.
 Validated client-side before sending.
 Counters are JS numbers (exact to 2^53).
 
+The v1 client speaks the line protocol only: `protocol: 2` (the
+interim HELLO 2 verb-frame protocol) is superseded, not served by
+the server, and rejects immediately — binary values live in
+`beat-js/v2` below. A throwing pub/sub handler never kills the
+subscription; it is routed to `onError` in the subscribe options.
+
 ## Extensible commands
 
 `client.command(name, ...args)` sends any protocol verb and parses
@@ -165,7 +171,8 @@ after checkout + Node 24 + Zig 0.17.1 install; kept here, not in
 ## Test
 
 ```sh
-node --test test/sdk.test.mjs                       # mock protocol server
+npm test                                            # v1 + v2 + audit suites (mocks)
+node --test test/sdk.test.mjs                       # v1 mock protocol server
 BEAT_ADDR=127.0.0.1:5555 node --test test/sdk.test.mjs   # real server
 BEAT_TLS_ADDR=... BEAT_TLS_CA=... BEAT_TLS_CERT=... BEAT_TLS_KEY=... \
   node --test test/sdk.test.mjs                     # + mTLS
@@ -197,6 +204,16 @@ await c.incrBy("visits", 1, { idempotencyKey: ClientV2.idempotencyKey() });
 const results = await c.batch(new BatchV2().get("greeting").incr("visits"));
 const sub = await c.subscribe("news", (m) => console.log(m.seq, m.message));
 ```
+
+Per-op `signal`/`timeoutMs` are honored on every path, including
+concurrent auto-batched and pool-burst ops (one shared deadline
+timer per client) and pipeline/batch (outer opts; per-sub-op
+timeout/signal/meta/id inside a pipeline/batch reject instead of
+being silently ignored). Aborting before an op is flushed removes
+it and keeps the connection; aborting after flush, or a timeout,
+kills the connection (stream desync) — but an abort that fires
+after the op settled is a no-op. A throwing push/gap handler is
+routed to `onPushError` and never kills the connection.
 
 Errors are `BeatV2Error`/`ServerErrorV2` with `code`, `codeName`,
 `executionState` (`NOT_EXECUTED` / `MAYBE_COMMITTED` / `EXECUTED_PARTIAL` /
@@ -250,6 +267,7 @@ number: with limits raised (`ulimit -n`, `ip_local_port_range`,
 Every level holds all connections open at once; the bench exits
 nonzero if any level is not fully held with zero errors.
 
-Tests: `npm run test:v2` (golden vectors + mock). Real server:
+Tests: `npm test` (v1 + v2 + audit regressions, mocks) or
+`npm run test:v2` (golden vectors + mock). Real server:
 `BEAT_ADDR=127.0.0.1:5555 node test/real-v2.mjs`. Bench vs raw:
 `npm run bench:v2` (see `bench/RESULTS-v2.md`).

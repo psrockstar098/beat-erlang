@@ -1,6 +1,7 @@
 // Compile-time API surface checks (not run). Verify with:
 //   npx -p typescript tsc --noEmit --strict --target es2022 \
 //     --module nodenext --moduleResolution nodenext test/types.ts
+import { ClientV2, PoolV2, BatchV2, connectV2 } from "../src/v2.js";
 import {
   Client, Pool, Batch, connect, connectWithBackoff, subscribe,
   cmd, getCmd, setCmd, kind, dialRetryable, validToken, defaultBackoff,
@@ -32,6 +33,12 @@ async function checks(): Promise<void> {
   const existed: boolean = await c.del("k");
   void existed;
   await c.ping();
+  const hashAll: Record<string, string> = await c.hgetAll("h");
+  void hashAll;
+  const chans: string[] = await c.channels("news*");
+  void chans;
+  const hb = new Batch().hset("h", "f", "v").hgetAll("h").channels();
+  await c.pipelineBatch(hb);
 
   const results: PipelineResult[] = await c.pipeline([setCmd("k", "v"), getCmd("k"), cmd("CARD", "s")]);
   for (const r of results) {
@@ -70,5 +77,18 @@ async function checks(): Promise<void> {
   await c.close();
   const closed: boolean = c.closed;
   void closed;
+
+  const v2: ClientV2 = await connectV2({ addr: "127.0.0.1:5555", decode: "utf8",
+    onPushError: (e) => void e });
+  const b2 = new BatchV2().hSet("h", "f", "v").hGetAll("h").scan("pre")
+    .members("s", { cursor: 0n, count: 10, quiet: true }).channels().stats();
+  await v2.batch(b2);
+  const pool2 = await PoolV2.create({ addr: "127.0.0.1:5555", size: 2 });
+  const delN: number = await pool2.del("k");
+  void delN;
+  const pubN: number = await pool2.publish("chan", "msg");
+  void pubN;
+  await pool2.close();
+  await v2.close();
 }
 void checks;

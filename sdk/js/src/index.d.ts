@@ -41,6 +41,11 @@ export interface ConnectOptions {
   tls?: TLSSocketOptions | null; // mTLS: {ca, cert, key, servername, rejectUnauthorized}
   signal?: AbortSignal | null;
   localAddress?: string; // source IP to bind (ephemeral-port spread at many conns)
+  /** v1 line protocol only. protocol:2 (interim HELLO 2 framing) is
+   *  not served by the server and rejects; use ClientV2 from beat-js/v2. */
+  protocol?: 1;
+  pattern?: boolean; // subscribe(): PSUBSCRIBE glob instead of SUBSCRIBE
+  onError?: (err: unknown) => void; // subscribe(): handler-throw sink
 }
 /** Per-operation bound; mid-op abort/timeout kills the connection (reply-stream desync). A pre-aborted signal sends nothing. */
 export interface OpOptions { signal?: AbortSignal; timeoutMs?: number }
@@ -69,6 +74,13 @@ export function cardCmd(key: string): Cmd;
 export function membersCmd(key: string): Cmd;
 export function incrByCmd(key: string, delta: number): Cmd;
 export function decrCmd(key: string): Cmd;
+export function hsetCmd(key: string, field: string, value: string | number): Cmd;
+export function hgetCmd(key: string, field: string): Cmd;
+export function hdelCmd(key: string, field: string): Cmd;
+export function hgetAllCmd(key: string): Cmd;
+export function hlenCmd(key: string): Cmd;
+export function hincrByCmd(key: string, field: string, delta: number): Cmd;
+export function channelsCmd(pattern?: string): Cmd;
 
 /** Generic reply: string, integer, null (missing), or nested array. */
 export type ReplyValue = string | number | null | ReplyValue[];
@@ -93,6 +105,13 @@ export class Batch {
   publish(channel: string, message: string): this; card(key: string): this;
   members(key: string): this; incrBy(key: string, delta: number): this;
   decr(key: string): this;
+  hset(key: string, field: string, value: string | number): this;
+  hget(key: string, field: string): this;
+  hdel(key: string, field: string): this;
+  hgetAll(key: string): this;
+  hlen(key: string): this;
+  hincrBy(key: string, field: string, delta: number): this;
+  channels(pattern?: string): this;
   command(name: string, ...args: Array<string | number>): this;
   reset(): this;
 }
@@ -128,6 +147,13 @@ export class Client {
   members(key: string, opts?: OpOptions): Promise<string[]>;
   incrBy(key: string, delta: number, opts?: OpOptions): Promise<number>;
   decr(key: string, opts?: OpOptions): Promise<number>;
+  hset(key: string, field: string, value: string | number, opts?: OpOptions): Promise<boolean>;
+  hget(key: string, field: string, opts?: OpOptions): Promise<string | null>;
+  hdel(key: string, field: string, opts?: OpOptions): Promise<boolean>;
+  hgetAll(key: string, opts?: OpOptions): Promise<Record<string, string>>;
+  hlen(key: string, opts?: OpOptions): Promise<number>;
+  hincrBy(key: string, field: string, delta: number, opts?: OpOptions): Promise<number>;
+  channels(pattern?: string, opts?: OpOptions): Promise<string[]>;
 }
 
 /** Pool dial options plus bounds. `dial` overrides how clients are created (tests, custom TLS). */
