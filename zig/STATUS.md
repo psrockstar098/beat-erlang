@@ -1,13 +1,15 @@
 # Zig side — status
 
-Updated 2026-12-12. Everything here was actually run; nothing claimed from
+Updated 2026-12-14 (ultra-server local pass; see
+`bench/results/ultra-server-20261214.md`). Everything here was actually run; nothing claimed from
 code-reading alone.
 
 ## State
 
 - Builds with Zig 0.17.1: `cd zig && zig build -j2`
-- Unit tests **49 passed, 3 skipped** (direct test binary; `zig build test` runner hangs in
-  the dev VM sandbox, works in CI)
+- Unit tests **98 passed, 3 skipped** (`zig build test --summary all`, 2026-12-14;
+  zero-alloc SET overwrite, pub/sub prefix index + O(n) publish —
+  frame-bench allocs/op 0.333 -> 0.000, psub publish ~11x at 1000 patterns)
 - Smoke suites pass: `beat-test smoke` (protocol, crash isolation, SIGKILL
   durability, replication, mTLS), `beat-test multi` (cross-shard),
   `beat-test vm` (VM trap/fuel/hot-swap/SIGKILL)
