@@ -15,6 +15,7 @@ from beat_v2 import (  # noqa: E402
     decode_hello_reply, parse_error_body, parse_push_body, parse_array_body,
     ClientV2, PoolV2, BatchV2, AsyncClientV2, AsyncPoolV2, connect_auto,
     BeatV2Error, idempotency_key, maybe_install_uvloop)
+import beat_v2 as _bv2  # noqa: E402
 from mock_v2_server import start_mock  # noqa: E402
 
 
@@ -621,6 +622,69 @@ class OptTest(unittest.TestCase):
             self.assertFalse(maybe_install_uvloop())
         else:
             self.skipTest("uvloop installed; not installing policy in tests")
+
+
+class UltraTest(unittest.TestCase):
+    """Ultra pass: join builders, borrowed TX, deferred lazy storage,
+    small pinned buffers, slots. Behavior must not change."""
+
+    def test_fast_frame_arg_types(self):
+        self.assertEqual(_bv2._fast_frame(2, b"k"),
+                         encode_frame(OP["GET"], b"k"))
+        self.assertEqual(_bv2._fast_frame(3, b"k", bytearray(b"v")),
+                         encode_frame(OP["SET"], b"k", b"v"))
+        self.assertEqual(_bv2._fast_frame(3, b"k", memoryview(b"v")),
+                         encode_frame(OP["SET"], b"k", b"v"))
+        self.assertEqual(_bv2._fast_frame(3, b"k", b"v", quiet=True),
+                         encode_frame(OP["SET"], b"k", b"v", quiet=True))
+
+    def test_lazy_results_no_borrow(self):
+        r = _bv2.LazyResults(3, bytes([1, 1, 1]), bytes([1, 1, 1]),
+                             False, borrow=False)
+        self.assertIsNone(r._slots)
+        self.assertEqual(r.values(), [None, None, None])
+        self.assertEqual(r[0], (True, None))
+        self.assertEqual(list(r), [(True, None)] * 3)
+        r[1] = (True, "x")
+        self.assertEqual(r[1], (True, "x"))
+        self.assertEqual(r.values(), [None, "x", None])
+
+    def test_shared_op_records_and_slots(self):
+        b = BatchV2().get("a").get("b").set("k", "v")
+        self.assertIs(b.ops[0], b.ops[1])
+        c = ClientV2(port=1)
+        self.assertFalse(hasattr(c, "__dict__"))
+        self.assertLessEqual(len(c._rbuf), 65536)
+        self.assertLessEqual(len(c._rx), 16384)
+        a = AsyncClientV2(port=1)
+        self.assertFalse(hasattr(a, "__dict__"))
+        self.assertLessEqual(len(a._rx), 16384)
+
+    def test_large_value_and_mset_parts_roundtrip(self):
+        srv, port = start_mock()
+        try:
+            c = ClientV2.connect(port=port)
+            big = b"y" * 300000          # > _rbuf: grow-in-place lane
+            c.set("big", big)
+            self.assertEqual(c.get("big"), big)
+            self.assertLessEqual(len(c._rbuf), 65536)  # shrunk back
+            # MSET with a large value among small ones (parts join)
+            pairs = [("a", b"1"), ("big2", big), ("z", b"2")]
+            self.assertEqual(c.set_many(pairs), 3)
+            self.assertEqual(c.get_many(["a", "big2", "z"]),
+                             [b"1", big, b"2"])
+            # borrowed-TX sync pipeline/batch/write_pipeline
+            r = c.pipeline(BatchV2().gets(["a", "z"]))
+            self.assertEqual(r.values(), [b"1", b"2"])
+            r = c.batch(BatchV2().gets(["a", "z"]))
+            self.assertEqual(r.values(), [b"1", b"2"])
+            c.write_pipeline(BatchV2().sets(
+                [("q", b"w")], quiet=True))
+            self.assertEqual(c.get("q"), b"w")
+            c.close()
+        finally:
+            srv.close()
+
 
 
 if __name__ == "__main__":
