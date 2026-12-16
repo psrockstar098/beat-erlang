@@ -71,7 +71,7 @@ kill-test/failover.
 Two SDKs under `sdk/`, same API shape, each with its own README,
 example, tests and bench results. Both include a BEAT Protocol
 v2.2.1 client (HELLO, BATCH/QUIET, PUSH, extension TLVs, structured
-errors) with opt-in v1 fallback:
+errors):
 
 | SDK | Path |
 |---|---|

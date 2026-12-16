@@ -2,9 +2,8 @@
 // Spec: beat-protocol-design.md v2.2.1 (8-byte header, HELLO negotiation,
 // BATCH/QUIET/PUSH, extension TLVs, durability L0-L3, structured errors).
 //
-// v1 stays in ./index.js untouched. connectAuto() tries v2 HELLO first and
-// falls back to a v1 Client only when the caller allows it (never silently
-// when binary values / auth were required).
+// One SDK client: the binary protocol. (The server still serves the
+// v1 line protocol for other clients; this SDK no longer ships it.)
 //
 // Safety contract (spec 9E/22): mutations are NEVER auto-retried. An IO
 // failure or timeout after the frame was flushed surfaces
@@ -26,7 +25,6 @@
 import net from "node:net";
 import tls from "node:tls";
 import { randomBytes } from "node:crypto";
-import { Client as ClientV1 } from "./index.js";
 
 export const OP = Object.freeze({
   HELLO: 0x00, PING: 0x01, GET: 0x02, SET: 0x03, DEL: 0x04, INCR: 0x05,
@@ -924,7 +922,6 @@ function normalizeOpts(o = {}) {
     featuresRequired: o.featuresRequired ?? 0, clientId: o.clientId ?? null,
     clientName: o.clientName ?? null, authToken: o.authToken ?? null,
     allowInsecureAuth: !!o.allowInsecureAuth, authAlways: !!o.authAlways,
-    allowV1Fallback: !!o.allowV1Fallback,
     autoReconnect: !!o.autoReconnect, autoBatch: o.autoBatch !== false,
     maxPending, maxQueue,
     signal: o.signal ?? null,
@@ -2588,7 +2585,7 @@ export class ClientV2 {
     const queueCap = maxQueue ?? this.#opts.maxQueue;
     await this.#ensure();
     if (!(this.hello.features & FEATURE.PUSH_SAME_CONN)) {
-      const dedicated = await ClientV2.connect({ ...this.#opts, allowV1Fallback: false });
+      const dedicated = await ClientV2.connect({ ...this.#opts });
       const sub = await dedicated.subscribe(channel, onMessage, { pattern, maxQueue });
       const innerClose = sub.close.bind(sub);
       sub.close = async () => { await innerClose(); await dedicated.close(); };
@@ -2871,24 +2868,6 @@ for (const m of ["ping","getString","incrBy","decrBy","setCtr",
 
 export function connectV2(opts) { return ClientV2.connect(opts); }
 
-/**
- * Try v2; on VERSION/HELLO-timeout/close-during-HELLO fall back to v1 only
- * if allowV1Fallback and no binary/auth requirement was declared.
- * Returns ClientV2 (protocolVersion 2) or v1 Client (protocolVersion 1).
- */
-export async function connectAuto(opts = {}) {
-  const o = normalizeOpts(opts);
-  try { return await ClientV2.connect(opts); }
-  catch (e) {
-    const downgrade = e.code === 4 || e.kind === "version" ||
-      (e.kind === "timeout" && /HELLO/.test(e.message));
-    if (!downgrade || !o.allowV1Fallback) throw e;
-    if (o.authToken) throw e; // never silent downgrade with auth (spec 6/23)
-    const c = await ClientV1.connect({ host: o.host, port: o.port,
-      timeoutMs: o.timeoutMs, tls: o.tls, localAddress: o.localAddress,
-      signal: o.signal, maxPending: o.maxPending, maxQueue: o.maxQueue });
-    c.protocolVersion = 1;
-    return c;
-  }
-}
+/** Alias of connectV2 (kept name; no v1 fallback). */
+export function connectAuto(opts = {}) { return ClientV2.connect(opts); }
 export default { ClientV2, PoolV2, BatchV2, connectV2, connectAuto, BeatV2Error, ServerErrorV2, OP, REPLY, FLAG, FEATURE, ERR };

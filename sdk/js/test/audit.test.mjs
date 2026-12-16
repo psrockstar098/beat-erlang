@@ -6,100 +6,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import net from "node:net";
 import {
-  connect, subscribe, Pool, getCmd, kind,
-} from "../src/index.js";
-import {
   ClientV2, PoolV2, BatchV2, encodeFrame, OP, FEATURE, ALL_FEATURES,
 } from "../src/protocol.js";
-import { startMock } from "./mock-server.mjs";
 import { startMockV2 } from "./mock-protocol-server.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-// ------------------------------------------------------------------ v1
-test("v1 audit: mutated cmd object does not resend stale line", async () => {
-  const mock = await startMock();
-  const c = await connect({ port: mock.port, timeoutMs: 2000 });
-  await c.set("pa", "A"); await c.set("pb", "B");
-  const cmdObj = getCmd("pa");
-  assert.equal(await c.commandOpts(cmdObj), "A");
-  cmdObj.args[0] = "pb"; // in-place mutation must not hit the line cache
-  assert.equal(await c.commandOpts(cmdObj), "B");
-  await c.close(); await mock.close();
-});
-
-test("v1 audit: NaN key and 1e21 delta rejected locally, conn usable", async () => {
-  const mock = await startMock();
-  const c = await connect({ port: mock.port, timeoutMs: 2000 });
-  await assert.rejects(c.get(NaN), (e) => kind(e) === "invalid_token");
-  await assert.rejects(c.get(Infinity), (e) => kind(e) === "invalid_token");
-  // 1e21 stringifies to "1e+21": sending it desynced the reply stream.
-  await assert.rejects(c.incrBy("ctr", 1e21), (e) => kind(e) === "invalid_token");
-  await assert.rejects(c.expire("k", 1e21), (e) => kind(e) === "invalid_token");
-  await c.ping();
-  await c.close(); await mock.close();
-});
-
-test("v1 audit: hgetAll __proto__ field is an own property", async () => {
-  const mock = await startMock();
-  const c = await connect({ port: mock.port, timeoutMs: 2000 });
-  await c.hset("h", "__proto__", "polluted");
-  const all = await c.hgetAll("h");
-  assert.equal(Object.hasOwn(all, "__proto__"), true);
-  assert.equal(all["__proto__"], "polluted");
-  assert.equal({}.polluted, undefined);
-  await c.close(); await mock.close();
-});
-
-test("v1 audit: bad addr/port reject as BeatError, not RangeError", async () => {
-  await assert.rejects(connect({ addr: "127.0.0.1" }),
-    (e) => kind(e) === "invalid_token");
-  await assert.rejects(connect({ host: "127.0.0.1", port: 99999 }),
-    (e) => kind(e) === "invalid_token");
-  await assert.rejects(connect({ host: "127.0.0.1", port: NaN }),
-    (e) => kind(e) === "invalid_token");
-});
-
-test("v1 audit: subscribe message with spaces + handler throw isolation", async () => {
-  const srv = net.createServer((sock) => {
-    sock.on("data", (d) => {
-      if (d.toString().startsWith("SUBSCRIBE"))
-        sock.write("+OK\n! chan hello world again\n");
-    });
-  });
-  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
-  const errors = [], msgs = [];
-  const sub = await subscribe(
-    { host: "127.0.0.1", port: srv.address().port, timeoutMs: 1000,
-      onError: (e) => errors.push(e.message) },
-    "chan", (msg, ch) => { msgs.push([ch, msg]); throw new Error("handler boom"); });
-  await sleep(80);
-  assert.deepEqual(msgs, [["chan", "hello world again"]]);
-  assert.deepEqual(errors, ["handler boom"]);
-  assert.equal(sub.closed, false);
-  await sub.close(); srv.close();
-});
-
-test("v1 audit: pool size validated; acquire bound covers checkout ping", async () => {
-  assert.throws(() => new Pool({ size: 0 }), (e) => kind(e) === "invalid_token");
-  assert.throws(() => new Pool({ size: 2.5 }), (e) => kind(e) === "invalid_token");
-  // Fake client whose ping takes 120ms: acquire timeout must fire
-  // during checkout, and the landed client must return to idle
-  // (not leak as a phantom checkout).
-  const fake = () => ({
-    closed: false,
-    ping: () => sleep(120),
-    close: async () => {},
-  });
-  const pool = await Pool.create({ size: 1, prewarm: true, pingOnAcquire: true, dial: async () => fake() });
-  await assert.rejects(pool.acquire({ timeoutMs: 20 }),
-    (e) => kind(e) === "timeout");
-  await sleep(200);
-  assert.equal(pool.idle, 1);
-  const c = await pool.acquire({ timeoutMs: 1000 });
-  pool.release(c);
-  await pool.close();
-});
 
 // ------------------------------------------------------------------ v2
 test("v2 audit: abort after settle does not kill the client", async () => {
@@ -270,88 +181,6 @@ test("v2 audit: close is bounded when peer never replies", async () => {
   await c.close();
   assert.ok(Date.now() - t0 < 2500, `close took ${Date.now() - t0}ms`);
   await mock.close();
-});
-
-// ------------------------------------------------- audit2: bounds
-// Backpressure, iterator caps, and batch-mutation cache safety
-// (2026-12-14 second pass). Each test pins a previously-unbounded
-// or stale-replay path.
-import { Batch, getCmd as getCmdV1, setCmd as setCmdV1 } from "../src/index.js";
-
-test("v1 audit2: maxPending bounds slots, pipeline counts sub-ops", async () => {
-  const mock = await startMock({ delayMs: 60 });
-  const c = await connect({ port: mock.port, timeoutMs: 2000, maxPending: 4 });
-  await c.set("k", "v");
-  const inflight = [c.get("k"), c.get("k"), c.get("k"), c.get("k")];
-  assert.equal(c.pendingCount, 4);
-  await assert.rejects(c.get("k"), (e) => kind(e) === "overloaded");
-  await assert.rejects(
-    c.pipeline([getCmdV1("k"), getCmdV1("k"), getCmdV1("k"), getCmdV1("k"), getCmdV1("k")]),
-    (e) => kind(e) === "overloaded"); // 5 slots > cap alone
-  assert.deepEqual(await Promise.all(inflight), ["v", "v", "v", "v"]);
-  assert.equal(c.pendingCount, 0); // slots released, cap not leaked
-  const r = await c.pipeline([getCmdV1("k"), getCmdV1("k")]);
-  assert.deepEqual(r.map((x) => x.value), ["v", "v"]);
-  assert.equal(c.pendingCount, 0);
-  await assert.rejects(connect({ port: mock.port, maxPending: -1 }),
-    (e) => kind(e) === "invalid_token");
-  await assert.rejects(connect({ port: mock.port, maxQueue: 1.5 }),
-    (e) => kind(e) === "invalid_token");
-  await c.close(); await mock.close();
-});
-
-test("v1 audit2: Batch field mutation cannot replay stale payload", async () => {
-  const mock = await startMock();
-  const c = await connect({ port: mock.port, timeoutMs: 2000 });
-  await c.set("ba", "A"); await c.set("bb", "B");
-  const batch = new Batch().get("ba");
-  assert.equal((await c.pipelineBatch(batch))[0].value, "A");
-  batch.cmds[0].args[0] = "bb"; // direct field mutation, no version bump
-  assert.equal((await c.pipelineBatch(batch))[0].value, "B");
-  batch.cmds.push(getCmdV1("ba")); // direct array mutation
-  const r = await c.pipelineBatch(batch);
-  assert.deepEqual(r.map((x) => x.value), ["B", "A"]);
-  batch.cmds[0] = setCmdV1("ba", "A2"); // replace a cmd object
-  const r2 = await c.pipelineBatch(batch);
-  assert.equal(r2[1].value, "A2");
-  await c.close(); await mock.close();
-});
-
-test("v1 audit2: iterator queue overflow closes with overloaded", async () => {
-  const srv = net.createServer((sock) => {
-    sock.on("data", (d) => {
-      if (d.toString().startsWith("SUBSCRIBE"))
-        sock.write("+OK\n! chan m1\n! chan m2\n! chan m3\n! chan m4\n");
-    });
-    sock.on("error", () => {});
-  });
-  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
-  const errors = [];
-  const sub = await subscribe(
-    { host: "127.0.0.1", port: srv.address().port, timeoutMs: 1000, maxQueue: 2,
-      onError: (e) => errors.push(e.kind) },
-    "chan", () => {});
-  await sleep(80);
-  assert.equal(sub.closed, true); // overflow closed it, not unbounded growth
-  assert.deepEqual(errors, ["overloaded"]);
-  const it = sub[Symbol.asyncIterator]();
-  assert.equal((await it.next()).value.message, "m1"); // buffered drains first
-  assert.equal((await it.next()).value.message, "m2");
-  await assert.rejects(it.next(), (e) => kind(e) === "overloaded");
-  srv.closeAllConnections?.(); srv.close();
-});
-
-test("v1 audit2: pool waiter queue is bounded", async () => {
-  const fake = () => ({ closed: false, ping: async () => {}, close: async () => {} });
-  const pool = await Pool.create({ size: 1, prewarm: true, maxWaiters: 1,
-    dial: async () => fake() });
-  const held = await pool.acquire();
-  const waiter = pool.acquire(); // the one allowed waiter
-  await assert.rejects(pool.acquire(), (e) => kind(e) === "pool_exhausted");
-  pool.release(held);
-  const got = await waiter;
-  pool.release(got);
-  await pool.close();
 });
 
 test("v2 audit2: maxPending bounds slots; overloaded is NOT_EXECUTED", async () => {

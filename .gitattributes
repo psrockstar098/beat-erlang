@@ -1,0 +1,10 @@
+# Language stats should reflect the shipped library/SDK source, not
+# test, bench, or example code.
+sdk/js/test/** linguist-vendored
+sdk/js/bench/** linguist-vendored
+sdk/js/example/** linguist-vendored
+sdk/python/test_*.py linguist-vendored
+sdk/python/bench/** linguist-vendored
+sdk/python/example.py linguist-vendored
+bench/** linguist-vendored
+zig/tests/** linguist-vendored

@@ -304,18 +304,11 @@ class Integration(unittest.TestCase):
         finally:
             srv.close()
 
-    def test_v1_fallback(self):
+    def test_no_v1_fallback(self):
         srv, port = start_mock(mode="v1")
         try:
             with self.assertRaises(BeatV2Error):
                 ClientV2.connect(port=port, hello_timeout=0.3)
-            c = connect_auto(port=port, hello_timeout=0.3,
-                             allow_v1_fallback=True)
-            import beat as beat_v1
-            self.assertIsInstance(c, beat_v1.Client)
-            c.set("k", "v")
-            self.assertEqual(c.get("k"), b"v")
-            c.close()
             with self.assertRaises(BeatV2Error):
                 connect_auto(port=port, hello_timeout=0.3)
         finally:

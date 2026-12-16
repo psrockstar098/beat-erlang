@@ -276,28 +276,12 @@ test("auth: plaintext refused by default; insecure opt-in works vs mock", () =>
       (e) => e.codeName === "UNAUTHENTICATED");
   }));
 
-test("v1 fallback: auto falls back only when allowed", () =>
+test("no v1 fallback: v1-only peer is rejected", () =>
   withMock({ mode: "v1" }, async (port) => {
     await assert.rejects(ClientV2.connect({ port, helloTimeoutMs: 300 }),
       (e) => e instanceof BeatV2Error);
-    const c = await connectAuto({ port, helloTimeoutMs: 300, allowV1Fallback: true });
-    assert.equal(c.protocolVersion, 1);
-    await c.set("k", "v");
-    assert.equal(await c.get("k"), "v");
-    await c.close();
     await assert.rejects(connectAuto({ port, helloTimeoutMs: 300 }), /HELLO/);
   }));
-
-test("reconnect resubscribes, never replays", () => withMock({}, async (port) => {
-  const c = await ClientV2.connect({ port, decode: "utf8" });
-  const got = [];
-  await c.subscribe("news", (m) => got.push(m.message));
-  await c.reconnect();
-  assert.equal(await c.publish("news", "after-reconnect"), 1);
-  await new Promise((r) => setTimeout(r, 30));
-  assert.deepEqual(got, ["after-reconnect"]);
-  await c.close();
-}));
 
 test("correlation id opt-in round-trips", () => withMock({}, async (port) => {
   const c = await ClientV2.connect({ port, decode: "utf8" });

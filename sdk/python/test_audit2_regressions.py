@@ -14,7 +14,6 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "bench"))
-import beat  # noqa: E402
 import beat_protocol as beat_v2  # noqa: E402
 from beat_protocol import (BatchV2, BeatV2Error, ClientV2, PoolV2,  # noqa: E402
                      AsyncClientV2, AsyncPoolV2)
@@ -269,68 +268,6 @@ class V2Mock(unittest.TestCase):
         asyncio.run(run())
 
 
-class V1Unit(unittest.TestCase):
-    def _fake_client(self, buf):
-        c = object.__new__(beat.Client)
-        c._buf = bytearray(buf)
-        c._decode = False
-        c._sock, peer = socket.socketpair()
-        peer.close()
-        return c
-
-    def test_pipeline_fast_bulk_validation(self):
-        c = self._fake_client(b"$-2\n")
-        with self.assertRaises(beat.PipelineError):
-            c._pipeline_fast(1, [beat._BULK])
-        c = self._fake_client(b"+OK\n")
-        # +OK for a bulk op keeps the payload, not True.
-        self.assertEqual(c._pipeline_fast(1, [beat._BULK]), [b"OK"])
-        c = self._fake_client(b"+OK\n$-1\n$v\n")
-        self.assertEqual(
-            c._pipeline_fast(3, [beat._OK, beat._BULK, beat._BULK]),
-            [True, None, b"v"])
-
-
-class V1Mock(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.srv, cls.port = start_mock("v1")
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.srv.close()
-
-    def test_subscription_recv_zero_timeout_polls(self):
-        sub = beat.subscribe(b"audit2-v1", "127.0.0.1", self.port,
-                             timeout=5)
-        with self.assertRaises(beat.BeatTimeout):
-            sub.recv(timeout=0)
-        with self.assertRaises(beat.InvalidToken):
-            sub.recv(timeout=float("nan"))
-        sub.close()
-
-    def test_reply_line_cap(self):
-        srv = socket.socket()
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("127.0.0.1", 0))
-        srv.listen(1)
-        port = srv.getsockname()[1]
-
-        def serve():
-            conn, _ = srv.accept()
-            conn.recv(4096)
-            try:
-                conn.sendall(b"$" + b"x" * (2 << 20))  # no newline
-            except OSError:
-                pass
-            conn.close()
-            srv.close()
-
-        threading.Thread(target=serve, daemon=True).start()
-        c = beat.connect("127.0.0.1", port, timeout=5)
-        with self.assertRaises(beat.ProtocolError):
-            c.get(b"k")
-        c.close()
 
 
 if __name__ == "__main__":

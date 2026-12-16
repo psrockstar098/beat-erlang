@@ -127,9 +127,10 @@ framing, HELLO negotiation with directional limits, BATCH envelope,
 QUIET, PUSH with per-channel seq/epoch, extension TLVs for
 durability L0–L3 / deadline / idempotency, structured errors with
 `execution_state` (`NOT_EXECUTED` / `MAYBE_COMMITTED` /
-`EXECUTED_PARTIAL` / `EXECUTED_FAILED`). The v1 clients are
-unchanged; auto-connect falls back to v1 only when the caller
-allows it, never silently with an auth token. BATCH is an envelope
+`EXECUTED_PARTIAL` / `EXECUTED_FAILED`). One client per SDK: the v1 line-protocol
+clients were removed 2026-12-16 (server still serves v1 for other
+clients); `connectAuto`/`connect_auto` are aliases of the protocol
+connect, with no fallback. BATCH is an envelope
 with one WAL barrier, **not** a transaction. AUTH is refused over
 plaintext unless explicitly allowed for loopback dev. Spec:
 [protocol-v2.md](protocol-v2.md).

@@ -2,8 +2,8 @@
 
 Spec: beat-protocol-design.md v2.2.1 (8-byte header, HELLO negotiation,
 BATCH/QUIET/PUSH, extension TLVs, durability L0-L3, structured errors).
-v1 stays in beat.py untouched; connect_auto() falls back to it only when
-the caller allows (never silently with auth/binary requirements).
+One SDK client: the binary protocol. (The server still serves the
+v1 line protocol for other clients; this SDK no longer ships it.)
 
 Safety contract (spec 9E/22): mutations are NEVER auto-retried. IO failure
 or timeout after the frame was flushed surfaces
@@ -1939,7 +1939,7 @@ def _ssl_context(tls_ca=None, tls_cert=None, tls_key=None, tls_servername=None,
 class _Base:
     __slots__ = ("host", "port", "timeout", "hello_timeout", "decode",
                  "features_required", "client_id", "client_name",
-                 "auth_token", "allow_insecure_auth", "allow_v1_fallback",
+                 "auth_token", "allow_insecure_auth",
                  "auto_reconnect", "on_push", "on_gap", "use_tls", "_tls",
                  "hello", "protocol_version", "last_meta", "_subs",
                  "_seq_seen", "_push_cache", "_next_id", "_hot_get",
@@ -1951,7 +1951,7 @@ class _Base:
     def __init__(self, host="127.0.0.1", port=5555, *, addr=None, timeout=None,
                  hello_timeout=1.0, decode="bytes", features_required=0,
                  client_id=None, client_name=None, auth_token=None,
-                 allow_insecure_auth=False, allow_v1_fallback=False,
+                 allow_insecure_auth=False,
                  auto_reconnect=False, on_push=None, on_gap=None,
                  tls_ca=None, tls_cert=None, tls_key=None,
                  tls_servername=None, tls_insecure=False, use_tls=False,
@@ -2001,7 +2001,6 @@ class _Base:
         self.client_id, self.client_name = client_id, client_name
         self.auth_token = auth_token
         self.allow_insecure_auth = allow_insecure_auth
-        self.allow_v1_fallback = allow_v1_fallback
         self.auto_reconnect = auto_reconnect
         self.on_push, self.on_gap = on_push, on_gap
         self.use_tls = use_tls or bool(tls_ca or tls_cert)
@@ -5957,37 +5956,10 @@ for _m in ("ping", "get_string", "incrby", "decrby",
 
 
 def connect_v2(*a, **kw):
-    """Dial + HELLO one sync ClientV2. No silent v1 downgrade (see connect_auto)."""
+    """Dial + HELLO one sync ClientV2."""
     return ClientV2.connect(*a, **kw)
 
 
 def connect_auto(*a, **kw):
-    """Try v2; fall back to v1 beat.Client only if allow_v1_fallback."""
-    try:
-        return ClientV2.connect(*a, **kw)
-    except BeatV2Error as e:
-        downgrade = e.code == 4 or e.kind == "version" or \
-            (e.kind == "timeout" and "HELLO" in str(e))
-        if not downgrade or not kw.get("allow_v1_fallback"):
-            raise
-        # Never silently drop a security/feature requirement in the
-        # downgrade: auth, TLS, or required features mean v2 or fail.
-        if kw.get("auth_token") or kw.get("use_tls") or kw.get("tls_ca") \
-                or kw.get("tls_cert") or kw.get("features_required"):
-            raise
-        import beat as beat_v1
-        host = kw.get("host", a[0] if a else "127.0.0.1")
-        port = kw.get("port", a[1] if len(a) > 1 else 5555)
-        addr = kw.get("addr")
-        v1_kw = {}
-        if kw.get("timeout") is not None:
-            v1_kw["timeout"] = kw["timeout"]
-        if kw.get("decode") == "utf8":
-            v1_kw["decode_responses"] = True
-        c = beat_v1.connect(host, port, addr=addr, **v1_kw) \
-            if addr else beat_v1.connect(host, port, **v1_kw)
-        try:
-            c.protocol_version = 1
-        except AttributeError:
-            pass  # v1 Client uses __slots__; isinstance check distinguishes
-        return c
+    """Alias of connect_v2 (kept name; no v1 fallback)."""
+    return ClientV2.connect(*a, **kw)

@@ -14,129 +14,12 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "bench"))
-import beat  # noqa: E402
 import beat_protocol as beat_v2  # noqa: E402
 from beat_protocol import (BatchV2, BeatV2Error, ClientV2, PoolV2,  # noqa: E402
                      AsyncClientV2, AsyncPoolV2)
 from mock_protocol_server import start_mock  # noqa: E402
 
 
-class V1Unit(unittest.TestCase):
-    def test_verb_injection_rejected(self):
-        # A verb with a space/newline would inject extra commands.
-        for verb in (b"GET k\nSET x y", b"", b"GET K", "GET\nPING"):
-            with self.assertRaises(beat.InvalidToken):
-                beat._build_line(beat._as_bytes(verb).upper(), ())
-
-    def test_subclasses_accepted(self):
-        class B(bytes):
-            pass
-
-        class S(str):
-            pass
-        self.assertEqual(beat._token(B(b"k")), b"k")
-        self.assertEqual(beat._token(S("k")), b"k")
-
-    def test_strict_reply_ints(self):
-        for line in (b"*-1", b"$-2", b":1_0", b": 1", b":+1"):
-            with self.assertRaises(beat.ProtocolError, msg=line):
-                beat._parse_reply(line, beat._GENERIC, False)
-
-    def test_backoff_validation(self):
-        for kw in ({"attempts": 0}, {"attempts": True},
-                    {"initial": -1}, {"jitter": 2}):
-            with self.assertRaises(beat.InvalidToken, msg=kw):
-                beat.Backoff(**kw)
-
-    def test_addr_parsing(self):
-        self.assertEqual(beat._parse_addr("[::1]:5555", None, None),
-                         ("::1", 5555))
-        for bad in ("h:xx", "h:0", "h:70000", ":5555", "host"):
-            with self.assertRaises(beat.InvalidToken, msg=bad):
-                beat._parse_addr(bad, None, None)
-
-
-class V1Mock(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.srv, cls.port = start_mock("v1")
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.srv.close()
-
-    def client(self, **kw):
-        return beat.connect("127.0.0.1", self.port, timeout=5, **kw)
-
-    def test_bytearray_key_and_cache_type_exactness(self):
-        c = self.client()
-        c.set(b"ctr", b"0")
-        self.assertEqual(c.get(bytearray(b"ctr")), b"0")
-        self.assertEqual(c.incrby(b"ctr", 1), 1)
-        # True/1.0 equal 1: must not ride the cached line past
-        # validation.
-        with self.assertRaises(beat.InvalidToken):
-            c.incrby(b"ctr", True)
-        with self.assertRaises(beat.InvalidToken):
-            c.incrby(b"ctr", 1.0)
-        c.close()
-
-    def test_pipeline_input_validation(self):
-        c = self.client()
-        for bad in ([()], ["GET"], [(b"GET k\nPING",)]):
-            with self.assertRaises(beat.InvalidToken, msg=bad):
-                c.pipeline(bad)
-        c.close()
-
-    def test_subscription_timeout_keeps_connection(self):
-        sub = beat.subscribe(b"audit-news", "127.0.0.1", self.port,
-                             timeout=5)
-        with self.assertRaises(beat.BeatTimeout):
-            sub.recv(timeout=0.1)
-        self.assertFalse(sub._client.closed)
-        c = self.client()
-        c.publish(b"audit-news", b"hello")
-        self.assertEqual(sub.recv(timeout=2), (b"audit-news", b"hello"))
-        sub.close()
-        c.close()
-
-    def test_pool_close_wakes_waiter_and_double_release(self):
-        pool = beat.Pool("127.0.0.1", self.port, size=1, timeout=5)
-        held = pool.acquire()
-        errors = []
-
-        def waiter():
-            try:
-                pool.acquire()
-            except BaseException as e:  # noqa: BLE001
-                errors.append(e)
-
-        t = threading.Thread(target=waiter, daemon=True)
-        t.start()
-        t.join(0.2)
-        pool.close()
-        t.join(2)
-        self.assertFalse(t.is_alive(), "waiter hung after pool close")
-        self.assertEqual(len(errors), 1)
-        self.assertIsInstance(errors[0], beat.Closed)
-        pool.release(held)
-        with self.assertRaises(beat.BeatError):
-            pool.release(held)  # double release
-
-    def test_async_pool_close_wakes_waiter(self):
-        async def run():
-            pool = beat.AsyncPool("127.0.0.1", self.port, size=1,
-                                  timeout=5)
-            held = await pool.acquire()
-            waiter = asyncio.ensure_future(pool.acquire())
-            await asyncio.sleep(0.05)
-            pool.close()
-            with self.assertRaises(beat.Closed):
-                await asyncio.wait_for(waiter, 2)
-            pool.release(held)
-            with self.assertRaises(beat.BeatError):
-                pool.release(held)
-        asyncio.run(run())
 
 
 class V2Unit(unittest.TestCase):

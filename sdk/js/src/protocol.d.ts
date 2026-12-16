@@ -163,8 +163,7 @@ export class BatchV2 {
 
 /**
  * Dial + HELLO options. AUTH over plaintext is refused unless
- * allowInsecureAuth (loopback dev). allowV1Fallback is opt-in and
- * never applies silently when an auth token was given.
+ * allowInsecureAuth (loopback dev only).
  */
 export interface ConnectV2Options {
   addr?: string; host?: string; port?: number;
@@ -173,7 +172,7 @@ export interface ConnectV2Options {
   decode?: "buffer" | "utf8";
   featuresRequired?: number; clientId?: Buffer | Uint8Array;
   clientName?: string; authToken?: string | Buffer;
-  allowInsecureAuth?: boolean; allowV1Fallback?: boolean;
+  allowInsecureAuth?: boolean;
   /** AUTH even when the server does not require it. */
   authAlways?: boolean;
   autoReconnect?: boolean;
@@ -325,9 +324,8 @@ export class PoolV2 {
 
 /** Dial + HELLO. Rejects if negotiation fails; no silent v1 downgrade. */
 export function connectV2(opts?: ConnectV2Options | string): Promise<ClientV2>;
-/** Try v2 first; v1 fallback only when allowV1Fallback and no auth token. */
-export function connectAuto(opts?: ConnectV2Options):
-  Promise<ClientV2 | import("./index.js").Client>;
+/** Alias of connectV2 (kept name; no v1 fallback). */
+export function connectAuto(opts?: ConnectV2Options): Promise<ClientV2>;
 declare const _default: {
   ClientV2: typeof ClientV2; PoolV2: typeof PoolV2; BatchV2: typeof BatchV2;
   connectV2: typeof connectV2; connectAuto: typeof connectAuto;
