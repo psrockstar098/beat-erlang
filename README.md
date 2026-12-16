@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/brand/beat-logo-4k-white.png" alt="BEAT logo" width="720">
+<img src="assets/brand/beat-logo-display.png" alt="BEAT logo" width="720">
 
 # Beat
 
@@ -17,7 +17,7 @@ thousands of concurrent connections. Measured, not claimed:
 [![Zig](https://img.shields.io/badge/zig-0.17.1-orange.svg)](https://ziglang.org)
 [![Stars](https://img.shields.io/github/stars/psrockstar098/beat-erlang?style=social)](https://github.com/psrockstar098/beat-erlang/stargazers)
 
-<img src="assets/brand/beat-mascot-4k-transparent.png" alt="BEAT mascot" width="180">
+<img src="assets/brand/beat-mascot-display.png" alt="BEAT mascot" width="180">
 
 </div>
 
