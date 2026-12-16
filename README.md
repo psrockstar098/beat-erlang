@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/brand/beat-logo-4k-white.png" alt="BEAT logo" width="720">
+
 # Beat
 
 ### Erlang-class actors, distribution, and self-healing — in Zig, at 1/20 the memory.
@@ -14,6 +16,8 @@ thousands of concurrent connections. Measured, not claimed:
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Zig](https://img.shields.io/badge/zig-0.17.1-orange.svg)](https://ziglang.org)
 [![Stars](https://img.shields.io/github/stars/psrockstar098/beat-erlang?style=social)](https://github.com/psrockstar098/beat-erlang/stargazers)
+
+<img src="assets/brand/beat-mascot-4k-transparent.png" alt="BEAT mascot" width="180">
 
 </div>
 
@@ -253,3 +257,7 @@ maintainer privately via GitHub.
 ## License
 
 [MIT](LICENSE) © 2026 Dominic Rockson
+
+## Brand
+
+Logo, mascot, icon, and motion assets live in [`assets/brand/`](assets/brand/) — 4K transparent/white PNGs, 2K icon, and the logo/mascot motion MP4/GIF.
