@@ -953,7 +953,7 @@ pub fn configure(store: *Store, config: Config) !*Server {
 }
 
 pub fn serverFor(store: *Store) *Server {
-    return configure(store, .{}) catch @panic("protocol_v2: out of memory creating server");
+    return configure(store, .{}) catch @panic("protocol: out of memory creating server");
 }
 
 /// Literal-prefix bucket key for a pattern: first
@@ -3539,7 +3539,7 @@ fn errorState(data: []const u8) u8 {
     return parseReply(data).body[2];
 }
 
-test "protocol_v2: steady-state allocations per op" {
+test "protocol: steady-state allocations per op" {
     const Counting = struct {
         parent: Allocator,
         allocs: usize = 0,
@@ -3628,10 +3628,10 @@ test "protocol_v2: steady-state allocations per op" {
     try testing.expectEqual(@as(usize, 0), mget_allocs);
 }
 
-test "protocol_v2: golden frame vectors byte-exact" {
+test "protocol: golden frame vectors byte-exact" {
     const rig = try TestRig.init(.{ .epoch = 1 });
     defer rig.deinit();
-    const vectors = @embedFile("protocol_v2_golden");
+    const vectors = @embedFile("protocol_golden");
     var lines = std.mem.splitScalar(u8, vectors, '\n');
     var steps: usize = 0;
     while (lines.next()) |line| {
@@ -3656,7 +3656,7 @@ test "protocol_v2: golden frame vectors byte-exact" {
     try testing.expectEqual(@as(usize, 24), steps);
 }
 
-test "protocol_v2: HELLO negotiation failures and feature enforcement" {
+test "protocol: HELLO negotiation failures and feature enforcement" {
     // Version no overlap -> VERSION + close.
     {
         const rig = try TestRig.init(.{ .epoch = 7 });
@@ -3715,7 +3715,7 @@ test "protocol_v2: HELLO negotiation failures and feature enforcement" {
     }
 }
 
-test "protocol_v2: binary values, empty value vs null, big value" {
+test "protocol: binary values, empty value vs null, big value" {
     const rig = try TestRig.init(.{ .epoch = 7 });
     defer rig.deinit();
     try rig.hello();
@@ -3743,7 +3743,7 @@ test "protocol_v2: binary values, empty value vs null, big value" {
     try testing.expectEqual(@backingInt(ExecState.not_executed), errorState(err_reply));
 }
 
-test "protocol_v2: batch partial failure, quiet sub-ops, tiling" {
+test "protocol: batch partial failure, quiet sub-ops, tiling" {
     const rig = try TestRig.init(.{ .epoch = 7 });
     defer rig.deinit();
     try rig.hello();
@@ -3804,7 +3804,7 @@ test "protocol_v2: batch partial failure, quiet sub-ops, tiling" {
     try testing.expectEqual(@backingInt(ErrorCode.malformed), errorCode(qreply));
 }
 
-test "protocol_v2: QUIET legality and HAS_ID dependency" {
+test "protocol: QUIET legality and HAS_ID dependency" {
     const rig = try TestRig.init(.{ .epoch = 7 });
     defer rig.deinit();
     try rig.hello();
@@ -3831,7 +3831,7 @@ test "protocol_v2: QUIET legality and HAS_ID dependency" {
     try testing.expectEqualStrings("v", second.body);
 }
 
-test "protocol_v2: push ordering, pattern, unsubscribe" {
+test "protocol: push ordering, pattern, unsubscribe" {
     const rig = try TestRig.init(.{ .epoch = 7 });
     defer rig.deinit();
     try rig.hello();
@@ -3874,7 +3874,7 @@ test "protocol_v2: push ordering, pattern, unsubscribe" {
     try testing.expectEqual(@as(u64, 4), seq);
 }
 
-test "protocol_v2: HELLO body cap enforced from header, channel index isolation" {
+test "protocol: HELLO body cap enforced from header, channel index isolation" {
     // Oversized HELLO rejected from the 8-byte header alone,
     // before any body bytes arrive.
     {
@@ -3920,7 +3920,7 @@ test "protocol_v2: HELLO body cap enforced from header, channel index isolation"
     }
 }
 
-test "protocol_v2: idempotency dedup and conflict" {
+test "protocol: idempotency dedup and conflict" {
     const rig = try TestRig.init(.{ .epoch = 7 });
     defer rig.deinit();
     try rig.hello();
@@ -3956,7 +3956,7 @@ test "protocol_v2: idempotency dedup and conflict" {
     try testing.expectEqual(@backingInt(ErrorCode.malformed), errorCode(mset_reply));
 }
 
-test "protocol_v2: deadline, durability unsupported, overflow" {
+test "protocol: deadline, durability unsupported, overflow" {
     const rig = try TestRig.init(.{ .epoch = 7 });
     defer rig.deinit();
     try rig.hello();
@@ -3997,7 +3997,7 @@ test "protocol_v2: deadline, durability unsupported, overflow" {
     try testing.expectEqual(@backingInt(ErrorCode.overflow), errorCode(decr));
 }
 
-test "protocol_v2: AUTH plaintext forbidden, insecure override, rate limit" {
+test "protocol: AUTH plaintext forbidden, insecure override, rate limit" {
     const rig = try TestRig.init(.{ .epoch = 7, .auth_token = "s3cret" });
     defer rig.deinit();
     try rig.hello();
@@ -4020,7 +4020,7 @@ test "protocol_v2: AUTH plaintext forbidden, insecure override, rate limit" {
     try testing.expectEqualStrings("v", parseReply(after).body);
 }
 
-test "protocol_v2: malformed frames and fuzz never crash or execute garbage" {
+test "protocol: malformed frames and fuzz never crash or execute garbage" {
     const alloc = testing.allocator;
     // Truncated frame: consumed 0, no reply, no execution.
     {
@@ -4105,7 +4105,7 @@ test "protocol_v2: malformed frames and fuzz never crash or execute garbage" {
     }
 }
 
-test "protocol_v2: hash ops, scan, channels, stats, mset validation" {
+test "protocol: hash ops, scan, channels, stats, mset validation" {
     const rig = try TestRig.init(.{ .epoch = 7 });
     defer rig.deinit();
     try rig.hello();
@@ -4155,7 +4155,7 @@ test "protocol_v2: hash ops, scan, channels, stats, mset validation" {
     try testing.expectEqual(@backingInt(ReplyType.null), parseReply(x_reply).rtype);
 }
 
-test "protocol_v2: patternMatch glob" {
+test "protocol: patternMatch glob" {
     try testing.expect(patternMatch("*", "anything"));
     try testing.expect(patternMatch("news.*", "news.tech"));
     try testing.expect(!patternMatch("news.*", "sports.tech"));
@@ -4165,7 +4165,7 @@ test "protocol_v2: patternMatch glob" {
     try testing.expect(!patternMatch("*a*b*", "xxbyazz"));
 }
 
-test "protocol_v2: batch reply budget sheds remaining sub-ops as overloaded" {
+test "protocol: batch reply budget sheds remaining sub-ops as overloaded" {
     const rig = try TestRig.init(.{ .epoch = 7 });
     defer rig.deinit();
     try rig.hello();
@@ -4196,7 +4196,7 @@ test "protocol_v2: batch reply budget sheds remaining sub-ops as overloaded" {
     try testing.expectEqual(@backingInt(ReplyType.null), parseReply(after).rtype);
 }
 
-test "protocol_v2: channel_seq table evicts instead of pinning seq 1" {
+test "protocol: channel_seq table evicts instead of pinning seq 1" {
     const rig = try TestRig.init(.{ .epoch = 7 });
     defer rig.deinit();
     const alloc = testing.allocator;

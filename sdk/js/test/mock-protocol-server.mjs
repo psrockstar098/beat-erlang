@@ -5,7 +5,7 @@
 // client overhead only. --mode v1 speaks the v1 line protocol instead
 // (fallback tests / v1 bench baseline on the same harness).
 import net from "node:net";
-import { OP, REPLY, FLAG, FEATURE, ALL_FEATURES, encodeFrame, decodeFrame } from "../src/v2.js";
+import { OP, REPLY, FLAG, FEATURE, ALL_FEATURES, encodeFrame, decodeFrame } from "../src/protocol.js";
 
 const W = new Set([OP.SET, OP.DEL, OP.INCR, OP.INCRBY, OP.DECRBY, OP.SETCTR, OP.ADDSET,
   OP.DELSET, OP.EXPIRE, OP.SETEX, OP.ADDSETEX, OP.HSET, OP.HDEL, OP.HINCRBY, OP.MSET]);

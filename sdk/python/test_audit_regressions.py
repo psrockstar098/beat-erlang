@@ -15,10 +15,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "bench"))
 import beat  # noqa: E402
-import beat_v2  # noqa: E402
-from beat_v2 import (BatchV2, BeatV2Error, ClientV2, PoolV2,  # noqa: E402
+import beat_protocol as beat_v2  # noqa: E402
+from beat_protocol import (BatchV2, BeatV2Error, ClientV2, PoolV2,  # noqa: E402
                      AsyncClientV2, AsyncPoolV2)
-from mock_v2_server import start_mock  # noqa: E402
+from mock_protocol_server import start_mock  # noqa: E402
 
 
 class V1Unit(unittest.TestCase):

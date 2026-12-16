@@ -92,7 +92,7 @@ pub const max_scan_keys: usize = 100_000;
 pub const ReplicateFn = *const fn (ctx: *anyopaque, op_payload: []const u8) void;
 pub const PublishHookFn = *const fn (ctx: *anyopaque, channel: []const u8, msg: []const u8) usize;
 /// Cross-node publish forwarding (gossip): origin seq/epoch are
-/// assigned by the protocol_v2 sequencer; peers deliver with
+/// assigned by the protocol sequencer; peers deliver with
 /// those values and never re-forward.
 pub const PublishForwardFn = *const fn (ctx: *anyopaque, channel: []const u8, msg: []const u8, seq: u64, epoch: u64) void;
 
@@ -527,7 +527,7 @@ pub const Store = struct {
     replicate_ctx: ?*anyopaque = null,
     /// Protocol v2 pub/sub hook: v1 PUBLISH also delivers to v2
     /// subscribers (sequenced PUSH frames) through this callback,
-    /// set by protocol_v2 when its server is created. Returns how
+    /// set by protocol when its server is created. Returns how
     /// many v2 subscribers queued the message.
     publish_hook_fn: ?PublishHookFn = null,
     publish_hook_ctx: ?*anyopaque = null,
@@ -544,7 +544,7 @@ pub const Store = struct {
     /// only; local mutations never touch it.
     external_wal_seq: std.atomic.Value(u64) = .init(0),
     /// Bumped BEFORE an L2/L3 write applies (v1 mutation in
-    /// executeParsed, v2 write in protocol_v2 executeFrame,
+    /// executeParsed, v2 write in protocol executeFrame,
     /// executor line in event_loop). A serving loop that sees
     /// this change since its last barrier must barrier before
     /// sending replies, so a read on another reactor/thread can
@@ -1817,7 +1817,7 @@ pub const Store = struct {
     }
 
     /// Install cross-node publish forwarding (gossip). Called by
-    /// protocol_v2 after local sequenced delivery; remote
+    /// protocol after local sequenced delivery; remote
     /// delivery bypasses it, so publishes never loop.
     pub fn setPublisher(self: *Store, f: ?PublishForwardFn, ctx: ?*anyopaque) void {
         self.publish_forward_fn = f;
@@ -1830,7 +1830,7 @@ pub const Store = struct {
 
     /// PUBLISH: node-local fan-out, returns subscribers queued.
     /// v1 subscribers via the broker plus v2 subscribers via the
-    /// protocol_v2 hook (sequenced PUSH frames).
+    /// protocol hook (sequenced PUSH frames).
     pub fn publish(self: *Store, channel: []const u8, msg: []const u8) usize {
         var queued = self.broker.publish(self.allocator, channel, msg);
         if (self.publish_hook_fn) |f| queued += f(self.publish_hook_ctx.?, channel, msg);
@@ -2780,7 +2780,7 @@ pub const Store = struct {
     /// Execute one protocol v2 binary mutation: shard lock,
     /// idempotency check, prepare allocations, ONE WAL record
     /// (mutation + dedup record when idempotent), commit, replicate.
-    /// Caller (protocol_v2) validates key/value/member caps and
+    /// Caller (protocol) validates key/value/member caps and
     /// ttl ranges before calling. Durability barrier before the
     /// reply is the serving loop's job, as with v1.
     pub fn applyBin(self: *Store, op: BinOp, idem: ?IdemRequest) BinError!BinResult {

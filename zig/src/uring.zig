@@ -62,7 +62,7 @@ const sys = @import("sys.zig");
 const IoUring = linux.IoUring;
 const kv_mod = @import("kv.zig");
 const simd_mod = @import("simd.zig");
-const protocol_v2 = @import("protocol_v2.zig");
+const protocol = @import("protocol.zig");
 
 const Store = kv_mod.Store;
 
@@ -118,7 +118,7 @@ const Conn = struct {
     line_buf: std.ArrayList(u8) = .empty,
     out_buf: std.ArrayList(u8) = .empty,
     /// Protocol v2 state (null until first v2 byte / HELLO 2).
-    v2_conn: ?*protocol_v2.Conn = null,
+    v2_conn: ?*protocol.Conn = null,
     v2_ctx: ?*UringConnCtx = null,
     mode: enum(u8) { undecided, v1, v2 } = .undecided,
     send_pending: bool = false,
@@ -154,9 +154,9 @@ const UringConnCtx = struct {
     server: *UringServer,
     fd: sys.fd_t,
     gen: u32,
-    acct: *protocol_v2.PushAcct,
+    acct: *protocol.PushAcct,
 
-    fn createSink(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror!protocol_v2.Sink {
+    fn createSink(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror!protocol.Sink {
         const self: *UringConnCtx = @ptrCast(@alignCast(ctx));
         const sub = try allocator.create(UringSubCtx);
         self.acct.retain();
@@ -175,7 +175,7 @@ const UringSubCtx = struct {
     server: *UringServer,
     fd: sys.fd_t,
     gen: u32,
-    acct: *protocol_v2.PushAcct,
+    acct: *protocol.PushAcct,
     refs: std.atomic.Value(u32) = .init(1),
     active: std.atomic.Value(bool) = .init(true),
 
@@ -202,7 +202,7 @@ const UringSubCtx = struct {
             // (per-connection cap or global budget), once.
             if (self.active.swap(false, .acq_rel)) {
                 self.acct.srv.notePushOverflow();
-                const gap = protocol_v2.Server.buildGapFrame(
+                const gap = protocol.Server.buildGapFrame(
                     self.server.allocator,
                     frame,
                 ) orelse self.server.allocator.alloc(u8, 0) catch return false;
@@ -544,12 +544,12 @@ pub const UringServer = struct {
         self.timeout_pending = true;
     }
 
-    const PushOut = struct { bytes: usize, acct: *protocol_v2.PushAcct };
+    const PushOut = struct { bytes: usize, acct: *protocol.PushAcct };
 
     fn pushKey(fd: sys.fd_t, gen: u32) u64 {
         return (@as(u64, gen) << 32) | @as(u32, @bitCast(fd));
     }
-    fn pushOutAdd(self: *UringServer, fd: sys.fd_t, gen: u32, acct: *protocol_v2.PushAcct, n: usize) void {
+    fn pushOutAdd(self: *UringServer, fd: sys.fd_t, gen: u32, acct: *protocol.PushAcct, n: usize) void {
         if (self.push_out == null)
             self.push_out = std.AutoHashMap(u64, PushOut).init(self.allocator);
         const gop = self.push_out.?.getOrPut(pushKey(fd, gen)) catch return;
@@ -647,7 +647,7 @@ pub const UringServer = struct {
                     msg.sub.acct.srv.notePushOverflow();
                     conn.?.push_dead = true;
                     conn.?.close_after_send = true;
-                    if (protocol_v2.Server.buildGapFrame(
+                    if (protocol.Server.buildGapFrame(
                         self.allocator,
                         msg.bytes,
                     )) |gap| {
@@ -688,18 +688,18 @@ pub const UringServer = struct {
     fn ensureV2(self: *UringServer, conn: *Conn) bool {
         if (conn.v2_conn != null) return true;
         const ctx = self.allocator.create(UringConnCtx) catch return false;
-        const acct = protocol_v2.PushAcct.create(
+        const acct = protocol.PushAcct.create(
             self.allocator,
-            protocol_v2.serverFor(self.store),
+            protocol.serverFor(self.store),
         ) catch {
             self.allocator.destroy(ctx);
             return false;
         };
         ctx.* = .{ .server = self, .fd = conn.fd, .gen = conn.gen, .acct = acct };
         conn.v2_ctx = ctx;
-        conn.v2_conn = protocol_v2.Conn.initWithShard(
+        conn.v2_conn = protocol.Conn.initWithShard(
             self.allocator,
-            protocol_v2.serverFor(self.store),
+            protocol.serverFor(self.store),
             false,
             .{ .ctx = ctx, .create_fn = UringConnCtx.createSink },
             self.worker_id,
@@ -785,7 +785,7 @@ pub const UringServer = struct {
 
     fn executeBufferedV2(self: *UringServer, conn: *Conn) bool {
         if (!self.ensureV2(conn)) return false;
-        if (conn.line_buf.items.len > protocol_v2.max_frame_body + 12)
+        if (conn.line_buf.items.len > protocol.max_frame_body + 12)
             return false;
         const result = conn.v2_conn.?.feedLimited(
             conn.line_buf.items,
@@ -811,7 +811,7 @@ pub const UringServer = struct {
         if (conn.mode == .v2) {
             if (conn.line_buf.items.len < 8) return false;
             const body_len = std.mem.readInt(u32, conn.line_buf.items[4..8], .little);
-            const has_id = conn.line_buf.items[1] & protocol_v2.flag_has_id != 0;
+            const has_id = conn.line_buf.items[1] & protocol.flag_has_id != 0;
             return conn.line_buf.items.len >=
                 8 + @as(usize, if (has_id) 4 else 0) + body_len;
         }
@@ -1028,7 +1028,7 @@ pub const UringServer = struct {
             self.closeConn(fd);
             return;
         };
-        if (c.line_buf.items.len > protocol_v2.max_frame_body + 12) {
+        if (c.line_buf.items.len > protocol.max_frame_body + 12) {
             self.closeConn(fd);
             return;
         }

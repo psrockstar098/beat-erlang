@@ -228,7 +228,7 @@ const Stripe = struct {
     pending_records: std.atomic.Value(usize) = .init(0),
     /// Bytes appended but not yet written, mirror of
     /// pending_bytes_count. Record-count admission alone
-    /// (protocol_v2 wal_pending_cap) does not bound memory: one
+    /// (protocol wal_pending_cap) does not bound memory: one
     /// B2 record can carry 32 MiB. pendingBytes() exposes the
     /// byte bound for admission/stats.
     pending_bytes: std.atomic.Value(usize) = .init(0),

@@ -16,7 +16,7 @@ const posix = std.posix;
 const sys = @import("sys.zig");
 const build_options = @import("build_options");
 const kv_mod = @import("kv.zig");
-const protocol_v2 = @import("protocol_v2.zig");
+const protocol = @import("protocol.zig");
 
 pub const available: bool = build_options.have_tls;
 
@@ -215,7 +215,7 @@ pub const TlsServer = struct {
             }
         };
         var shutdown_ctx = ShutdownCtx{ .fd = fd };
-        const session = protocol_v2.ThreadedSession.init(
+        const session = protocol.ThreadedSession.init(
             self.allocator,
             self.store,
             true,

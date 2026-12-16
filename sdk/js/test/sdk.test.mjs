@@ -348,7 +348,7 @@ test("hash verbs exact semantics (v1)", async () => {
 test("protocol:2 interim framing fails fast (not served; use beat-js/v2)", async () => {
   // The real server answers HELLO 2 with a binary v2 HELLO frame;
   // the interim verb-frame protocol is superseded. Binary values
-  // are covered by the v2 suite (test/v2.test.mjs).
+  // are covered by the v2 suite (test/protocol.test.mjs).
   await assert.rejects(connect({ ...opts, protocol: 2 }),
     (e) => kind(e) === "protocol" && /beat-js\/v2/.test(e.message));
   await assert.rejects(subscribe({ ...opts, protocol: 2 }, "chan"),

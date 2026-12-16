@@ -10,9 +10,9 @@ import {
 } from "../src/index.js";
 import {
   ClientV2, PoolV2, BatchV2, encodeFrame, OP, FEATURE, ALL_FEATURES,
-} from "../src/v2.js";
+} from "../src/protocol.js";
 import { startMock } from "./mock-server.mjs";
-import { startMockV2 } from "./mock-v2-server.mjs";
+import { startMockV2 } from "./mock-protocol-server.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 

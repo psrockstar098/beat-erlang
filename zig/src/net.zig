@@ -13,7 +13,7 @@ const net = std.Io.net;
 const kv_mod = @import("kv.zig");
 const actor_mod = @import("actor.zig");
 const supervisor_mod = @import("supervisor.zig");
-const protocol_v2 = @import("protocol_v2.zig");
+const protocol = @import("protocol.zig");
 
 const Store = kv_mod.Store;
 const Actor = actor_mod.Actor;
@@ -29,7 +29,7 @@ pub const ConnCtx = struct {
     writer: net.Stream.Writer,
     read_buf: []u8,
     write_buf: []u8,
-    session: ?*protocol_v2.ThreadedSession = null,
+    session: ?*protocol.ThreadedSession = null,
 
     fn shutdownConn(ctx: *anyopaque) void {
         const self: *ConnCtx = @ptrCast(@alignCast(ctx));
@@ -57,7 +57,7 @@ fn connHandler(actor: *Actor, msg: actor_mod.Message) anyerror!void {
 fn connIdle(actor: *Actor) anyerror!void {
     const ctx: *ConnCtx = @ptrCast(@alignCast(actor.handler_ctx));
     if (ctx.session == null) {
-        ctx.session = protocol_v2.ThreadedSession.init(
+        ctx.session = protocol.ThreadedSession.init(
             ctx.allocator,
             ctx.store,
             false,

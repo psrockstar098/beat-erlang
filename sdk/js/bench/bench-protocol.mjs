@@ -3,24 +3,24 @@
 // batch-100, concurrent-64, pool-8x64, pubsub. Same op counts both
 // sides; sides alternate in small chunks inside each repetition so
 // scheduler drift on this shared VM cancels; median of 3 repetitions.
-//   node bench/bench-v2.mjs
-//   BEAT_ADDR=127.0.0.1:5555 node bench/bench-v2.mjs   (real v2 server)
+//   node bench/bench-protocol.mjs
+//   BEAT_ADDR=127.0.0.1:5555 node bench/bench-protocol.mjs   (real v2 server)
 // Mock numbers measure client overhead + mock ceiling, NOT the real
 // server. Raw = prebuilt frames, FIFO waiters, values collected bare
 // (less work than the SDK's {ok,value} results, which are lazy).
 // BEAT_BENCH_SCALE=0.25 shrinks op counts for iteration;
 // BEAT_BENCH_REPS sets repetitions (default 5, median reported).
-// Run under Bun too: BEAT_ADDR=... bun bench/bench-v2.mjs
+// Run under Bun too: BEAT_ADDR=... bun bench/bench-protocol.mjs
 import net from "node:net";
 import { spawn } from "node:child_process";
-import { ClientV2, PoolV2, BatchV2, encodeFrame, encodeHelloRequest, OP } from "../src/v2.js";
+import { ClientV2, PoolV2, BatchV2, encodeFrame, encodeHelloRequest, OP } from "../src/protocol.js";
 
 const SCALE = Number(process.env.BEAT_BENCH_SCALE || 1);
 const sc = (n) => Math.max(10, Math.round(n * SCALE));
 const REPS = Math.max(1, Number(process.env.BEAT_BENCH_REPS || 5));
 
 async function spawnMock() {
-  const child = spawn(process.execPath, ["test/mock-v2-server.mjs", "--mode", "v2"],
+  const child = spawn(process.execPath, ["test/mock-protocol-server.mjs", "--mode", "v2"],
     { cwd: new URL("..", import.meta.url).pathname, stdio: ["ignore", "pipe", "inherit"] });
   const port = await new Promise((res, rej) => {
     let s = "";

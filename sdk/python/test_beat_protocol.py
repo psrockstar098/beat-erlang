@@ -1,5 +1,5 @@
 """BEAT v2.2.1 Python SDK tests: golden vectors + mock integration.
-Run: python3 -m unittest test_beat_v2 -v   (real server: test_real_v2.py)
+Run: python3 -m unittest test_beat_protocol -v   (real server: test_real_protocol.py)
 """
 import asyncio
 import os
@@ -10,13 +10,13 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "bench"))
-from beat_v2 import (  # noqa: E402
+from beat_protocol import (  # noqa: E402
     OP, FEATURE, encode_frame, decode_frame, build_ext, encode_hello_request,
     decode_hello_reply, parse_error_body, parse_push_body, parse_array_body,
     ClientV2, PoolV2, BatchV2, AsyncClientV2, AsyncPoolV2, connect_auto,
     BeatV2Error, idempotency_key, maybe_install_uvloop)
-import beat_v2 as _bv2  # noqa: E402
-from mock_v2_server import start_mock  # noqa: E402
+import beat_protocol as _bv2  # noqa: E402
+from mock_protocol_server import start_mock  # noqa: E402
 
 
 class Golden(unittest.TestCase):

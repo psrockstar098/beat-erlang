@@ -1,7 +1,7 @@
-// Real-server v2.2.1 check. BEAT_ADDR=127.0.0.1:5555 node test/real-v2.mjs
+// Real-server v2.2.1 check. BEAT_ADDR=127.0.0.1:5555 node test/real-protocol.mjs
 // Exits 0 on PASS, 2 when the server does not speak spec v2.2.1 HELLO
 // (e.g. it speaks the HELLO 2 argc framing instead), 1 on other failure.
-import { ClientV2, BatchV2 } from "../src/v2.js";
+import { ClientV2, BatchV2 } from "../src/protocol.js";
 
 const addr = process.env.BEAT_ADDR ?? "127.0.0.1:5555";
 try {

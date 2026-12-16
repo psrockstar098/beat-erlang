@@ -19,7 +19,7 @@
 //! CLI:
 //!   beat-zig --port <n> --data-dir <path> [--peers host:port,...]
 //!            [--node <name>] [--tls-cert <f> --tls-key <f> --tls-ca <f>]
-//!            [--quic] [--uring] [--no-uring] [--epoll] [--threaded] [--snapshot-secs <n>] [--lsm] [--no-wal]
+//!            [--uring] [--no-uring] [--epoll] [--threaded] [--snapshot-secs <n>] [--lsm] [--no-wal]
 //!            [--workers <n|auto>] [--vm [--vm-admin]]
 //!
 //! Workers: --workers 1 is the single-core epoll path (the
@@ -56,8 +56,6 @@
 //!   4. epoll event loop (default single-core path; also the
 //!      fallback when --uring's ring cannot be created).
 //!   5. Threaded std.Io server only when --threaded is explicit.
-//! QUIC (ngtcp2) is started best-effort in the background when --quic
-//! is given; it never takes over from TCP (see quic.zig for why).
 
 const std = @import("std");
 const sys_mod = @import("sys.zig");
@@ -68,17 +66,12 @@ const lsm_mod = @import("lsm.zig");
 const gossip_mod = @import("gossip.zig");
 const actor_mod = @import("actor.zig");
 const supervisor_mod = @import("supervisor.zig");
-const numa_mod = @import("numa.zig");
 const net_mod = @import("net.zig");
 const uring_mod = @import("uring.zig");
 const event_loop_mod = @import("event_loop.zig");
 const tls_mod = @import("tls.zig");
-const quic_mod = @import("quic.zig");
-const dpdk_mod = @import("dpdk.zig");
-const ebpf_mod = @import("ebpf.zig");
-const gpu_mod = @import("gpu.zig");
 const vm_mod = @import("vm.zig");
-const protocol_v2 = @import("protocol_v2.zig");
+const protocol = @import("protocol.zig");
 
 const Store = kv_mod.Store;
 
@@ -90,7 +83,6 @@ const Config = struct {
     tls_cert: ?[]const u8 = null,
     tls_key: ?[]const u8 = null,
     tls_ca: ?[]const u8 = null,
-    quic: bool = false,
     uring: bool = false,
     no_uring: bool = false,
     threaded: bool = false,
@@ -124,8 +116,8 @@ const Config = struct {
     allow_insecure_auth: bool = false,
     /// Per-connection queued+unsent push cap / global push
     /// budget (bytes). Defaults: 16 MiB / 256 MiB.
-    push_queue_bytes: usize = protocol_v2.default_push_queue_bytes,
-    push_total_bytes: usize = protocol_v2.default_push_total_bytes,
+    push_queue_bytes: usize = protocol.default_push_queue_bytes,
+    push_total_bytes: usize = protocol.default_push_total_bytes,
 };
 
 pub const max_workers = 16;
@@ -134,7 +126,7 @@ fn usage() void {
     std.debug.print(
         \\usage: beat-zig [--port <n>] [--data-dir <path>] [--peers host:port,...]
         \\               [--node <name>] [--tls-cert <f> --tls-key <f> --tls-ca <f>]
-        \\               [--quic] [--uring] [--no-uring] [--epoll] [--threaded] [--snapshot-secs <n>] [--lsm] [--no-wal]
+        \\               [--uring] [--no-uring] [--epoll] [--threaded] [--snapshot-secs <n>] [--lsm] [--no-wal]
         \\               [--workers <n|auto>]  (1 = single-core, 0/auto = CPU count)
         \\               [--vm [--vm-admin] [--vm-actors <n>] [--vm-fuel <n>] [--vm-module <file.wasm>]]
         \\               [--lsm] [--no-wal]  (LSM mirror opt-in; --no-wal = ephemeral, no durability)
@@ -168,8 +160,6 @@ fn parseArgs(allocator: std.mem.Allocator, args: *std.process.Args.Iterator) !Co
             cfg.tls_key = try allocator.dupe(u8, args.next() orelse return error.MissingValue);
         } else if (std.mem.eql(u8, arg, "--tls-ca")) {
             cfg.tls_ca = try allocator.dupe(u8, args.next() orelse return error.MissingValue);
-        } else if (std.mem.eql(u8, arg, "--quic")) {
-            cfg.quic = true;
         } else if (std.mem.eql(u8, arg, "--uring")) {
             cfg.uring = true;
         } else if (std.mem.eql(u8, arg, "--no-uring")) {
@@ -199,7 +189,7 @@ fn parseArgs(allocator: std.mem.Allocator, args: *std.process.Args.Iterator) !Co
                 return error.BadPushQueueBytes;
             // At least one max push frame must fit, or every
             // large push would GAP its subscriber.
-            if (cfg.push_queue_bytes < protocol_v2.max_push_payload + 4096)
+            if (cfg.push_queue_bytes < protocol.max_push_payload + 4096)
                 return error.BadPushQueueBytes;
         } else if (std.mem.eql(u8, arg, "--push-total-bytes")) {
             const v = args.next() orelse return error.MissingValue;
@@ -298,14 +288,10 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // NUMA report (honest: 1 node on this VM).
-    const numa_text = numa_mod.report(allocator) catch "NUMA: report unavailable";
+    const numa_text = sys_mod.numaReport(allocator) catch "NUMA: report unavailable";
     defer allocator.free(numa_text);
     std.debug.print("{s}\n", .{numa_text});
     std.debug.print("lsm backend: {s} (available={})\n", .{ lsm_mod.backend, lsm_mod.available });
-    std.debug.print("{s}\n", .{quic_mod.status()});
-    std.debug.print("{s}\n", .{dpdk_mod.status()});
-    std.debug.print("{s}\n", .{ebpf_mod.status()});
-    std.debug.print("{s}\n", .{gpu_mod.status()});
 
     if (!cfg.no_wal or cfg.lsm) try sys_mod.makePath(allocator, cfg.data_dir);
     const wal_path = try std.fmt.allocPrint(allocator, "{s}/wal.log", .{cfg.data_dir});
@@ -373,7 +359,7 @@ pub fn main(init: std.process.Init) !void {
             std.mem.span(raw)
         else
             null;
-        _ = try protocol_v2.configure(&store, .{
+        _ = try protocol.configure(&store, .{
             .auth_token = if (token != null and token.?.len > 0) token else null,
             .allow_insecure_auth = cfg.allow_insecure_auth,
             .push_queue_bytes = cfg.push_queue_bytes,
@@ -534,19 +520,6 @@ pub fn main(init: std.process.Init) !void {
     defer if (snap_future) |*f| {
         _ = f.cancel(io);
     };
-
-    // QUIC: best effort, never fatal, never takes over from TCP.
-    if (cfg.quic) {
-        const qres = quic_mod.QuicServer.init(allocator, &store, cfg.port);
-        if (qres) |server| {
-            var s = server;
-            defer s.deinit();
-            std.debug.print("beat-zig: QUIC listener bound (experimental)\n", .{});
-            s.serve() catch |err| std.debug.print("beat-zig: QUIC serve failed ({}) — TCP fallback in use\n", .{err});
-        } else |err| {
-            std.debug.print("beat-zig: QUIC not started ({}) — TCP fallback in use\n", .{err});
-        }
-    }
 
     // Serving path selection.
     if (cfg.vm) {

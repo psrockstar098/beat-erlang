@@ -149,7 +149,7 @@ that replies `-ERR` for them.
 Binary framing per the v2.2.1 spec (8-byte header, HELLO negotiation with
 directional limits, BATCH envelope, QUIET, PUSH with per-channel seq/epoch,
 extension TLVs for durability L0–L3 / deadline / idempotency, structured
-errors). Zero dependencies, Node ≥ 18 and Bun, TS types in `src/v2.d.ts`.
+errors). Zero dependencies, Node ≥ 18 and Bun, TS types in `src/protocol.d.ts`.
 The v1 client above is unchanged; `connectAuto` falls back to it only with
 `allowV1Fallback: true` (never silently with an auth token).
 
@@ -214,5 +214,5 @@ in: `bench/RESULTS-audit2-2026-12-14.md`.
 
 Tests: `npm test` (86 tests: v1 + v2 + audit regressions, mocks) or
 `npm run test:v2` (golden vectors + mock). Real server:
-`BEAT_ADDR=127.0.0.1:5555 node test/real-v2.mjs`. Bench vs raw:
+`BEAT_ADDR=127.0.0.1:5555 node test/real-protocol.mjs`. Bench vs raw:
 `npm run bench` (see `bench/RESULTS-audit2-2026-12-14.md`).

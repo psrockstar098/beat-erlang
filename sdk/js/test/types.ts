@@ -1,7 +1,7 @@
 // Compile-time API surface checks (not run). Verify with:
 //   npx -p typescript tsc --noEmit --strict --target es2022 \
 //     --module nodenext --moduleResolution nodenext test/types.ts
-import { ClientV2, PoolV2, BatchV2, connectV2 } from "../src/v2.js";
+import { ClientV2, PoolV2, BatchV2, connectV2 } from "../src/protocol.js";
 import {
   Client, Pool, Batch, connect, connectWithBackoff, subscribe,
   cmd, getCmd, setCmd, kind, dialRetryable, validToken, defaultBackoff,

@@ -54,7 +54,7 @@ const std = @import("std");
 const posix = std.posix;
 const sys = @import("sys.zig");
 const kv_mod = @import("kv.zig");
-const protocol_v2 = @import("protocol_v2.zig");
+const protocol = @import("protocol.zig");
 
 pub const gossip_port_offset: u16 = 1000;
 pub const suspect_timeout_ms: i64 = 3000;
@@ -478,7 +478,7 @@ pub const Gossip = struct {
             names.deinit(self.allocator);
         }
         self.store.broker.localChannels(self.allocator, &names) catch return;
-        if (protocol_v2.serverFor(self.store).channelNames(self.allocator)) |v2_names| {
+        if (protocol.serverFor(self.store).channelNames(self.allocator)) |v2_names| {
             defer self.allocator.free(v2_names);
             for (v2_names) |name| {
                 var dup = false;
@@ -868,7 +868,7 @@ pub const Gossip = struct {
             }
             // v2 subscribers with origin seq/epoch; v1 broker
             // only when channel/message fit the v1 line format.
-            _ = protocol_v2.serverFor(self.store)
+            _ = protocol.serverFor(self.store)
                 .deliverPushRemote(channel, msg, pub_seq, pub_epoch);
             if (kv_mod.Store.validToken(channel) and
                 kv_mod.Store.validValueToken(msg))

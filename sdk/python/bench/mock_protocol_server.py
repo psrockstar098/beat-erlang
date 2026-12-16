@@ -1,6 +1,6 @@
 """Own-code mock of BEAT Protocol v2.2.1 for Python SDK tests/bench.
 NOT the real server: bench numbers measure client overhead only.
-Run: python3 mock_v2_server.py [--mode v1]  -> prints PORT <n>
+Run: python3 mock_protocol_server.py [--mode v1]  -> prints PORT <n>
 """
 import socket
 import struct
@@ -10,7 +10,7 @@ import time
 
 import os
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from beat_v2 import OP, REPLY, FLAG, FEATURE, ALL_FEATURES  # noqa: E402
+from beat_protocol import OP, REPLY, FLAG, FEATURE, ALL_FEATURES  # noqa: E402
 
 W = {OP[n] for n in ("SET", "DEL", "INCR", "INCRBY", "DECRBY", "SETCTR",
                      "ADDSET", "DELSET", "EXPIRE", "SETEX", "ADDSETEX",

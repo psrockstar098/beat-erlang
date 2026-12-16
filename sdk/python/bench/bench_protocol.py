@@ -3,8 +3,8 @@
 batch-100, concurrent-64 (asyncio), pool-8x64 (asyncio), pubsub.
 Same op counts both sides; sides alternate in small chunks inside each
 repetition so scheduler drift cancels; median of 5 repetitions.
-  python3 bench/bench_v2.py
-  BEAT_ADDR=127.0.0.1:5555 python3 bench/bench_v2.py  (real v2 server)
+  python3 bench/bench_protocol.py
+  BEAT_ADDR=127.0.0.1:5555 python3 bench/bench_protocol.py  (real v2 server)
 Mock numbers measure client overhead + mock ceiling, not the real
 server. Raw collects bare values (less work than the SDK's lazy
 (ok, value) results). BEAT_BENCH_SCALE=0.25 shrinks op counts.
@@ -18,7 +18,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from beat_v2 import (ClientV2, AsyncClientV2, AsyncPoolV2, BatchV2,  # noqa: E402
+from beat_protocol import (ClientV2, AsyncClientV2, AsyncPoolV2, BatchV2,  # noqa: E402
                      encode_frame, encode_hello_request, OP)
 
 SCALE = float(os.environ.get("BEAT_BENCH_SCALE", "1"))
@@ -31,7 +31,7 @@ def sc(n):
 def spawn_mock():
     here = os.path.dirname(os.path.abspath(__file__))
     child = subprocess.Popen(
-        [sys.executable, os.path.join(here, "mock_v2_server.py"),
+        [sys.executable, os.path.join(here, "mock_protocol_server.py"),
          "--mode", "v2"], stdout=subprocess.PIPE, text=True)
     line = child.stdout.readline()
     return child, int(line.split()[1])

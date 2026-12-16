@@ -1,6 +1,6 @@
 # BEAT Protocol v2.2.1 — Zig reference server implementation
 
-Status: implemented in the Zig server (`zig/src/protocol_v2.zig`)
+Status: implemented in the Zig server (`zig/src/protocol.zig`)
 per the frozen v2.2.1 spec. The v1 line protocol is unchanged and
 served on the same port forever; v2 is negotiated per connection.
 
@@ -146,7 +146,7 @@ rate limiting is not implemented.
 
 ## Golden vectors
 
-`zig/tests/protocol_v2_golden.txt` — deterministic scenario
+`zig/tests/protocol_golden.txt` — deterministic scenario
 (node `golden`, epoch 1, no WAL): request/reply frame hex pairs
 SDK lanes can replay byte-exact. The Zig conformance test embeds
 this exact file; there is one copy.

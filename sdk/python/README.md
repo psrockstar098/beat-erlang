@@ -86,7 +86,7 @@ Prepared-line cache (repeated commands skip validation/building),
 C-speed pipeline reply splitting with an all-`+OK` fast path, async
 write coalescing with one deadline timer for the queue head (not one
 per call). Benchmark vs competent hand-written raw clients:
-`bench/bench_v2.py`, latest results in
+`bench/bench_protocol.py`, latest results in
 `bench/RESULTS-audit2-2026-12-14.md`.
 
 ## Test
@@ -96,7 +96,7 @@ python3 -m unittest test_beat -v                          # mock protocol server
 BEAT_ADDR=127.0.0.1:5555 python3 -m unittest test_beat -v # real server
 BEAT_TLS_ADDR=... BEAT_TLS_CA=... BEAT_TLS_CERT=... BEAT_TLS_KEY=... \
   python3 -m unittest test_beat -v                        # + mTLS
-BEAT_ADDR=127.0.0.1:5555 python3 bench/bench_v2.py         # bench vs raw
+BEAT_ADDR=127.0.0.1:5555 python3 bench/bench_protocol.py         # bench vs raw
 ```
 
 Install: copy `beat.py` onto your path, or `pip install .`
@@ -113,7 +113,7 @@ errors). Stdlib only, sync `ClientV2`/`PoolV2` and asyncio
 silently with an auth token).
 
 ```python
-from beat_v2 import ClientV2, BatchV2, idempotency_key
+from beat_protocol import ClientV2, BatchV2, idempotency_key
 
 c = ClientV2.connect(addr="127.0.0.1:5555", decode="utf8")
 c.set("greeting", "hello")                 # binary-safe, up to 1MiB
@@ -165,7 +165,7 @@ batch, fresh-batch build, MGET/MSET, quiet+barrier writes, pool,
 pub/sub); sequential single-op at parity (RTT-bound physics);
 16KiB-value writes 2.3x (bandwidth-bound). Full method and both baselines:
 `bench/RESULTS-audit2-2026-12-14.md`, reproduce with
-`BEAT_ADDR=127.0.0.1:5555 python3 bench/bench_v2.py`.
+`BEAT_ADDR=127.0.0.1:5555 python3 bench/bench_protocol.py`.
 Connection scale proof lives in the lab repo CI server ramp.
 
 Backpressure is opt-in: `AsyncClientV2(max_pending=, max_write_buffer=)`
@@ -181,8 +181,8 @@ ack never arrives raises instead of reporting QUIET success.
 Repeated identical `get_many`/`set_many` key/pair sets reuse a
 snapshot-validated prepared frame (cleared on HELLO renegotiation).
 
-Tests: `python3 -m unittest test_beat_v2 test_audit_regressions
+Tests: `python3 -m unittest test_beat_protocol test_audit_regressions
 test_audit2_regressions`.
-Real server: `BEAT_ADDR=127.0.0.1:5555 python3 test_real_v2.py`.
+Real server: `BEAT_ADDR=127.0.0.1:5555 python3 test_real_protocol.py`.
 Full-SDK audit (2026-12-14) with both raw baselines and memory
 numbers: `bench/RESULTS-audit2-2026-12-14.md`.

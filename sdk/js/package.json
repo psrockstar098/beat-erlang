@@ -8,22 +8,25 @@
       "default": "./src/index.js",
       "types": "./src/index.d.ts"
     },
+    "./protocol": {
+      "types": "./src/protocol.d.ts",
+      "default": "./src/protocol.js"
+    },
     "./v2": {
-      "types": "./src/v2.d.ts",
-      "default": "./src/v2.js"
+      "types": "./src/protocol.d.ts",
+      "default": "./src/protocol.js"
     }
   },
   "license": "MIT",
   "main": "./src/index.js",
   "name": "beat-js",
   "scripts": {
-    "bench": "node bench/bench-v2.mjs",
+    "bench": "node bench/bench-protocol.mjs",
     "example": "node example/example.mjs",
-    "test": "node --test test/sdk.test.mjs test/v2.test.mjs test/audit.test.mjs",
+    "test": "node --test test/sdk.test.mjs test/protocol.test.mjs test/audit.test.mjs",
     "typecheck": "tsc --noEmit --strict --target es2022 --module nodenext --moduleResolution nodenext test/types.ts",
-    "test:v2": "node --test test/v2.test.mjs",
-    "bench:v2": "node bench/bench-v2.mjs",
-    "test:audit": "node --test test/audit.test.mjs"
+    "test:audit": "node --test test/audit.test.mjs",
+    "test:protocol": "node --test test/protocol.test.mjs"
   },
   "type": "module",
   "types": "./src/index.d.ts",

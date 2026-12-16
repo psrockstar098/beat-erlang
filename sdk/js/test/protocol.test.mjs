@@ -1,13 +1,13 @@
 // BEAT v2.2.1 JS SDK tests: golden vectors from the spec + mock-server
-// integration (mock is own-code; real-server run: test/real-v2.mjs).
+// integration (mock is own-code; real-server run: test/real-protocol.mjs).
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
   OP, FLAG, FEATURE, encodeFrame, decodeFrame, buildExt, encodeHelloRequest,
   decodeHelloReply, parseErrorBody, parsePushBody, parseArrayBody,
   ClientV2, PoolV2, BatchV2, connectAuto, BeatV2Error,
-} from "../src/v2.js";
-import { startMockV2 } from "./mock-v2-server.mjs";
+} from "../src/protocol.js";
+import { startMockV2 } from "./mock-protocol-server.mjs";
 
 const hex = (b) => Buffer.from(b).toString("hex");
 

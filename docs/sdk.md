@@ -18,7 +18,7 @@ only what ships.
 | SDK | Path | Runtime | v1 | Protocol v2.2.1 |
 |---|---|---|---|---|
 | JS/TS | [`sdk/js`](../sdk/js) | Node ≥ 18, Bun; zero deps | `beat-js` | `beat-js/v2` |
-| Python | [`sdk/python`](../sdk/python) | Python ≥ 3.9, sync + asyncio; stdlib only | `beat` | `beat_v2` |
+| Python | [`sdk/python`](../sdk/python) | Python ≥ 3.9, sync + asyncio; stdlib only | `beat` | `beat_protocol` (alias `beat_v2`) |
 
 ## Protocol (exact)
 
@@ -122,7 +122,7 @@ and asyncio `AsyncClient`/`AsyncPool` twins. Per-SDK detail:
 
 ## Protocol v2.2.1 clients
 
-Both SDKs ship a v2 client (`beat-js/v2`, `beat_v2`): binary
+Both SDKs ship a protocol client (`beat-js/protocol`, alias `beat-js/v2`; `beat_protocol`, alias `beat_v2`): binary
 framing, HELLO negotiation with directional limits, BATCH envelope,
 QUIET, PUSH with per-channel seq/epoch, extension TLVs for
 durability L0–L3 / deadline / idempotency, structured errors with

@@ -11,4 +11,4 @@ requires-python = ">=3.9"
 license = { text = "MIT" }
 
 [tool.setuptools]
-py-modules = ["beat", "beat_v2"]
+py-modules = ["beat", "beat_protocol", "beat_v2"]

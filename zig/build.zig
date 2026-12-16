@@ -7,8 +7,6 @@
 //!
 //!   lsm_backend: "rocksdb" | "leveldb" | "none"  (probed, in that order)
 //!   have_tls:    OpenSSL headers present
-//!   have_quic:   ngtcp2 headers present
-//!   have_dpdk:   DPDK headers present
 
 const std = @import("std");
 
@@ -33,8 +31,6 @@ pub fn build(b: *std.Build) void {
     const have_openssl = headerExists("/usr/include/openssl/ssl.h");
     const have_rocksdb = headerExists("/usr/include/rocksdb/c.h");
     const have_leveldb = headerExists("/usr/include/leveldb/c.h");
-    const have_ngtcp2 = headerExists("/usr/include/ngtcp2/ngtcp2.h");
-    const have_dpdk = headerExists("/usr/include/dpdk/rte_eal.h");
 
     const lsm_backend: []const u8 = if (have_rocksdb)
         "rocksdb"
@@ -46,8 +42,6 @@ pub fn build(b: *std.Build) void {
     const options = b.addOptions();
     options.addOption([]const u8, "lsm_backend", lsm_backend);
     options.addOption(bool, "have_tls", have_openssl);
-    options.addOption(bool, "have_quic", have_ngtcp2);
-    options.addOption(bool, "have_dpdk", have_dpdk);
     const options_mod = options.createModule();
 
     // C libraries reach Zig through `zig translate-c` (Zig 0.17 removed
@@ -71,26 +65,6 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         });
         imports.append(b.allocator, .{ .name = "c_lsm", .module = tc.createModule() }) catch @panic("OOM");
-    }
-    if (have_ngtcp2) {
-        const tc = b.addTranslateC(.{
-            .root_source_file = b.path("src/c/c_ngtcp2.h"),
-            .target = target,
-            .optimize = optimize,
-        });
-        imports.append(b.allocator, .{ .name = "c_ngtcp2", .module = tc.createModule() }) catch @panic("OOM");
-    }
-    if (have_dpdk) {
-        const tc = b.addTranslateC(.{
-            .root_source_file = b.path("src/c/c_dpdk.h"),
-            .target = target,
-            .optimize = optimize,
-        });
-        // Ubuntu ships DPDK headers under /usr/include/dpdk, not on the
-        // default include path (rte_config.h lives in the arch dir).
-        tc.addIncludePath(.{ .cwd_relative = "/usr/include/dpdk" });
-        tc.addIncludePath(.{ .cwd_relative = "/usr/include/x86_64-linux-gnu/dpdk" });
-        imports.append(b.allocator, .{ .name = "c_dpdk", .module = tc.createModule() }) catch @panic("OOM");
     }
     const common_imports = imports.toOwnedSlice(b.allocator) catch @panic("OOM");
 
@@ -148,7 +122,7 @@ pub fn build(b: *std.Build) void {
         .name = "beat-zig",
         .root_module = exe_mod,
     });
-    linkDeps(exe, have_openssl, lsm_backend, have_ngtcp2, have_dpdk);
+    linkDeps(exe, have_openssl, lsm_backend);
     b.installArtifact(exe);
 
     // Live integration runner (smoke/multi/vm suites against the
@@ -187,37 +161,16 @@ pub fn build(b: *std.Build) void {
     test_mod.addAnonymousImport("vm_guest_v1", .{ .root_source_file = guest_bins[0] });
     test_mod.addAnonymousImport("vm_guest_v2", .{ .root_source_file = guest_bins[1] });
     // Golden frame vectors live under tests/ for SDK lanes; the
-    // protocol_v2 conformance test embeds them from there.
-    test_mod.addAnonymousImport("protocol_v2_golden", .{ .root_source_file = b.path("tests/protocol_v2_golden.txt") });
+    // protocol conformance test embeds them from there.
+    test_mod.addAnonymousImport("protocol_golden", .{ .root_source_file = b.path("tests/protocol_golden.txt") });
     const unit_tests = b.addTest(.{
         .root_module = test_mod,
     });
-    linkDeps(unit_tests, have_openssl, lsm_backend, have_ngtcp2, have_dpdk);
+    linkDeps(unit_tests, have_openssl, lsm_backend);
 
     const run_tests = b.addRunArtifact(unit_tests);
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
-
-    // In-process deep-pipeline/batch frame bench (server per-op
-    // CPU + allocs/op, no network): zig build frame-bench -- [ops]
-    const frame_bench_mod = b.createModule(.{
-        .root_source_file = b.path("src/frame_bench.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = common_imports,
-    });
-    const frame_bench = b.addExecutable(.{
-        .name = "frame-bench",
-        .root_module = frame_bench_mod,
-    });
-    linkDeps(frame_bench, have_openssl, lsm_backend, have_ngtcp2, have_dpdk);
-    const frame_bench_cmd = b.addRunArtifact(frame_bench);
-    if (b.option([]const u8, "frame-bench-ops", "Ops per rep for frame-bench")) |ops| {
-        frame_bench_cmd.addArg(ops);
-    }
-    const frame_bench_step = b.step("frame-bench", "Run in-process v1/v2/batch frame bench");
-    frame_bench_step.dependOn(&frame_bench_cmd.step);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
@@ -229,8 +182,6 @@ fn linkDeps(
     compile: *std.Build.Step.Compile,
     have_openssl: bool,
     lsm_backend: []const u8,
-    have_ngtcp2: bool,
-    have_dpdk: bool,
 ) void {
     const mod = compile.root_module;
     if (have_openssl) {
@@ -241,14 +192,5 @@ fn linkDeps(
         mod.linkSystemLibrary("rocksdb", .{});
     } else if (std.mem.eql(u8, lsm_backend, "leveldb")) {
         mod.linkSystemLibrary("leveldb", .{});
-    }
-    if (have_ngtcp2) {
-        mod.linkSystemLibrary("ngtcp2", .{});
-    }
-    if (have_dpdk) {
-        // Ubuntu has no single libdpdk: the EAL lives in librte_eal
-        // (rte_eal_init / rte_version); its DT_NEEDED entries pull the
-        // rest of the rte libs in.
-        mod.linkSystemLibrary("rte_eal", .{});
     }
 }

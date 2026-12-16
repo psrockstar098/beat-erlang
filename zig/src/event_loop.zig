@@ -72,7 +72,7 @@ const sys = @import("sys.zig");
 const kv_mod = @import("kv.zig");
 const pubsub_mod = @import("pubsub.zig");
 const simd_mod = @import("simd.zig");
-const protocol_v2 = @import("protocol_v2.zig");
+const protocol = @import("protocol.zig");
 
 const Store = kv_mod.Store;
 
@@ -132,7 +132,7 @@ const no_buf: u32 = std.math.maxInt(u32);
 const listen_ref: u64 = std.math.maxInt(u64);
 const wake_ref: u64 = std.math.maxInt(u64) - 1;
 /// Per-connection queued+unsent push cap is configurable
-/// (protocol_v2 Config push_queue_bytes, --push-queue-bytes,
+/// (protocol Config push_queue_bytes, --push-queue-bytes,
 /// default 16 MiB) with a global budget across connections
 /// (push_total_bytes, default 256 MiB). The old fixed caps
 /// (256 KiB inbox + 1 MiB unsent) disconnected a JS subscriber
@@ -253,7 +253,7 @@ pub const LineExecutor = struct {
     }
 };
 
-const PushAcct = protocol_v2.PushAcct;
+const PushAcct = protocol.PushAcct;
 
 /// One connection's subscription to one channel. Refcounted:
 /// the reactor's registry owns one reference, the broker one,
@@ -364,7 +364,7 @@ const InboxMsg = struct {
 };
 
 /// One v2 subscription's delivery sink context. Refcounted
-/// like SubCtx: the protocol_v2 registry holds one reference
+/// like SubCtx: the protocol registry holds one reference
 /// (released on unsubscribe/disconnect via Sink.release), each
 /// queued inbox message one. `active` flips false on
 /// unsubscribe so queued pushes drop at drain instead of
@@ -401,7 +401,7 @@ const V2SubCtx = struct {
             // with counts -- not a bare close eating the queue.
             if (self.active.swap(false, .acq_rel)) {
                 self.acct.srv.notePushOverflow();
-                const gap = protocol_v2.Server.buildGapFrame(
+                const gap = protocol.Server.buildGapFrame(
                     self.server.allocator,
                     frame,
                 ) orelse self.server.allocator.alloc(u8, 0) catch return false;
@@ -432,10 +432,10 @@ const V2SubCtx = struct {
 const V2ConnState = struct {
     server: *EpollServer,
     ref: u64,
-    conn: *protocol_v2.Conn,
+    conn: *protocol.Conn,
     acct: *PushAcct,
 
-    fn createSink(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror!protocol_v2.Sink {
+    fn createSink(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror!protocol.Sink {
         const self: *V2ConnState = @ptrCast(@alignCast(ctx));
         const sub = try allocator.create(V2SubCtx);
         self.acct.retain();
@@ -1078,7 +1078,7 @@ pub const EpollServer = struct {
                         slot.flags.push_dead = true;
                         slot.flags.close_after_send = true;
                         const gap: ?[]u8 = if (msg.v2sub != null)
-                            protocol_v2.Server.buildGapFrame(self.allocator, msg.bytes)
+                            protocol.Server.buildGapFrame(self.allocator, msg.bytes)
                         else
                             self.allocator.dupe(u8, slow_consumer_line) catch null;
                         if (gap) |g| {
@@ -1165,7 +1165,7 @@ pub const EpollServer = struct {
             break :blk head.acct;
         } else PushAcct.create(
             self.allocator,
-            protocol_v2.serverFor(self.store),
+            protocol.serverFor(self.store),
         ) catch {
             self.allocator.free(owned_channel);
             self.allocator.destroy(sub);
@@ -1709,13 +1709,13 @@ pub const EpollServer = struct {
         errdefer self.allocator.destroy(state);
         const acct = try PushAcct.create(
             self.allocator,
-            protocol_v2.serverFor(self.store),
+            protocol.serverFor(self.store),
         );
         errdefer acct.release(self.allocator);
         state.* = .{ .server = self, .ref = ref, .conn = undefined, .acct = acct };
-        state.conn = try protocol_v2.Conn.initWithShard(
+        state.conn = try protocol.Conn.initWithShard(
             self.allocator,
-            protocol_v2.serverFor(self.store),
+            protocol.serverFor(self.store),
             false,
             .{ .ctx = state, .create_fn = V2ConnState.createSink },
             self.worker_id,
@@ -1810,9 +1810,9 @@ pub const EpollServer = struct {
                 const buffered = in_buf.items[slot.in_off..];
                 if (buffered.len >= 8) {
                     const body_len = std.mem.readInt(u32, buffered[4..8], .little);
-                    const has_id = buffered[1] & protocol_v2.flag_has_id != 0;
+                    const has_id = buffered[1] & protocol.flag_has_id != 0;
                     const frame_len = 8 + @as(usize, if (has_id) 4 else 0) + body_len;
-                    if (body_len <= protocol_v2.max_frame_body and
+                    if (body_len <= protocol.max_frame_body and
                         buffered.len >= frame_len)
                     {
                         const state = self.v2State(id) catch {
@@ -1859,9 +1859,9 @@ pub const EpollServer = struct {
                         if (result.consumed == 0) break; // cannot happen: frame complete
                         continue;
                     }
-                    if (body_len > protocol_v2.max_frame_body or
-                        (buffered[0] == @backingInt(protocol_v2.Op.hello) and
-                            body_len > protocol_v2.max_hello_body))
+                    if (body_len > protocol.max_frame_body or
+                        (buffered[0] == @backingInt(protocol.Op.hello) and
+                            body_len > protocol.max_hello_body))
                     {
                         // Oversized frame/HELLO header: feed produces
                         // the structured error + close without
@@ -1881,7 +1881,7 @@ pub const EpollServer = struct {
                         break;
                     }
                 }
-                if (buffered.len > protocol_v2.max_frame_body + 12) {
+                if (buffered.len > protocol.max_frame_body + 12) {
                     self.markDead(id);
                     return commands;
                 }
@@ -1891,7 +1891,7 @@ pub const EpollServer = struct {
                 var want: usize = 16384;
                 if (buffered.len >= 8) {
                     const body_len = std.mem.readInt(u32, buffered[4..8], .little);
-                    if (body_len <= protocol_v2.max_frame_body)
+                    if (body_len <= protocol.max_frame_body)
                         want = @min(body_len + 12 -| buffered.len, 1024 * 1024);
                     if (want == 0) want = 16384;
                 }
@@ -2188,7 +2188,7 @@ pub const EpollServer = struct {
         if (slot.flags.v2_mode) {
             if (buffered.len < 8) return false;
             const body_len = std.mem.readInt(u32, buffered[4..8], .little);
-            const has_id = buffered[1] & protocol_v2.flag_has_id != 0;
+            const has_id = buffered[1] & protocol.flag_has_id != 0;
             return buffered.len >= 8 + @as(usize, if (has_id) 4 else 0) + body_len;
         }
         return simd_mod.indexOfNewline(buffered) != null;
