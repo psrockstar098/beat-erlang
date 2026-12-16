@@ -148,7 +148,5 @@ Per-SDK raw-vs-SDK numbers live with the SDK that produced them —
 compare within one run only, and read the limits stated there
 (fd caps, mock vs real server):
 
-- JS: [`sdk/js/bench/RESULTS-real.md`](../sdk/js/bench/RESULTS-real.md),
-  [`sdk/js/bench/RESULTS-v2.md`](../sdk/js/bench/RESULTS-v2.md)
-- Python: [`sdk/python/bench/RESULTS.md`](../sdk/python/bench/RESULTS.md),
-  [`sdk/python/bench/RESULTS-v2.md`](../sdk/python/bench/RESULTS-v2.md)
+- JS: [`sdk/js/bench/RESULTS-audit2-2026-12-14.md`](../sdk/js/bench/RESULTS-audit2-2026-12-14.md)
+- Python: [`sdk/python/bench/RESULTS-audit2-2026-12-14.md`](../sdk/python/bench/RESULTS-audit2-2026-12-14.md)

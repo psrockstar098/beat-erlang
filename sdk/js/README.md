@@ -122,73 +122,11 @@ ops with `timeoutMs` armed pay no timer syscalls in the common
 case. `connect({localAddress})` binds the source IP (its own
 ephemeral-port pool per IP) for many-connection clients.
 
-Benchmark vs a competent hand-written raw `net` client (prebuilt
-lines, FIFO queue) — ops/s, CPU, memory, errors per shape,
-including a sequential shape with a per-op deadline armed:
-`node bench/bench.mjs` with `BEAT_ADDR` set for a real server, or
-`--mock` for client-overhead numbers against the test mock (not a
-server ceiling). Results: `bench/RESULTS-real.md`.
-
-Connection ramp, two modes in `bench/ramp.mjs`. SDK vs raw
-(10k/20k/30k/50k, ops/latency/CPU/memory/errors per level, all
-levels attempted): `BEAT_ADDR=127.0.0.1:5555 node bench/ramp.mjs`.
-SDK-only ladder (all sockets held open at once, sequential
-SET/GET/INCR per connection, per-level ops/latency/client+server
-RSS/CPU/FDs; stops at the first level connecting <90% of target
-unless `--force-all`):
-
-```sh
-node bench/ramp.mjs --sdk-only --addr 127.0.0.1:5555 \
-  --levels 100,500,1000,2000,3000,5000,10000,20000,30000,50000 \
-  --server-pid <beat-zig pid> --out /tmp/ramp.json
-```
-
-Connections shard across worker processes (≤2500 each vs-raw,
-≤2000 sdk-only, under a 4096 fd limit) with source addresses
-rotating over `127.0.0.1..8`. The server needs matching headroom —
-a raised `ulimit -n`, or several instances on loopback aliases
-passed as `BEAT_ADDRS=127.0.0.1:5555,127.0.0.2:5555,...`. A level
-counts as held only with every connection up and zero errors;
-otherwise the ramp reports the cap and the errors that stopped it.
-Past ~3k on the dev VM the cap is the host (server `RLIMIT_NOFILE`
-hard-capped at 4096, ephemeral ports), not the SDK; the true 50k
-single-server run belongs in CI, where the limits can be raised.
-CI step (paste into a `workflow_dispatch` job on `ubuntu-24.04`,
-after checkout + Node 24 + Zig 0.17.1 install; kept here, not in
-`.github/workflows/`, because the pushing token lacks the
-`workflow` scope):
-
-```yaml
-- name: Build Zig server
-  working-directory: zig
-  run: zig build -Dcpu=baseline -j2
-- name: Raise connection limits
-  run: |
-    sudo sysctl -w net.ipv4.ip_local_port_range="1024 65535"
-    sudo sysctl -w net.ipv4.tcp_tw_reuse=1
-    sudo sysctl -w net.core.somaxconn=65535
-    sudo sysctl -w fs.file-max=2097152
-- name: SDK tests + bench + ramp vs real server
-  run: |
-    ulimit -n 1048576 || ulimit -n 65536 || true
-    echo "RLIMIT_NOFILE soft=$(ulimit -n) hard=$(ulimit -Hn)"
-    mkdir -p /tmp/beat-data
-    ./zig/zig-out/bin/beat-zig --port 18102 --data-dir /tmp/beat-data \
-      --no-wal --snapshot-secs 0 > /tmp/beat-server.log 2>&1 &
-    SERVER_PID=$!
-    for i in $(seq 1 50); do
-      if (exec 3<>/dev/tcp/127.0.0.1/18102) 2>/dev/null; then break; fi
-      sleep 0.2
-    done
-    cd sdk/js
-    BEAT_ADDR=127.0.0.1:18102 node --test test/sdk.test.mjs
-    BEAT_ADDR=127.0.0.1:18102 node bench/bench.mjs | tee /tmp/bench.txt
-    node bench/ramp.mjs --sdk-only --addr 127.0.0.1:18102 \
-      --levels 100,500,1000,2000,3000,5000,10000,20000,30000,50000 \
-      --shard-size 5000 --server-pid "$SERVER_PID" \
-      --out /tmp/ramp.json | tee /tmp/ramp.txt
-    kill "$SERVER_PID" || true
-```
+Benchmark vs raw baselines (per-op and competent same-shape
+batched): `npm run bench` (mock v2 server, client overhead) or
+`BEAT_ADDR=127.0.0.1:5555 npm run bench` against a real server.
+Latest numbers: `bench/RESULTS-audit2-2026-12-14.md`. Connection
+scale proof lives in the lab repo CI server ramp, not an SDK bench.
 
 ## Test
 
@@ -272,17 +210,9 @@ subscription.
 
 Numbers vs both raw baselines (per-op and competent same-shape
 batched), Node + Bun, with memory/CPU/scale and the losses kept
-in: `bench/RESULTS-audit2-2026-12-14.md` (latest),
-`bench/RESULTS-audit-2026-12-14.md`, `bench/RESULTS-ultra.md`.
-
-Scale proof is a CI job against the real server, not a laptop
-number: with limits raised (`ulimit -n`, `ip_local_port_range`,
-`somaxconn`), run
-`BEAT_ADDR=127.0.0.1:5555 node bench/scale-v2.mjs --levels 100,500,1000,2000,5000,10000,20000,50000 --out scale.json`.
-Every level holds all connections open at once; the bench exits
-nonzero if any level is not fully held with zero errors.
+in: `bench/RESULTS-audit2-2026-12-14.md`.
 
 Tests: `npm test` (86 tests: v1 + v2 + audit regressions, mocks) or
 `npm run test:v2` (golden vectors + mock). Real server:
 `BEAT_ADDR=127.0.0.1:5555 node test/real-v2.mjs`. Bench vs raw:
-`npm run bench:v2` (see `bench/RESULTS-v2.md`).
+`npm run bench` (see `bench/RESULTS-audit2-2026-12-14.md`).

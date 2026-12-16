@@ -85,9 +85,9 @@ Prepared-line cache (repeated commands skip validation/building),
 `TCP_NODELAY`, `recv_into` a reused buffer with in-place scan,
 C-speed pipeline reply splitting with an all-`+OK` fast path, async
 write coalescing with one deadline timer for the queue head (not one
-per call). Benchmark vs competent hand-written raw clients (sync
-socket + buffered reader; asyncio streams): `bench/bench.py`, results
-in `bench/RESULTS.md`.
+per call). Benchmark vs competent hand-written raw clients:
+`bench/bench_v2.py`, latest results in
+`bench/RESULTS-audit2-2026-12-14.md`.
 
 ## Test
 
@@ -96,7 +96,7 @@ python3 -m unittest test_beat -v                          # mock protocol server
 BEAT_ADDR=127.0.0.1:5555 python3 -m unittest test_beat -v # real server
 BEAT_TLS_ADDR=... BEAT_TLS_CA=... BEAT_TLS_CERT=... BEAT_TLS_KEY=... \
   python3 -m unittest test_beat -v                        # + mTLS
-BEAT_ADDR=127.0.0.1:5555 python3 bench/bench.py --ramp    # bench + conn ramp
+BEAT_ADDR=127.0.0.1:5555 python3 bench/bench_v2.py         # bench vs raw
 ```
 
 Install: copy `beat.py` onto your path, or `pip install .`
@@ -163,22 +163,10 @@ serialized asyncio pairing) on the real server, interleaved median:
 10/10 application shapes 6.9–25.9x (concurrent gather, pipeline,
 batch, fresh-batch build, MGET/MSET, quiet+barrier writes, pool,
 pub/sub); sequential single-op at parity (RTT-bound physics);
-16KiB-value writes 2.3x (bandwidth-bound). Full method, raw
-definition, ultra-raw secondary column and ramp:
-`bench/RESULTS-focus4.md`, reproduce with
-`BEAT_ADDR=127.0.0.1:5555 python3 bench/bench_focus4.py --ramp`.
-`bench/bench_v2.py` / `bench/RESULTS-v2.md` keep the older
-comparison against raw that reimplements the same architecture.
-Ultra pass (join builders, borrowed TX, small pinned buffers):
-`bench/RESULTS-ultra.md` — mock-target numbers only, because the
-real server did not build from that tree (dependency hash
-mismatch); re-measure against the real server before quoting.
-Connection ramp / scale proof, CI-gated on errors:
-`BEAT_ADDR=127.0.0.1:5555 python3 bench/bench_ramp.py`
-(default 256/1024/4096 connections; big proof:
-`BEAT_RAMP_CONNS=50000,100000,200000`, raise `ulimit -n` first).
-One Python client process is itself the ceiling at 50k+
-connections — see the limits in `bench/bench_ramp.py`.
+16KiB-value writes 2.3x (bandwidth-bound). Full method and both baselines:
+`bench/RESULTS-audit2-2026-12-14.md`, reproduce with
+`BEAT_ADDR=127.0.0.1:5555 python3 bench/bench_v2.py`.
+Connection scale proof lives in the lab repo CI server ramp.
 
 Backpressure is opt-in: `AsyncClientV2(max_pending=, max_write_buffer=)`
 bounds queued ops / unsent bytes (overload raises
@@ -196,6 +184,5 @@ snapshot-validated prepared frame (cleared on HELLO renegotiation).
 Tests: `python3 -m unittest test_beat_v2 test_audit_regressions
 test_audit2_regressions`.
 Real server: `BEAT_ADDR=127.0.0.1:5555 python3 test_real_v2.py`.
-Full-SDK audits (2026-12-14) with both raw baselines, ramp and
-memory numbers: `bench/RESULTS-audit-2026-12-14.md`,
-`bench/RESULTS-audit2-2026-12-14.md`.
+Full-SDK audit (2026-12-14) with both raw baselines and memory
+numbers: `bench/RESULTS-audit2-2026-12-14.md`.

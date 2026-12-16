@@ -1,5 +1,7 @@
 # Python SDK audit-2 bench — 2026-12-14
 
+> Older bench variants/results removed 2026-12-16 (git history keeps them); canonical bench now `python3 bench/bench_v2.py`. Harness names below are the ones used for this run.
+
 Second full-SDK audit (beat.py + beat_v2.py) on branch `audit2-py`,
 base lab main `2a9afb3`. Bugs fixed are pinned in
 `../test_audit2_regressions.py` (20 tests); suite total 112 tests OK

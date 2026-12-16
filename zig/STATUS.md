@@ -1,7 +1,7 @@
 # Zig side — status
 
-Updated 2026-12-14 (ultra-server local pass; see
-`bench/results/ultra-server-20261214.md`). Everything here was actually run; nothing claimed from
+Updated 2026-12-14 (ultra-server local pass; report removed
+2026-12-16, in git history). Everything here was actually run; nothing claimed from
 code-reading alone.
 
 ## State

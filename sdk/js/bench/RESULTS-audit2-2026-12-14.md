@@ -1,5 +1,7 @@
 # JS SDK audit2 results — 2026-12-14
 
+> Older bench variants/results removed 2026-12-16 (git history keeps them); canonical bench now `npm run bench` (`bench/bench-v2.mjs`). Harness names below are the ones used for this run.
+
 Second pass over the known limits left by
 `RESULTS-audit-2026-12-14.md`, plus a library-contract pass
 (public-surface comments, ownership, lean README). Base: lab

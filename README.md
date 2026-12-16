@@ -85,8 +85,8 @@ history); they return in that sequence. Design and shared
 semantics: [docs/sdk.md](docs/sdk.md).
 
 SDK speed, 2026-12-13 optimize pass (interleaved median-of-5, 0 errors;
-full method/tables: `sdk/js/bench/RESULTS-v2.md`,
-`sdk/python/bench/RESULTS-opt.md`). Two raw baselines, never mixed:
+full method/tables: `sdk/js/bench/RESULTS-audit2-2026-12-14.md`,
+`sdk/python/bench/RESULTS-audit2-2026-12-14.md`). Two raw baselines, never mixed:
 per-op raw (one round trip per op) and competent same-shape raw
 (optimally batched, bare values — less work than typed SDK results).
 
