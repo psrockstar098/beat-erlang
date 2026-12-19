@@ -3092,6 +3092,9 @@ const PushQueue = struct {
     mutex: sys.Mutex = .{},
     cond: sys.Condition = .{},
     frames: std.ArrayList(Entry) = .empty,
+    /// Pop cursor: orderedRemove(0) per frame made a burst
+    /// O(n^2) entry shifts under the queue mutex.
+    head: usize = 0,
     queued_bytes: usize = 0,
     closed: bool = false,
     refs: std.atomic.Value(u32) = .init(1),
@@ -3108,7 +3111,7 @@ const PushQueue = struct {
     }
     fn release(self: *PushQueue) void {
         if (self.refs.fetchSub(1, .acq_rel) == 1) {
-            for (self.frames.items) |entry| {
+            for (self.frames.items[self.head..]) |entry| {
                 if (!entry.gap) self.server.releasePush(entry.bytes.len);
                 self.allocator.free(entry.bytes);
                 QueuedSub.release(entry.sub);
@@ -3188,8 +3191,18 @@ const PushQueue = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         while (true) {
-            while (self.frames.items.len > 0) {
-                const entry = self.frames.orderedRemove(0);
+            while (self.head < self.frames.items.len) {
+                const entry = self.frames.items[self.head];
+                self.head += 1;
+                if (self.head == self.frames.items.len) {
+                    self.frames.clearRetainingCapacity();
+                    self.head = 0;
+                } else if (self.head >= 1024 and self.head * 2 >= self.frames.items.len) {
+                    const rest = self.frames.items.len - self.head;
+                    std.mem.copyForwards(Entry, self.frames.items[0..rest], self.frames.items[self.head..]);
+                    self.frames.shrinkRetainingCapacity(rest);
+                    self.head = 0;
+                }
                 if (!entry.gap) {
                     self.queued_bytes -= entry.bytes.len;
                     self.server.releasePush(entry.bytes.len);
@@ -3201,6 +3214,28 @@ const PushQueue = struct {
             if (self.closed) return null;
             self.cond.wait(&self.mutex);
         }
+    }
+    /// Non-blocking pop for writer coalescing; same drop and
+    /// accounting rules as popWait.
+    fn tryPop(self: *PushQueue) ?Entry {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        while (self.head < self.frames.items.len) {
+            const entry = self.frames.items[self.head];
+            self.head += 1;
+            if (self.head == self.frames.items.len) {
+                self.frames.clearRetainingCapacity();
+                self.head = 0;
+            }
+            if (!entry.gap) {
+                self.queued_bytes -= entry.bytes.len;
+                self.server.releasePush(entry.bytes.len);
+            }
+            if (entry.gap or entry.sub.active.load(.acquire)) return entry;
+            self.allocator.free(entry.bytes);
+            QueuedSub.release(entry.sub);
+        }
+        return null;
     }
     fn close(self: *PushQueue) void {
         self.mutex.lock();
@@ -3266,15 +3301,26 @@ pub const ThreadedSession = struct {
 
     fn writerMain(self: *ThreadedSession) void {
         const queue = self.queue.?;
-        while (queue.popWait()) |entry| {
-            const active = entry.gap or entry.sub.active.load(.acquire);
-            if (active) {
+        var batch: std.ArrayList(u8) = .empty;
+        defer batch.deinit(self.allocator);
+        while (queue.popWait()) |first| {
+            // Coalesce queued pushes into one write (was one
+            // write+flush syscall per frame).
+            batch.clearRetainingCapacity();
+            var entry = first;
+            while (true) {
+                const active = entry.gap or entry.sub.active.load(.acquire);
+                if (active) batch.appendSlice(self.allocator, entry.bytes) catch {};
+                self.allocator.free(entry.bytes);
+                QueuedSub.release(entry.sub);
+                if (batch.items.len >= 64 * 1024) break;
+                entry = queue.tryPop() orelse break;
+            }
+            if (batch.items.len > 0) {
                 self.write_mutex.lock();
-                _ = self.writeLocked(entry.bytes);
+                _ = self.writeLocked(batch.items);
                 self.write_mutex.unlock();
             }
-            self.allocator.free(entry.bytes);
-            QueuedSub.release(entry.sub);
         }
         // Queue drained (incl. GAP push): now shut the socket
         // down so the reader wakes and the client sees gap+FIN.
