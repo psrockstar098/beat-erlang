@@ -567,6 +567,14 @@ pub const EpollServer = struct {
     /// Wall-clock round cap in ms; 0 disables (raw path).
     round_time_budget_ms: i64 = 0,
     accept_budget: usize = max_accepts_per_round,
+    /// Live-connection cap for this reactor; 0 = unlimited
+    /// (the held-connections design point). Operators exposed
+    /// to untrusted clients set --max-connections: excess
+    /// connects are accepted and closed immediately, counted in
+    /// `conns_rejected`, instead of pinning slots/fds until the
+    /// process fd quota pauses accepts for everyone.
+    max_connections: usize = 0,
+    conns_rejected: u64 = 0,
 
     pub const Options = struct {
         reuse_port: bool = false,
@@ -577,6 +585,7 @@ pub const EpollServer = struct {
         round_command_budget: usize = max_commands_per_round,
         round_time_budget_ms: i64 = 0,
         accept_budget: usize = max_accepts_per_round,
+        max_connections: usize = 0,
     };
 
     pub fn init(allocator: std.mem.Allocator, store: *Store, port: u16) !EpollServer {
@@ -653,6 +662,7 @@ pub const EpollServer = struct {
             .round_command_budget = @max(1, opts.round_command_budget),
             .round_time_budget_ms = opts.round_time_budget_ms,
             .accept_budget = @max(1, opts.accept_budget),
+            .max_connections = opts.max_connections,
             .allocator = allocator,
             .store = store,
             .wake_fd = wake_fd,
@@ -1362,6 +1372,16 @@ pub const EpollServer = struct {
                 std.debug.print("epoll: accept failed: {}\n", .{err});
                 return;
             };
+            if (self.max_connections > 0 and
+                self.slot_count - self.free_ids.items.len >= self.max_connections)
+            {
+                // At cap: accept-and-close (draining the backlog
+                // so it cannot spin epoll or starve other
+                // reactors' share), counted, never queued.
+                self.conns_rejected += 1;
+                sys.close(fd);
+                continue;
+            }
             const id = self.allocSlot(fd) catch {
                 sys.close(fd);
                 return;
@@ -2531,8 +2551,11 @@ pub fn serve(
     allocator: std.mem.Allocator,
     store: *Store,
     port: u16,
+    max_connections: usize,
 ) !void {
-    var server = try EpollServer.init(allocator, store, port);
+    var server = try EpollServer.initOptions(allocator, store, port, .{
+        .max_connections = max_connections,
+    });
     defer server.deinit();
     try server.run(port);
 }
@@ -2573,11 +2596,14 @@ pub fn serveWithExecutor(
 /// (including SO_REUSEPORT being unavailable) returns an error
 /// before any thread starts, so the caller can fall back to the
 /// single-core path.
+/// `max_connections` is the process-wide cap (0 = unlimited);
+/// each reactor enforces its ceil share.
 pub fn serveMulti(
     allocator: std.mem.Allocator,
     store: *Store,
     port: u16,
     workers: usize,
+    max_connections: usize,
 ) !void {
     std.debug.assert(workers > 1);
     std.debug.assert(store.shardCount() >= workers);
@@ -2591,6 +2617,7 @@ pub fn serveMulti(
             .reuse_port = true,
             .multi_reactor = true,
             .worker_id = @intCast(i),
+            .max_connections = if (max_connections == 0) 0 else (max_connections + workers - 1) / workers,
         });
         initialized += 1;
     }

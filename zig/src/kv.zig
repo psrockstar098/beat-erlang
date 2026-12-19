@@ -5269,9 +5269,20 @@ test "kv: sso key boundaries and entry sizes" {
         try testing.expectEqual(@as(usize, 1), v.len);
     }
     try testing.expectEqual(@as(usize, 16), @sizeOf(Key));
-    try testing.expectEqual(@as(usize, 40), @sizeOf(crdt.GCounter));
-    try testing.expectEqual(@as(usize, 48), @sizeOf(crdt.PNCounter));
-    try testing.expectEqual(@as(usize, 40), @sizeOf(crdt.OrSet));
+    // Exact sizes are a ReleaseFast footprint guard (the shipped
+    // mode). Safety modes add ArrayList bookkeeping fields, so
+    // GCounter/OrSet grow there (48 B in ReleaseSafe) — assert a
+    // ceiling instead of failing the whole ReleaseSafe suite on
+    // a layout that never ships.
+    if (@import("builtin").mode == .fast) {
+        try testing.expectEqual(@as(usize, 40), @sizeOf(crdt.GCounter));
+        try testing.expectEqual(@as(usize, 48), @sizeOf(crdt.PNCounter));
+        try testing.expectEqual(@as(usize, 40), @sizeOf(crdt.OrSet));
+    } else {
+        try testing.expect(@sizeOf(crdt.GCounter) <= 48);
+        try testing.expect(@sizeOf(crdt.PNCounter) <= 64);
+        try testing.expect(@sizeOf(crdt.OrSet) <= 48);
+    }
 }
 
 test "kv: DELSET CARD MEMBERS sorted, re-add, WAL replay, tag_seq restore" {

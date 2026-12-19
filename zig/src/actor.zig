@@ -2,9 +2,12 @@
 //!
 //! An actor is a thread with:
 //! * its own state (the handler context),
-//! * a bounded mailbox (`MpmcQueue(Message)`, capacity 256 — a full
-//!   mailbox makes `send` fail with `error.MailboxFull` instead of
-//!   growing without bound),
+//! * a bounded mailbox (`MpmcQueue(Message)`, capacity 256 by
+//!   default — a full mailbox makes `send` fail with
+//!   `error.MailboxFull` instead of growing without bound or
+//!   blocking the sender, so cyclic sends cannot deadlock), plus
+//!   a priority control lane so supervisor exit/shutdown messages
+//!   are never starved or dropped behind flooded data,
 //! * `spawn` / `send` / link / monitor.
 //!
 //! Links and monitors are tracked by the supervisor: when an actor
@@ -47,11 +50,28 @@ pub const IdleFn = *const fn (actor: *Actor) anyerror!void;
 /// (e.g. closing the connection socket).
 pub const CleanupFn = *const fn (actor: *Actor) void;
 
-/// Spawn-time knobs (mailbox capacity, name); copied at spawn.
+/// Spawn-time knobs; copied at spawn.
 pub const SpawnOptions = struct {
     on_idle: ?IdleFn = null,
     cleanup: ?CleanupFn = null,
+    /// Bounded mailbox capacity; power of two, at least 2
+    /// (error.InvalidCapacity otherwise). A full mailbox makes
+    /// `send` fail with error.MailboxFull, never block.
+    mailbox_capacity: usize = 256,
+    /// Supervisor reaps (join + deinit) this actor after exit.
+    /// For fire-and-forget actors whose creator keeps no handle
+    /// (net.zig connection actors): without it every exited
+    /// actor leaked its struct, mailbox and name forever.
+    /// Requires a supervisor; the creator must not touch the
+    /// actor after spawn.
+    reap_on_exit: bool = false,
 };
+
+/// A link target: id plus the generation the supervisor assigned
+/// at registration. If the id is later reused by a replacement
+/// actor, the generation differs and a stale exit notification
+/// is not delivered to the new incarnation (ABA guard).
+pub const Link = struct { id: u64, generation: u64 };
 
 /// One actor: own thread, bounded mailbox, handler-owned state.
 /// `send` fails with error.MailboxFull instead of blocking.
@@ -60,6 +80,22 @@ pub const Actor = struct {
     name: []const u8,
     allocator: std.mem.Allocator,
     mailbox: lockfree.MpmcQueue(Message),
+    /// Priority lane for supervisor control/exit messages,
+    /// drained before the data mailbox every iteration. Before
+    /// this, a flooded data mailbox (256 queued texts) silently
+    /// dropped exit notifications and `stop()`'s shutdown, so a
+    /// busy actor could neither be told a linked peer died nor
+    /// be shut down (join hung). Only the supervisor and stop()
+    /// write here, so 64 slots cannot be flooded by data senders.
+    control_mailbox: lockfree.MpmcQueue(Message),
+    /// Set by stop(); checked before every mailbox pop, so
+    /// shutdown is never lost to a full mailbox. Does not
+    /// interrupt a handler or on_idle call already running
+    /// (connection actors bound that with socket timeouts).
+    shutdown_requested: std.atomic.Value(bool) = .init(false),
+    /// Supervisor-assigned incarnation number (0 = unregistered).
+    generation: u64 = 0,
+    reap_on_exit: bool = false,
     /// Written by spawn() after the thread starts, before
     /// `started` is release-stored; read by join() only after an
     /// acquire-load of `started`, so the handle read never races
@@ -81,8 +117,8 @@ pub const Actor = struct {
     /// Set when the actor's thread has exited.
     exited: std.atomic.Value(bool) = .init(false),
     exit_reason: std.atomic.Value(ExitReason) = .init(.normal),
-    /// Links: actor ids to notify on exit.
-    links: std.ArrayList(u64),
+    /// Links: actors to notify on exit (id + generation).
+    links: std.ArrayList(Link),
     links_mutex: sys.Mutex = .{},
 
     /// Spawn an actor. On success the actor owns `name` (freed by
@@ -99,13 +135,17 @@ pub const Actor = struct {
     ) !*Actor {
         const actor = try allocator.create(Actor);
         errdefer allocator.destroy(actor);
-        var mailbox = try lockfree.MpmcQueue(Message).init(allocator, 256);
+        var mailbox = try lockfree.MpmcQueue(Message).init(allocator, options.mailbox_capacity);
         errdefer mailbox.deinit();
+        var control_mailbox = try lockfree.MpmcQueue(Message).init(allocator, 64);
+        errdefer control_mailbox.deinit();
         actor.* = .{
             .id = id,
             .name = name,
             .allocator = allocator,
             .mailbox = mailbox,
+            .control_mailbox = control_mailbox,
+            .reap_on_exit = options.reap_on_exit,
             .handler = handler,
             .handler_ctx = handler_ctx,
             .on_idle = options.on_idle,
@@ -145,7 +185,10 @@ pub const Actor = struct {
         }
         var reason: ExitReason = .normal;
         loop: while (true) {
-            const msg = self.mailbox.tryPop() orelse {
+            if (self.shutdown_requested.load(.acquire)) break :loop;
+            // Control lane first: exit/shutdown never queue
+            // behind a flooded data mailbox.
+            const msg = self.control_mailbox.tryPop() orelse self.mailbox.tryPop() orelse {
                 if (self.on_idle) |idle| {
                     idle(self) catch |err| {
                         if (err == error.ConnectionClosed) {
@@ -186,9 +229,16 @@ pub const Actor = struct {
         if (self.supervisor) |sup| sup.onActorExit(self, reason);
     }
 
-    /// Non-blocking send. Fails when the mailbox is full.
+    /// Non-blocking send. Fails when the mailbox is full; the
+    /// caller keeps ownership of any text payload on failure
+    /// and must free it (no leak, no blocking, no growth).
     pub fn send(self: *Actor, msg: Message) !void {
         if (!self.mailbox.tryPush(msg)) return error.MailboxFull;
+    }
+
+    /// Priority send for supervisor control/exit messages.
+    pub fn sendControl(self: *Actor, msg: Message) !void {
+        if (!self.control_mailbox.tryPush(msg)) return error.MailboxFull;
     }
 
     /// Link `other` to this actor: when this actor exits, `other` gets an
@@ -196,11 +246,13 @@ pub const Actor = struct {
     pub fn link(self: *Actor, other: *Actor) !void {
         self.links_mutex.lock();
         defer self.links_mutex.unlock();
-        try self.links.append(self.allocator, other.id);
+        try self.links.append(self.allocator, .{ .id = other.id, .generation = other.generation });
     }
 
     pub fn stop(self: *Actor) void {
-        self.send(.{ .control = .shutdown }) catch {};
+        // Flag, not a mailbox message: a full mailbox used to
+        // drop the shutdown and join() hung forever.
+        self.shutdown_requested.store(true, .release);
     }
 
     pub fn join(self: *Actor) void {
@@ -220,7 +272,11 @@ pub const Actor = struct {
         while (self.mailbox.tryPop()) |msg| {
             if (msg == .text) self.allocator.free(msg.text);
         }
+        while (self.control_mailbox.tryPop()) |msg| {
+            if (msg == .text) self.allocator.free(msg.text);
+        }
         self.mailbox.deinit();
+        self.control_mailbox.deinit();
         self.links.deinit(self.allocator);
         self.allocator.free(self.name);
         self.allocator.destroy(self);
@@ -315,4 +371,59 @@ test "actor: spawn OOM at every allocation point is clean" {
             falloc.free(name);
         }
     }
+}
+
+test "actor: stop works with a full mailbox, control lane has priority" {
+    // Helium audit regression: shutdown and exit messages shared
+    // the bounded data mailbox, so flooding it dropped stop()
+    // (join hung) and starved supervisor notifications.
+    const alloc = std.testing.allocator;
+    const Gate = struct {
+        release: std.atomic.Value(bool) = .init(false),
+        entered: std.atomic.Value(bool) = .init(false),
+        order: [8]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+        order_len: std.atomic.Value(usize) = .init(0),
+        fn handler(actor: *Actor, msg: Message) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(actor.handler_ctx));
+            switch (msg) {
+                .text => |text| {
+                    defer actor.allocator.free(text);
+                    if (!self.entered.swap(true, .acq_rel)) {
+                        while (!self.release.load(.acquire)) sys.sleepNs(100 * std.time.ns_per_us);
+                    }
+                    const i = self.order_len.fetchAdd(1, .monotonic);
+                    if (i < self.order.len) self.order[i] = 't';
+                },
+                .exit => {
+                    const i = self.order_len.fetchAdd(1, .monotonic);
+                    if (i < self.order.len) self.order[i] = 'x';
+                },
+                .control => {},
+            }
+        }
+    };
+    var gate = Gate{};
+    const actor = try Actor.spawn(alloc, null, 3, try alloc.dupe(u8, "gated"), Gate.handler, &gate, .{ .mailbox_capacity = 4 });
+    defer actor.deinit();
+    try actor.send(.{ .text = try alloc.dupe(u8, "first") });
+    var waited: usize = 0;
+    while (!gate.entered.load(.acquire) and waited < 5000) : (waited += 1) sys.sleepNs(1 * std.time.ns_per_ms);
+    try std.testing.expect(gate.entered.load(.acquire));
+    // Fill the data mailbox completely; the next send is rejected
+    // (caller keeps the payload) instead of blocking or growing.
+    for (0..4) |_| try actor.send(.{ .text = try alloc.dupe(u8, "queued") });
+    const extra = try alloc.dupe(u8, "extra");
+    try std.testing.expectError(error.MailboxFull, actor.send(.{ .text = extra }));
+    alloc.free(extra);
+    // Exit notification still lands, ahead of the queued texts.
+    try actor.sendControl(.{ .exit = .{ .actor_id = 99, .reason = .crashed } });
+    gate.release.store(true, .release);
+    waited = 0;
+    while (gate.order_len.load(.monotonic) < 6 and waited < 5000) : (waited += 1) sys.sleepNs(1 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(usize, 6), gate.order_len.load(.monotonic));
+    // first text, then exit (priority), then the 4 queued texts.
+    try std.testing.expectEqualSlices(u8, "txtttt", gate.order[0..6]);
+    actor.stop();
+    actor.join();
+    try std.testing.expect(actor.exited.load(.acquire));
 }

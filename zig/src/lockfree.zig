@@ -32,7 +32,13 @@ pub fn MpmcQueue(comptime T: type) type {
         allocator: std.mem.Allocator,
 
         pub fn init(allocator: std.mem.Allocator, cap: usize) !Self {
-            std.debug.assert(cap > 0 and (cap & (cap - 1)) == 0);
+            // Runtime check, not a debug assert: in ReleaseFast a
+            // cap of 0 underflowed `cap - 1` and a non-power-of-two
+            // silently corrupted the ring indexing. Cap 1 is also
+            // rejected: Vyukov sequence numbers cannot distinguish
+            // full from empty in a single cell (a second push
+            // overwrites the first, proven by the cap-1 test).
+            if (cap < 2 or (cap & (cap - 1)) != 0) return error.InvalidCapacity;
             const cells = try allocator.alloc(Cell, cap);
             for (cells, 0..) |*cell, i| {
                 cell.sequence = std.atomic.Value(usize).init(i);
@@ -125,7 +131,7 @@ pub fn SpscRing(comptime T: type) type {
         allocator: std.mem.Allocator,
 
         pub fn init(allocator: std.mem.Allocator, cap: usize) !Self {
-            std.debug.assert(cap > 0 and (cap & (cap - 1)) == 0);
+            if (cap == 0 or (cap & (cap - 1)) != 0) return error.InvalidCapacity;
             return .{
                 .slots = try allocator.alloc(T, cap),
                 .mask = cap - 1,
@@ -245,4 +251,32 @@ test "spsc ring: round trip and wraparound" {
     for (0..8) |i| try testing.expect(r.tryPush(@as(u64, @intCast(i))));
     try testing.expect(!r.tryPush(99));
     try testing.expectEqual(@as(usize, 8), r.len());
+}
+
+test "queues: cap 0/1 and non-power-of-two rejected (mpmc), spsc cap 1 works" {
+    // Helium audit: capacity was only debug-asserted, so ReleaseFast
+    // accepted cap 0 (mask underflow) and non-powers of two (ring
+    // index corruption). Both must be a clean error in every mode.
+    try testing.expectError(error.InvalidCapacity, MpmcQueue(u32).init(testing.allocator, 0));
+    try testing.expectError(error.InvalidCapacity, MpmcQueue(u32).init(testing.allocator, 3));
+    try testing.expectError(error.InvalidCapacity, MpmcQueue(u32).init(testing.allocator, 6));
+    try testing.expectError(error.InvalidCapacity, SpscRing(u32).init(testing.allocator, 0));
+    try testing.expectError(error.InvalidCapacity, SpscRing(u32).init(testing.allocator, 5));
+
+    try testing.expectError(error.InvalidCapacity, MpmcQueue(u32).init(testing.allocator, 1));
+    var q = try MpmcQueue(u32).init(testing.allocator, 2);
+    defer q.deinit();
+    try testing.expect(q.tryPush(7));
+    try testing.expect(q.tryPush(8));
+    try testing.expect(!q.tryPush(9)); // full at capacity 2
+    try testing.expectEqual(@as(?u32, 7), q.tryPop());
+    try testing.expectEqual(@as(?u32, 8), q.tryPop());
+    try testing.expect(q.tryPop() == null);
+
+    var r = try SpscRing(u32).init(testing.allocator, 1);
+    defer r.deinit();
+    try testing.expect(r.tryPush(9));
+    try testing.expect(!r.tryPush(10));
+    try testing.expectEqual(@as(?u32, 9), r.tryPop());
+    try testing.expect(r.tryPop() == null);
 }

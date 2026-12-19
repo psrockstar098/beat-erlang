@@ -6,6 +6,16 @@
 //! deque from the front. A worker with an empty deque tries every other
 //! worker in turn before sleeping briefly. `steals` counts real steals
 //! so tests can prove stealing happened instead of trusting a comment.
+//!
+//! Bounds (Helium audit): worker_count 0 is rejected (submit used to
+//! index workers[0] / modulo zero), each deque is capped
+//! (`max_queued_per_worker`, submit fails error.QueueFull instead of
+//! growing without bound under a task flood), and owner LIFO pop is
+//! aged — every `aging_interval` pops the oldest task runs — so a
+//! steady stream of new tasks cannot starve the bottom of the deque
+//! forever on a single worker. A task that blocks still blocks its
+//! worker thread; tasks are plain functions and cannot be preempted
+//! or budget-sliced here (cooperative budget is the caller's job).
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -16,20 +26,37 @@ pub const Task = struct {
     ctx: *anyopaque,
 };
 
+/// Default per-worker queue cap. Far above any bench burst here;
+/// the point is a flood gets error.QueueFull, not unbounded RAM.
+pub const default_max_queued_per_worker: usize = 65_536;
+/// Owner pops between forced oldest-task runs (anti-starvation).
+const aging_interval: usize = 32;
+
 const Worker = struct {
     deque: std.ArrayList(Task),
     allocator: std.mem.Allocator,
+    max_queued: usize = default_max_queued_per_worker,
+    pops_since_oldest: usize = 0,
     mutex: sys.Mutex = .{},
 
     fn popBack(self: *Worker) ?Task {
         self.mutex.lock();
         defer self.mutex.unlock();
+        if (self.deque.items.len == 0) return null;
+        self.pops_since_oldest += 1;
+        if (self.pops_since_oldest >= aging_interval and self.deque.items.len > 1) {
+            // Aging: run the oldest queued task so continuous
+            // submissions cannot starve it under pure LIFO.
+            self.pops_since_oldest = 0;
+            return self.deque.orderedRemove(0);
+        }
         return self.deque.pop();
     }
 
     fn pushBack(self: *Worker, task: Task) !void {
         self.mutex.lock();
         defer self.mutex.unlock();
+        if (self.deque.items.len >= self.max_queued) return error.QueueFull;
         try self.deque.append(self.allocator, task);
     }
 
@@ -69,6 +96,7 @@ pub const Scheduler = struct {
     completed: std.atomic.Value(u64) = .init(0),
 
     pub fn init(allocator: std.mem.Allocator, worker_count: usize) !Scheduler {
+        if (worker_count == 0) return error.InvalidWorkerCount;
         const workers = try allocator.alloc(Worker, worker_count);
         for (workers) |*w| w.* = .{ .deque = .empty, .allocator = allocator };
         return .{
@@ -179,8 +207,10 @@ pub const Scheduler = struct {
     }
 
     /// Submit to one specific worker (used by the test to force stealing).
+    /// Out-of-range is an error, not a silent modulo wrap.
     pub fn submitTo(self: *Scheduler, worker: usize, task: Task) !void {
-        try self.workers[worker % self.workers.len].pushBack(task);
+        if (worker >= self.workers.len) return error.InvalidWorker;
+        try self.workers[worker].pushBack(task);
     }
 
     pub fn totalSteals(self: *Scheduler) u64 {
@@ -223,4 +253,46 @@ test "scheduler: all tasks run and stealing happens" {
     try testing.expectEqual(@as(u64, total_tasks), counter.value.load(.monotonic));
     // Stealing is the only way workers 1-3 could have run tasks.
     try testing.expect(sched.totalSteals() > 0);
+}
+
+test "scheduler: zero workers rejected, queue cap, LIFO aging" {
+    const alloc = testing.allocator;
+    try testing.expectError(error.InvalidWorkerCount, Scheduler.init(alloc, 0));
+
+    var sched = try Scheduler.init(alloc, 1);
+    defer sched.deinit();
+    try testing.expectError(error.InvalidWorker, sched.submitTo(1, .{ .run = struct {
+        fn run(_: *anyopaque) void {}
+    }.run, .ctx = undefined }));
+
+    // Queue cap: flood gets QueueFull, not unbounded growth.
+    sched.workers[0].max_queued = 4;
+    const Noop = struct {
+        fn run(_: *anyopaque) void {}
+    };
+    for (0..4) |_| try sched.submit(.{ .run = Noop.run, .ctx = undefined });
+    try testing.expectError(error.QueueFull, sched.submit(.{ .run = Noop.run, .ctx = undefined }));
+    while (sched.workers[0].popBack()) |_| {}
+
+    // Aging: task 0 (oldest) must surface within aging_interval
+    // pops even though the owner pops LIFO.
+    sched.workers[0].max_queued = 1024;
+    const Ids = struct {
+        var values: [128]usize = undefined;
+        fn run(ctx: *anyopaque) void {
+            _ = ctx;
+        }
+    };
+    for (0..128) |i| {
+        Ids.values[i] = i;
+        try sched.submitTo(0, .{ .run = Ids.run, .ctx = &Ids.values[i] });
+    }
+    var oldest_pos: ?usize = null;
+    var pos: usize = 0;
+    while (sched.workers[0].popBack()) |task| : (pos += 1) {
+        const v: *usize = @ptrCast(@alignCast(task.ctx));
+        if (v.* == 0) oldest_pos = pos;
+    }
+    try testing.expect(oldest_pos != null);
+    try testing.expect(oldest_pos.? <= aging_interval);
 }

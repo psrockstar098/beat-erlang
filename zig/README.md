@@ -12,17 +12,12 @@ cd zig
 zig build -j2          # binary: zig-out/bin/beat-zig
 ```
 
-Tests (direct invocation — `zig build test` hangs in this VM's test-runner
-listen mode; see STATUS.md):
+Tests:
 
 ```sh
-cd zig && ~/.local/bin/zig test \
-  --dep build_options --dep c_openssl --dep c_lsm \
-  -Mroot=src/root.zig \
-  -Mbuild_options=.zig-cache/o/8ef3041debaa59e1ddb21c9077d14e8e/options.zig \
-  -Mc_openssl=.zig-cache/o/163b19b62a72ef2892ef6b929210d516/c_openssl.zig \
-  -Mc_lsm=.zig-cache/o/fe530fc56a4698858821aded29bed6b8/c_rocksdb.zig \
-  -lssl -lcrypto -lrocksdb -lc --cache-dir .zig-cache -j2
+cd zig && zig build test -j2 --summary all
+# safety-checked build (asserts + overflow checks on):
+cd zig && zig build test -j2 -Doptimize=ReleaseSafe --summary all
 ```
 
 Live smoke test (protocol, CRASH isolation, SIGKILL durability, two-node

@@ -72,7 +72,20 @@ of applied. Concretely:
    previously the line buffer grew without bound), plus
    `SO_RCVTIMEO`/`SO_SNDTIMEO`: 10 s handshake, 60 s read idle.
    Cheap because TLS is thread-per-connection.
-7. **Unknown-command echo** (`kv.zig`, `vm_guest.zig`). The
+7. **Actor/supervision bounds** (`actor.zig`, `supervisor.zig`,
+   `scheduler.zig`, `lockfree.zig`, `net.zig`). Supervisor
+   exit/shutdown messages ride a priority control lane, so a
+   flooded data mailbox cannot drop `stop()` or starve exit
+   notifications; restart intensity is capped (10 restarts /
+   10 s, monotonic clock) so a crash-looping factory cannot
+   spawn threads forever; duplicate live actor ids are rejected
+   and link notifications are generation-checked (no stale
+   incarnation delivery); queue capacities are validated at
+   runtime (cap 0 / non-power-of-two is an error in every build
+   mode, not a debug assert); scheduler queues are capped and
+   LIFO pop is aged against starvation; exited connection
+   actors on the threaded path are reaped instead of leaking.
+8. **Unknown-command echo** (`kv.zig`, `vm_guest.zig`). The
    command is echoed only if it is a printable token ≤ 64 bytes;
    raw binary/control input gets a generic `-ERR unknown command`
    instead of being reflected on the wire.
@@ -86,14 +99,18 @@ not by per-request work on the hot path:
 - **No auth on the plaintext client port.** Trusted-network only.
   Adding per-connection auth would tax every benchmarked path;
   mTLS mode is the authenticated option.
-- **Slowloris / no idle timeout on plaintext paths.** The epoll
+- **Slowloris / no idle timeout on the epoll path.** The epoll
   reactors hold idle/slow connections at ~hundreds of bytes each
-  (that is the 200k-connection design point); there are no
-  idle-timeout sweeps, per-connection caps, or rate limits. An
+  (that is the 200k-connection design point); there is no
+  idle-timeout sweep and no per-connection rate limit. An
   attacker with network reach can hold connections and drip
   bytes; the cost is bounded memory per connection, not threads.
-  (TLS mode does have socket timeouts — thread-per-connection
-  makes idle threads the scarce resource there.)
+  Operators can bound the count with `--max-connections <n>`
+  (default 0 = unlimited; excess connects are closed immediately
+  and counted). The thread-per-connection paths are bounded
+  differently: `--threaded` caps live connection actors at 1024
+  with 300 s read / 30 s write socket timeouts, and TLS mode has
+  its own socket timeouts (item 6 above).
 - **Unbounded state and WAL growth.** No key quotas, eviction, or
   per-connection state caps: a client can create keys/counters/
   set members until memory runs out, and the WAL is never

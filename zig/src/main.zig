@@ -118,6 +118,10 @@ const Config = struct {
     /// budget (bytes). Defaults: 16 MiB / 256 MiB.
     push_queue_bytes: usize = protocol.default_push_queue_bytes,
     push_total_bytes: usize = protocol.default_push_total_bytes,
+    /// Live-connection cap on the epoll paths; 0 = unlimited
+    /// (default, the held-connections design point). Set it
+    /// when untrusted clients can reach the port.
+    max_connections: usize = 0,
 };
 
 pub const max_workers = 16;
@@ -132,6 +136,7 @@ fn usage() void {
         \\               [--lsm] [--no-wal]  (LSM mirror opt-in; --no-wal = ephemeral, no durability)
         \\               [--allow-insecure-auth]  (v2 AUTH token from BEAT_AUTH_TOKEN env; plaintext AUTH only with this flag)
         \\               [--push-queue-bytes <n>] [--push-total-bytes <n>]  (per-conn / global queued push caps, default 16MiB/256MiB; overflow = GAP push + close)
+        \\               [--max-connections <n>]  (epoll live-connection cap, 0 = unlimited default; excess connects closed immediately)
         \\
     , .{});
 }
@@ -197,6 +202,10 @@ fn parseArgs(allocator: std.mem.Allocator, args: *std.process.Args.Iterator) !Co
                 return error.BadPushTotalBytes;
             if (cfg.push_total_bytes < cfg.push_queue_bytes)
                 return error.BadPushTotalBytes;
+        } else if (std.mem.eql(u8, arg, "--max-connections")) {
+            const v = args.next() orelse return error.MissingValue;
+            cfg.max_connections = std.fmt.parseInt(usize, v, 10) catch
+                return error.BadMaxConnections;
         } else if (std.mem.eql(u8, arg, "--vm")) {
             cfg.vm = true;
         } else if (std.mem.eql(u8, arg, "--vm-admin")) {
@@ -605,7 +614,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (workers > 1) {
-        event_loop_mod.serveMulti(allocator, &store, cfg.port, workers) catch |err| {
+        event_loop_mod.serveMulti(allocator, &store, cfg.port, workers, cfg.max_connections) catch |err| {
             // Setup failure (e.g. SO_REUSEPORT unavailable) happens
             // before any reactor starts: fall back to the exact
             // single-core path. The store keeps its shards; the
@@ -614,10 +623,10 @@ pub fn main(init: std.process.Init) !void {
                 "beat-zig: multi-core setup failed ({}); falling back to single-core epoll\n",
                 .{err},
             );
-            try event_loop_mod.serve(allocator, &store, cfg.port);
+            try event_loop_mod.serve(allocator, &store, cfg.port, cfg.max_connections);
         };
         return;
     }
 
-    try event_loop_mod.serve(allocator, &store, cfg.port);
+    try event_loop_mod.serve(allocator, &store, cfg.port, cfg.max_connections);
 }
