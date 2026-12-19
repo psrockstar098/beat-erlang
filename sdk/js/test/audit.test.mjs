@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import net from "node:net";
 import {
   ClientV2, PoolV2, BatchV2, encodeFrame, OP, FEATURE, ALL_FEATURES,
+  parseArrayBody, parseMapBody,
 } from "../src/protocol.js";
 import { startMockV2 } from "./mock-protocol-server.mjs";
 
@@ -281,4 +282,68 @@ test("v2 audit2: iterator overflow, waiter cap, return() closes", async () => {
   assert.equal(c.closed, false);
   assert.equal(await c.get("missing"), null);
   await c.close(); await mock.close();
+});
+
+test("wave1219: gather fast lane (mGet/mSet seq, concurrent, unicode, buffers)", async () => {
+  const mock = await startMockV2();
+  const c = await ClientV2.connect({ port: mock.port, decode: "utf8" });
+  // Direct-string encode: multibyte keys/values, empty value.
+  assert.equal(await c.mSet([["kéy-🔑", "välue"], ["empty", ""], ["plain", "1"]]), 3);
+  assert.deepEqual(await c.mGet(["kéy-🔑", "missing", "empty", "plain"]),
+    ["välue", null, "", "1"]);
+  // Buffer keys/values keep the general encoder semantics.
+  assert.equal(await c.mSet([[Buffer.from("bk"), Buffer.from("bv")]]), 1);
+  assert.deepEqual(await c.mGet([Buffer.from("bk"), "plain"]), ["bv", "1"]);
+  // Validation still rejects before send; client stays usable.
+  await assert.rejects(c.mGet([""]), /must not be empty/);
+  await assert.rejects(c.mGet([]), /1\.\.10000/);
+  await assert.rejects(c.mSet([["", "x"]]), /must not be empty/);
+  assert.equal(await c.get("plain"), "1");
+  // Concurrent gathers coalesce (auto-batch) and stay ordered.
+  const keys = Array.from({ length: 50 }, (_, i) => `g${i}`);
+  await c.mSet(keys.map((k, i) => [k, String(i)]));
+  const rounds = await Promise.all(
+    Array.from({ length: 32 }, () => c.mGet(keys)));
+  for (const r of rounds) assert.deepEqual(r, keys.map((_, i) => String(i)));
+  // Sequential after the burst: single-flight lane still correct.
+  assert.deepEqual(await c.mGet(["g0", "g49"]), ["0", "49"]);
+  // Gather frame cache is snapshot-compared: mutating the keys
+  // array in place (element or length) is honored, never replayed.
+  const mk = ["g1", "g2"];
+  assert.deepEqual(await c.mGet(mk), ["1", "2"]);
+  assert.deepEqual(await c.mGet(mk), ["1", "2"]); // cache hit
+  mk[0] = "g3";
+  assert.deepEqual(await c.mGet(mk), ["3", "2"]);
+  mk.push("g4");
+  assert.deepEqual(await c.mGet(mk), ["3", "2", "4"]);
+  await c.close(); await mock.close();
+});
+
+test("wave1219: pool mGet/mSet direct lane + collection parse errors", async () => {
+  const mock = await startMockV2();
+  const pool = await PoolV2.create({ port: mock.port, size: 2, decode: "utf8" });
+  assert.equal(await pool.mSet([["pa", "1"], ["pb", "2"]]), 2);
+  assert.deepEqual(await pool.mGet(["pa", "nope", "pb"]), ["1", null, "2"]);
+  await pool.close(); await mock.close();
+  // Inlined element parser keeps every malformed-body rejection.
+  const elem = (tag, payload) => {
+    const h = Buffer.alloc(5); h[0] = tag; h.writeUInt32LE(payload.length, 1);
+    return Buffer.concat([h, payload]);
+  };
+  const arr = (...els) => {
+    const h = Buffer.alloc(4); h.writeUInt32LE(els.length);
+    return Buffer.concat([h, ...els]);
+  };
+  assert.deepEqual(parseArrayBody(arr(elem(1, Buffer.from("a")), elem(0, Buffer.alloc(0))), true),
+    ["a", null]);
+  assert.throws(() => parseArrayBody(arr(elem(9, Buffer.alloc(0))), true), /unknown element tag/);
+  assert.throws(() => parseArrayBody(arr(elem(0, Buffer.from("x"))), true), /NULL element/);
+  assert.throws(() => parseArrayBody(Buffer.concat([arr(elem(1, Buffer.from("a"))), Buffer.from("z")]), true),
+    /does not tile/);
+  const mapBody = (() => {
+    const h = Buffer.alloc(4); h.writeUInt32LE(1);
+    const k = Buffer.from("k"); const kh = Buffer.alloc(2); kh.writeUInt16LE(1);
+    return Buffer.concat([h, kh, k, elem(1, Buffer.from("v"))]);
+  })();
+  assert.deepEqual([...parseMapBody(mapBody, true)], [["k", "v"]]);
 });

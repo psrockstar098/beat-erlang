@@ -75,12 +75,12 @@ subscription.
 
 Numbers vs both raw baselines (per-op and competent same-shape
 batched), Node + Bun, with memory/CPU/scale and the losses kept
-in: `bench/RESULTS-audit2-2026-12-14.md`.
+in: `bench/RESULTS-wave1219-2026-12-19.md`.
 
-Tests: `npm test` (86 tests: v1 + v2 + audit regressions, mocks) or
-`npm run test:v2` (golden vectors + mock). Real server:
+Tests: `npm test` (protocol + audit regressions, mocks; Node and
+Bun). Real server:
 `BEAT_ADDR=127.0.0.1:5555 node test/real-protocol.mjs`. Bench vs raw:
-`npm run bench` (see `bench/RESULTS-audit2-2026-12-14.md`).
+`npm run bench` (see `bench/RESULTS-wave1219-2026-12-19.md`).
 
 ## Test
 
@@ -89,4 +89,4 @@ npm test                 # protocol + audit suites (mocks)
 npm run bench            # bench vs raw baselines (mock; BEAT_ADDR=... for real)
 ```
 
-Latest numbers: `bench/RESULTS-audit2-2026-12-14.md`.
+Latest numbers: `bench/RESULTS-wave1219-2026-12-19.md`.

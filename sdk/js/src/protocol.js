@@ -265,42 +265,61 @@ export function decodeFrame(buf, off = 0, maxBody = MAX_FRAME) {
   return { type, flags, id, ext, body: buf.subarray(p + extLen, off + total), consumed: total };
 }
 
-function parseElement(buf, p, end, decode) {
-  if (p + 5 > end) throw protoErr("truncated collection element");
-  const tag = buf[p], len = readU32(buf, p + 1); p += 5;
-  if (p + len > end) throw protoErr("collection element overruns body");
-  let value;
-  if (tag === 0) { if (len !== 0) throw protoErr("NULL element with len != 0"); value = null; }
-  else if (tag === 1) value = decode ? buf.toString("utf8", p, p + len) : copyRange(buf, p, len);
-  else if (tag === 2) { if (len !== 8) throw protoErr("INT element len != 8"); value = fastInt(buf, p); }
-  else if (tag === 3) { if (len !== 1 || buf[p] > 1) throw protoErr("bad BOOL element"); value = buf[p] === 1; }
-  else throw protoErr(`unknown element tag ${tag}`);
-  return [value, p + len];
+// Element parse inlined into both collection parsers: the tuple
+// return allocated one array per element on the gather (MGET)
+// hot path. Offset variants let convertAt parse in place in the
+// receive chunk instead of allocating a subarray view per reply.
+function parseArrayAt(buf, off, len, decode, prefix = 0) {
+  const end = off + len;
+  if (len < prefix + 4) throw protoErr("truncated ARRAY");
+  const count = readU32(buf, off + prefix);
+  if (count > 40000) throw protoErr(`ARRAY count ${count} over cap`);
+  const out = new Array(count); let p = off + prefix + 4;
+  for (let i = 0; i < count; i++) {
+    if (p + 5 > end) throw protoErr("truncated collection element");
+    const tag = buf[p], elen = readU32(buf, p + 1); p += 5;
+    if (p + elen > end) throw protoErr("collection element overruns body");
+    if (tag === 1) out[i] = decode ? buf.toString("utf8", p, p + elen) : copyRange(buf, p, elen);
+    else if (tag === 0) { if (elen !== 0) throw protoErr("NULL element with len != 0"); out[i] = null; }
+    else if (tag === 2) { if (elen !== 8) throw protoErr("INT element len != 8"); out[i] = fastInt(buf, p); }
+    else if (tag === 3) { if (elen !== 1 || buf[p] > 1) throw protoErr("bad BOOL element"); out[i] = buf[p] === 1; }
+    else throw protoErr(`unknown element tag ${tag}`);
+    p += elen;
+  }
+  if (p !== end) throw protoErr("ARRAY body does not tile");
+  return out;
 }
 export function parseArrayBody(body, decode = false, prefix = 0) {
-  if (body.length < prefix + 4) throw protoErr("truncated ARRAY");
-  const count = readU32(body, prefix);
-  if (count > 40000) throw protoErr(`ARRAY count ${count} over cap`);
-  const out = new Array(count); let p = prefix + 4;
-  for (let i = 0; i < count; i++) { const [v, np] = parseElement(body, p, body.length, decode); out[i] = v; p = np; }
-  if (p !== body.length) throw protoErr("ARRAY body does not tile");
+  return parseArrayAt(body, 0, body.length, decode, prefix);
+}
+function parseMapAt(buf, off, len, decode) {
+  const end = off + len;
+  if (len < 4) throw protoErr("truncated MAP");
+  const count = readU32(buf, off);
+  if (count > 40000) throw protoErr(`MAP count ${count} over cap`);
+  const out = new Map(); let p = off + 4;
+  for (let i = 0; i < count; i++) {
+    if (p + 2 > end) throw protoErr("truncated MAP key");
+    const klen = readU16(buf, p); p += 2;
+    if (p + klen > end) throw protoErr("MAP key overruns body");
+    const k = buf.toString("utf8", p, p + klen); p += klen;
+    if (out.has(k)) throw protoErr("duplicate MAP key");
+    if (p + 5 > end) throw protoErr("truncated collection element");
+    const tag = buf[p], elen = readU32(buf, p + 1); p += 5;
+    if (p + elen > end) throw protoErr("collection element overruns body");
+    let v;
+    if (tag === 1) v = decode ? buf.toString("utf8", p, p + elen) : copyRange(buf, p, elen);
+    else if (tag === 0) { if (elen !== 0) throw protoErr("NULL element with len != 0"); v = null; }
+    else if (tag === 2) { if (elen !== 8) throw protoErr("INT element len != 8"); v = fastInt(buf, p); }
+    else if (tag === 3) { if (elen !== 1 || buf[p] > 1) throw protoErr("bad BOOL element"); v = buf[p] === 1; }
+    else throw protoErr(`unknown element tag ${tag}`);
+    out.set(k, v); p += elen;
+  }
+  if (p !== end) throw protoErr("MAP body does not tile");
   return out;
 }
 export function parseMapBody(body, decode = false) {
-  if (body.length < 4) throw protoErr("truncated MAP");
-  const count = readU32(body, 0);
-  if (count > 40000) throw protoErr(`MAP count ${count} over cap`);
-  const out = new Map(); let p = 4;
-  for (let i = 0; i < count; i++) {
-    if (p + 2 > body.length) throw protoErr("truncated MAP key");
-    const klen = readU16(body, p); p += 2;
-    if (p + klen > body.length) throw protoErr("MAP key overruns body");
-    const k = body.toString("utf8", p, p + klen); p += klen;
-    if (out.has(k)) throw protoErr("duplicate MAP key");
-    const [v, np] = parseElement(body, p, body.length, decode); out.set(k, v); p = np;
-  }
-  if (p !== body.length) throw protoErr("MAP body does not tile");
-  return out;
+  return parseMapAt(body, 0, body.length, decode);
 }
 export function parseErrorBody(body, ext = null) {
   if (body.length < 6) throw protoErr("truncated ERROR body");
@@ -544,6 +563,32 @@ function encodeOp(d, lim) {
       // Validate every key before allocating: a bad key late in the
       // list must not leave a half-written frame behind (it is
       // discarded either way, but sizing needs the byte lengths).
+      // All-string keys (the gather shape) write straight into
+      // the args buffer: no per-key Buffer.from + copy. Byte
+      // lengths are measured once and reused for sizing+checks.
+      let allStr = true;
+      for (let i = 0; i < keys.length; i++)
+        if (typeof keys[i] !== "string") { allStr = false; break; }
+      if (allStr) {
+        const lens = new Array(keys.length);
+        let total = 4;
+        for (let i = 0; i < keys.length; i++) {
+          const kb = Buffer.byteLength(keys[i]);
+          if (kb === 0) throw localErr("key must not be empty");
+          if (kb > lim.maxKey) throw localErr(`key ${kb} > max_key ${lim.maxKey}`, 10);
+          if (kb > 0xffff) throw localErr(`key too long (${kb} > 65535)`, 10);
+          lens[i] = kb; total += 2 + kb;
+        }
+        args = Buffer.allocUnsafe(total);
+        writeU32(args, 0, keys.length);
+        let p = 4;
+        for (let i = 0; i < keys.length; i++) {
+          writeU16(args, p, lens[i]); p += 2;
+          if (lens[i]) args.write(keys[i], p);
+          p += lens[i];
+        }
+        break;
+      }
       const kbs = new Array(keys.length);
       let total = 4;
       for (let i = 0; i < keys.length; i++) {
@@ -561,6 +606,35 @@ function encodeOp(d, lim) {
       if (!Array.isArray(d.pairs)) throw localErr("mset pairs must be an array");
       const pairs = d.pairs;
       if (!pairs.length || pairs.length > 10000) throw localErr("mset count must be 1..10000");
+      let allStr = true;
+      for (let i = 0; i < pairs.length; i++)
+        if (typeof pairs[i]?.[0] !== "string" || typeof pairs[i]?.[1] !== "string") { allStr = false; break; }
+      if (allStr) {
+        const lens = new Array(pairs.length * 2);
+        let total = 4;
+        for (let i = 0; i < pairs.length; i++) {
+          const kb = Buffer.byteLength(pairs[i][0]), vb = Buffer.byteLength(pairs[i][1]);
+          if (kb === 0) throw localErr("key must not be empty");
+          if (kb > lim.maxKey) throw localErr(`key ${kb} > max_key ${lim.maxKey}`, 10);
+          if (kb > 0xffff) throw localErr(`key too long (${kb} > 65535)`, 10);
+          if (vb > lim.maxValueToServer)
+            throw localErr(`value ${vb} > max_value ${lim.maxValueToServer}`, 10);
+          lens[i * 2] = kb; lens[i * 2 + 1] = vb;
+          total += 2 + kb + 4 + vb;
+        }
+        args = Buffer.allocUnsafe(total);
+        writeU32(args, 0, pairs.length);
+        let p = 4;
+        for (let i = 0; i < pairs.length; i++) {
+          writeU16(args, p, lens[i * 2]); p += 2;
+          if (lens[i * 2]) args.write(pairs[i][0], p);
+          p += lens[i * 2];
+          writeU32(args, p, lens[i * 2 + 1]); p += 4;
+          if (lens[i * 2 + 1]) args.write(pairs[i][1], p);
+          p += lens[i * 2 + 1];
+        }
+        break;
+      }
       const flat = new Array(pairs.length * 2);
       let total = 4;
       for (let i = 0; i < pairs.length; i++) {
@@ -696,14 +770,14 @@ function convertAt(code, type, buf, off, len, decode) {
       return buf[off] === 1;
     case 5:
       if (type !== 5) throw protoErr(`expected ARRAY, got type ${type}`);
-      return parseArrayBody(buf.subarray(off, off + len), decode);
+      return parseArrayAt(buf, off, len, decode);
     case 6:
       if (type !== 6) throw protoErr(`expected MAP, got type ${type}`);
-      return parseMapBody(buf.subarray(off, off + len), decode);
+      return parseMapAt(buf, off, len, decode);
     case 7: {
       if (type !== 5 || len < 8) throw protoErr("expected ARRAY with cursor prefix");
-      const body = buf.subarray(off, off + len);
-      return { items: parseArrayBody(body, decode, 8), nextCursor: body.readBigUInt64LE(0) };
+      return { items: parseArrayAt(buf, off, len, decode, 8),
+        nextCursor: buf.readBigUInt64LE(off) };
     }
     default:
       if (type === 0) return undefined;
@@ -717,8 +791,8 @@ function convertAt(code, type, buf, off, len, decode) {
         if (len !== 1 || buf[off] > 1) throw protoErr("expected BOOL(1)");
         return buf[off] === 1;
       }
-      if (type === 5) return parseArrayBody(buf.subarray(off, off + len), decode);
-      if (type === 6) return parseMapBody(buf.subarray(off, off + len), decode);
+      if (type === 5) return parseArrayAt(buf, off, len, decode);
+      if (type === 6) return parseMapAt(buf, off, len, decode);
       throw protoErr(`unexpected reply type ${type}`);
   }
 }
@@ -824,8 +898,12 @@ function snapshotMatches(snap, list) {
     const d = list[n];
     if (snap[i++] !== d.name) return false;
     const fields = SNAP_FIELDS[d.name] ?? [];
-    for (const f of fields) if (!snapEqual(snap[i++], d[f])) return false;
+    for (const f of fields) {
+      const sv = snap[i++];
+      if (sv !== d[f] && !snapEqual(sv, d[f])) return false;
+    }
     const so = snap[i++];
+    if (so === null && !d.opts) continue;
     const co = snapOpts(d.opts);
     if (so === null || co === null) { if (so !== co) return false; }
     else {
@@ -1004,6 +1082,8 @@ export class ClientV2 {
   #hotGetKey; #hotGetFrame; #hotSetKey; #hotSetVal; #hotSetFrame;
   #hotIncrKey; #hotIncrFrame; #hotPubCh; #hotPubMsg; #hotPubFrame;
   #hotDelKey; #hotDelFrame;
+  #hotMGetKeys = null; #hotMGetFrame = null; // snapshot-compared gather cache
+  #tmplFrame = null; #tmplN = 0; #tmplBatch = false; #tmplBuf = null;
   // Single-flight fast path: sole in-flight op on an idle connection
   // uses fields, not an entry object.
   #sResolve = null; #sReject = null; #sExpect = 0; #sMutation = false;
@@ -1072,6 +1152,8 @@ export class ClientV2 {
     this.#hotIncrKey = this.#hotIncrFrame = undefined;
     this.#hotDelKey = this.#hotDelFrame = undefined;
     this.#hotPubCh = this.#hotPubMsg = this.#hotPubFrame = undefined;
+    this.#hotMGetKeys = this.#hotMGetFrame = null;
+    this.#tmplFrame = this.#tmplBuf = null; this.#tmplN = 0;
     this.#pushCache = null;
     return new Promise((resolve, reject) => {
       if (o.signal?.aborted)
@@ -1601,6 +1683,33 @@ export class ClientV2 {
     if (!en.auto) { sock.write(en.frame); return; }
     const subs = en.auto, from = en.autoFrom, to = en.autoTo;
     if (to - from === 1 && !en.batch) { sock.write(subs[from].frame); return; }
+    // Identical-frame burst (the concurrent hot-op shape: every
+    // sub-op carries the same prepared frame object): one cached
+    // envelope template, written as-is — socket.write never
+    // mutates it, so no slab/recycle invariant applies. Identity
+    // scan replaces the per-frame copy into a fresh slab.
+    if (to - from >= 8 && subs[from].frame.length * (to - from) <= 65536) {
+      const f0 = subs[from].frame;
+      let same = true;
+      for (let i = from + 1; i < to; i++)
+        if (subs[i].frame !== f0) { same = false; break; }
+      if (same) {
+        const n = to - from;
+        if (this.#tmplFrame !== f0 || this.#tmplN !== n || this.#tmplBatch !== en.batch) {
+          const headLen = en.batch ? 8 : 0;
+          const buf = Buffer.allocUnsafe(headLen + f0.length * n);
+          if (en.batch) {
+            buf[0] = OP.BATCH; buf[1] = FLAG.BATCH;
+            writeU16(buf, 2, 0); writeU32(buf, 4, f0.length * n);
+          }
+          for (let i = 0; i < n; i++) f0.copy(buf, headLen + i * f0.length);
+          this.#tmplFrame = f0; this.#tmplN = n;
+          this.#tmplBatch = en.batch; this.#tmplBuf = buf;
+        }
+        sock.write(this.#tmplBuf);
+        return;
+      }
+    }
     let bodyLen = 0;
     for (let i = from; i < to; i++) bodyLen += subs[i].frame.length;
     if (bodyLen <= 65536) {
@@ -2401,8 +2510,40 @@ export class ClientV2 {
   scanPage(prefix = "", cursor = 0n, count = 1000, opts) {
     return this.#op({ name: "scan", key: prefix, cursor, count, opts });
   }
-  mGet(keys, opts) { return this.#op({ name: "mget", keys, opts }); }
-  mSet(pairs, opts) { return this.#op({ name: "mset", pairs, opts }); }
+  mGet(keys, opts) {
+    if (!opts && !this.#closed) {
+      try {
+        featureGate({ name: "mget" }, this.hello?.features ?? ALL_FEATURES);
+        // Repeated gather of the same key set reuses the encoded
+        // frame; the snapshot compare (element identity) means a
+        // mutated keys array is always re-encoded, never replayed.
+        const snap = this.#hotMGetKeys;
+        if (snap && Array.isArray(keys) && keys.length === snap.length) {
+          let same = true;
+          for (let i = 0; i < snap.length; i++)
+            if (keys[i] !== snap[i]) { same = false; break; }
+          if (same) return this.#fastOp(this.#hotMGetFrame, EXP.array, false, "mget");
+        }
+        const frame = encodeOp({ name: "mget", keys }, this.#lim);
+        if (Array.isArray(keys) && keys.every((k) => typeof k === "string")) {
+          this.#hotMGetKeys = keys.slice();
+          this.#hotMGetFrame = frame;
+        }
+        return this.#fastOp(frame, EXP.array, false, "mget");
+      } catch (e) { return Promise.reject(e); }
+    }
+    return this.#op({ name: "mget", keys, opts });
+  }
+  mSet(pairs, opts) {
+    if (!opts && !this.#closed) {
+      try {
+        featureGate({ name: "mset" }, this.hello?.features ?? ALL_FEATURES);
+        return this.#fastOp(encodeOp({ name: "mset", pairs }, this.#lim),
+          EXP.int, true, "mset");
+      } catch (e) { return Promise.reject(e); }
+    }
+    return this.#op({ name: "mset", pairs, opts });
+  }
   /** Fresh 128-bit idempotency key for safe mutation retry (spec 18). */
   static idempotencyKey() { return randomBytes(16); }
   nextCorrelationId() { this.#nextId = (this.#nextId + 1) >>> 0 || 1; return this.#nextId; }
@@ -2841,6 +2982,14 @@ export class PoolV2 {
     if (this.#closed) return Promise.reject(new BeatV2Error("closed", "beat v2: pool closed"));
     const c = this._pick(); return c ? c.batch(ops, opts) : this.do((x) => x.batch(ops, opts));
   }
+  mGet(keys, opts) {
+    if (this.#closed) return Promise.reject(new BeatV2Error("closed", "beat v2: pool closed"));
+    const c = this._pick(); return c ? c.mGet(keys, opts) : this.do((x) => x.mGet(keys, opts));
+  }
+  mSet(pairs, opts) {
+    if (this.#closed) return Promise.reject(new BeatV2Error("closed", "beat v2: pool closed"));
+    const c = this._pick(); return c ? c.mSet(pairs, opts) : this.do((x) => x.mSet(pairs, opts));
+  }
   async acquire() { return this.#least(); }
   release() { /* connections are shared FIFO; release is a no-op */ }
   close() {
@@ -2862,7 +3011,7 @@ export class PoolV2 {
 // delegate to the least-loaded connection via do().
 for (const m of ["ping","getString","incrBy","decrBy","setCtr",
   "addSet","delSet","hasSet","card","members","expire","ttl","setEx","addSetEx",
-  "channels","stats","hSet","hGet","hDel","hGetAll","hLen","hIncrBy","mGet","mSet"]) {
+  "channels","stats","hSet","hGet","hDel","hGetAll","hLen","hIncrBy"]) {
   PoolV2.prototype[m] = function (...args) { return this.do((c) => c[m](...args)); };
 }
 
