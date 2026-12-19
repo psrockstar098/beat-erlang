@@ -56,7 +56,9 @@ backpressure via `add_writer`; TLS keeps streams), multiplexes
 concurrent calls FIFO on one connection and coalesces writes per
 tick under real concurrency; async pool hot ops round-robin.
 Pinned buffers are 33 KiB per sync connection and 8 KiB RX per
-async connection (both grow under burst and shrink back), and
+async connection (both grow under burst and shrink back; the async
+entry free-list additionally pins up to ~147 KiB after a
+1024-wide gather burst), and
 clients/pools are `__slots__` with no reference cycles, so pooled
 connections free by refcount.
 
@@ -92,7 +94,7 @@ Repeated identical `get_many`/`set_many` key/pair sets reuse a
 snapshot-validated prepared frame (cleared on HELLO renegotiation).
 
 Tests: `python3 -m unittest test_beat_protocol test_audit_regressions
-test_audit2_regressions`.
+test_audit2_regressions test_wave1219_regressions`.
 Real server: `BEAT_ADDR=127.0.0.1:5555 python3 test_real_protocol.py`.
 Full-SDK audit (2026-12-14) with both raw baselines and memory
 numbers: `bench/RESULTS-audit2-2026-12-14.md`.
@@ -100,8 +102,9 @@ numbers: `bench/RESULTS-audit2-2026-12-14.md`.
 ## Test
 
 ```sh
-python3 -m unittest test_beat_protocol test_audit_regressions test_audit2_regressions
+python3 -m unittest test_beat_protocol test_audit_regressions test_audit2_regressions test_wave1219_regressions
 BEAT_ADDR=127.0.0.1:5555 python3 bench/bench_protocol.py  # bench vs raw
+python3 bench/bench_both.py  # sdk vs per-op raw AND batched raw (mock if no BEAT_ADDR)
 ```
 
 Latest numbers: `bench/RESULTS-audit2-2026-12-14.md`.

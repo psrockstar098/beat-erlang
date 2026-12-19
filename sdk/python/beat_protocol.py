@@ -3122,7 +3122,8 @@ class ClientV2(_Base):
                             and buf[p + 2:pat] == cache[0]:
                         seq, epoch = _QQ.unpack_from(buf, pat + 2)
                         if epoch == cache[1]:
-                            gap_frame = buf[pat + 18:pat + 28] == b"\x00beat-gap\x00"
+                            gap_frame = buf.startswith(
+                                b"\x00beat-gap\x00", pat + 18)
                             gap = gap_frame or seq != cache[2] + 1
                             cache[2] = seq
                             msg = {"channel": cache[3], "pattern": None,
@@ -3351,12 +3352,16 @@ class ClientV2(_Base):
                                 f"expected VALUE/NULL, got type {typ}")
                         else:
                             body = buf[body_off:total]
-                            try:
-                                result = _utf8(body) if self.decode \
-                                    else bytes(body)
-                            except BeatV2Error:
-                                self._teardown()
-                                raise
+                            if self.decode:
+                                try:
+                                    result = body.decode()
+                                except UnicodeDecodeError:
+                                    self._teardown()
+                                    raise _proto(
+                                        "value is not valid UTF-8") \
+                                        from None
+                            else:
+                                result = bytes(body)
                     elif expect_code == 3:
                         if typ != 2 or body_len != 8:
                             self._teardown()
@@ -4397,17 +4402,18 @@ class _AsyncSubscription:
         self._max_queue = max_queue
 
     def _deliver(self, msg):
-        if self._max_queue is not None \
-                and len(self._queue) >= self._max_queue:
-            self._queue.popleft()  # drop oldest, counted
+        q = self._queue
+        if self._max_queue is not None and len(q) >= self._max_queue:
+            q.popleft()  # drop oldest, counted
             self.dropped += 1
-        self._queue.append(msg)
+        q.append(msg)
         waiters = self._waiters
-        while waiters:
-            fut = waiters.popleft()
-            if not fut.done():
-                fut.set_result(None)
-                break
+        if waiters:
+            while waiters:
+                fut = waiters.popleft()
+                if not fut.done():
+                    fut.set_result(None)
+                    break
         if self._on_message is not None:
             self._on_message(msg)
 
@@ -4496,7 +4502,7 @@ class AsyncClientV2(_Base):
                  "_flush_queued", "_closed", "_ever", "_read_task",
                  "_buf", "_watchdog", "_sock", "_loop", "_wbuf",
                  "_wbuf_off", "_rx", "_rx_mv", "_rx_start", "_rx_end",
-                 "_entry_free", "_dial_lock")
+                 "_entry_free", "_dial_lock", "_outbox_quiet")
 
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
@@ -4505,6 +4511,7 @@ class AsyncClientV2(_Base):
         self._pending = []
         self._head = 0
         self._outbox = []
+        self._outbox_quiet = 0  # quiet entries in _outbox (flush lane)
         self._flush_queued = False
         self._closed = True
         self._ever = False
@@ -4587,6 +4594,7 @@ class AsyncClientV2(_Base):
         self._rx_start = self._rx_end = 0
         self._flush_queued = False
         self._pending, self._head, self._outbox = [], 0, []
+        self._outbox_quiet = 0
         try:
             await self._hello_async()
             self._closed = False
@@ -4867,10 +4875,11 @@ class AsyncClientV2(_Base):
             self._watchdog.cancel()
             self._watchdog = None
         for en in self._pending[self._head:]:
-            self._fail(en, err)
+            self._fail(en, err, written=True)
         for en in self._outbox:
             self._fail(en, err, written=False)
         self._pending, self._head, self._outbox = [], 0, []
+        self._outbox_quiet = 0
         if self._read_task and self._read_task is not asyncio.current_task():
             self._read_task.cancel()
         if self._sock is not None:
@@ -4950,6 +4959,7 @@ class AsyncClientV2(_Base):
         decode = self.decode
         max_body = self.hello["max_frame_body"]
         pending, head = self._pending, self._head
+        free = self._entry_free
         detached = False
         push_cache = self._push_cache
         try:
@@ -4989,7 +4999,13 @@ class AsyncClientV2(_Base):
                                     and buf[body_off + 2:pat] == cache[0]:
                                 seq, epoch = _QQ.unpack_from(buf, pat + 2)
                                 if epoch == cache[1]:
-                                    gap = seq != cache[2] + 1
+                                    # Server GAP push (slow-consumer
+                                    # overflow): marker payload,
+                                    # on_gap only, never handlers --
+                                    # same rule as _route_push_at/_pump.
+                                    gap_frame = buf.startswith(
+                                        b"\x00beat-gap\x00", pat + 18)
+                                    gap = gap_frame or seq != cache[2] + 1
                                     cache[2] = seq
                                     msg = {"channel": cache[3],
                                            "pattern": None, "seq": seq,
@@ -5000,12 +5016,13 @@ class AsyncClientV2(_Base):
                                            "gap": gap}
                                     if gap and self.on_gap:
                                         self.on_gap(msg)
-                                    handlers = cache[4]
-                                    if handlers:
-                                        for h in handlers:
-                                            h(msg)
-                                    elif self.on_push:
-                                        self.on_push(msg)
+                                    if not gap_frame:
+                                        handlers = cache[4]
+                                        if handlers:
+                                            for h in handlers:
+                                                h(msg)
+                                        elif self.on_push:
+                                            self.on_push(msg)
                                     routed = True
                         if not routed:
                             self._route_push_at(buf, body_off, off)
@@ -5073,14 +5090,18 @@ class AsyncClientV2(_Base):
                             except asyncio.InvalidStateError:
                                 pass
                             raise
-                        if en.timer is None and len(self._entry_free) < 64:
+                        if en.timer is None and len(free) < 1024:
                             # Recycle invariant: only single-op entries
                             # with no timer reach here, and _enqueue_fast
-                            # rewrites frame/fut/expect/mutation/written/
-                            # deadline; quiet/batch/meta/lazy/slots/next/
-                            # barrier are already at their defaults.
+                            # rewrites frame/fut/expect/mutation/deadline;
+                            # quiet/batch/meta/lazy/slots/next/barrier
+                            # are already at their defaults. Cap 1024
+                            # covers a full gather-1024 burst (144B per
+                            # entry, ~147KiB pinned worst case per conn
+                            # after such a burst; 64 before meant ~960
+                            # fresh entries allocated per gather-1024).
                             en.frame = en.fut = None
-                            self._entry_free.append(en)
+                            free.append(en)
                         continue
                     off -= total  # meta/batch entry: general path below
                 frame = decode_frame(buf, off, max_body)
@@ -5098,7 +5119,8 @@ class AsyncClientV2(_Base):
                         if frame.type == 7:
                             head += 1
                             self._fail(en, parse_error_body(frame.body,
-                                                            frame.ext))
+                                                            frame.ext),
+                                       written=True)
                             continue
                         raise _proto("expected BATCH_REPLY")
                     en.next = self._collect_batch_lazy(
@@ -5174,7 +5196,7 @@ class AsyncClientV2(_Base):
                         raise
         finally:
             self._head = head
-        if head >= 64 and head * 2 >= len(pending):
+        if head >= 512 and head * 2 >= len(pending):
             self._pending = pending[head:]
             self._head = 0
         if self._watchdog is not None and \
@@ -5197,6 +5219,8 @@ class AsyncClientV2(_Base):
             return
         idle = not self._outbox and self._head == len(self._pending)
         self._outbox.append(en)
+        if en.quiet:
+            self._outbox_quiet += 1
         # Idle connection: write now, sequential latency unchanged.
         # Otherwise coalesce into one write next tick: under gather()
         # concurrency this turns N writes into ~2 per connection,
@@ -5215,30 +5239,55 @@ class AsyncClientV2(_Base):
         if not self._outbox or self._closed:
             return
         entries, self._outbox = self._outbox, []
-        frames = []
-        total = 0
-        has_parts = False
+        quiet_n, self._outbox_quiet = self._outbox_quiet, 0
         pending = self._pending
+        if not quiet_n:
+            # Fast lane (gather of plain ops): every entry waits a
+            # reply, so pending is a C extend and frames a listcomp;
+            # the per-entry Python loop measured ~2.4x this at 1024.
+            # Entries are in pending before the write, and _fail
+            # callers pass written=True for pending entries, so no
+            # per-entry written flag needs setting here.
+            pending.extend(entries)
+            frames = [e.frame for e in entries]
+            if self._sock is not None:
+                try:
+                    # Joined frames: b"".join is one C memcpy; sendmsg
+                    # with hundreds of iovecs measured ~3.4x slower at
+                    # 256 frames and dies past IOV_MAX.
+                    if len(frames) == 1 and type(frames[0]) is tuple:
+                        raise TypeError("parts frame")
+                    self._write_bytes(frames[0] if len(frames) == 1
+                                      else b"".join(frames))
+                except TypeError:
+                    # A tuple (parts) frame is in the mix: gather-write.
+                    parts = []
+                    for f in frames:
+                        if type(f) is tuple:
+                            parts.extend(f)
+                        else:
+                            parts.append(f)
+                    self._write_raw(parts)
+            else:
+                self._writer.write(b"".join(
+                    b"".join(f) if type(f) is tuple else f
+                    for f in frames))
+            return
+        frames = []
+        has_parts = False
         for e in entries:
-            e.written = True
             if not e.quiet:
                 pending.append(e)
             f = e.frame
             frames.append(f)
             if type(f) is tuple:
                 has_parts = True
-                total += sum(map(len, f))
-            else:
-                total += len(f)
         if self._sock is not None:
             if not has_parts:
-                # Joined frames: b"".join is one C memcpy; sendmsg
-                # with hundreds of iovecs measured ~3.4x slower at
-                # 256 frames and dies past IOV_MAX.
                 self._write_bytes(frames[0] if len(frames) == 1
                                   else b"".join(frames))
             elif len(frames) == 1:
-                self._write_raw(frames[0], total)
+                self._write_raw(frames[0])
             else:
                 parts = []
                 for f in frames:
@@ -5246,7 +5295,7 @@ class AsyncClientV2(_Base):
                         parts.extend(f)
                     else:
                         parts.append(f)
-                self._write_raw(parts, total)
+                self._write_raw(parts)
         else:
             self._writer.write(b"".join(
                 b"".join(f) if type(f) is tuple else f for f in frames))
@@ -5287,7 +5336,6 @@ class AsyncClientV2(_Base):
             en = self._entry_free.pop()
             en.frame, en.fut = frame, fut
             en.expect, en.mutation = expect_code, mutation
-            en.written = False
             en.deadline = None
         else:
             en = _Entry(frame, fut, expect_code, mutation)
@@ -5301,7 +5349,6 @@ class AsyncClientV2(_Base):
                                                  self._watchdog_fire)
         if not self._closed and not self._outbox \
                 and self._head == len(self._pending):
-            en.written = True
             self._pending.append(en)
             if self._sock is not None:
                 if type(frame) is tuple:
@@ -5311,6 +5358,15 @@ class AsyncClientV2(_Base):
             else:
                 self._writer.write(b"".join(frame)
                                    if type(frame) is tuple else frame)
+            return fut
+        if not self._closed and self.max_pending is None:
+            # _push_out inlined: fast ops are never quiet, and the
+            # idle case already returned above, so this is append +
+            # one coalesced flush next tick.
+            self._outbox.append(en)
+            if not self._flush_queued:
+                self._flush_queued = True
+                self._loop.call_soon(self._flush_soon)
             return fut
         self._push_out(en)
         return fut
@@ -5335,7 +5391,7 @@ class AsyncClientV2(_Base):
 
     def _on_timeout(self, en, t):
         e = BeatV2Error("timeout", f"beat v2: operation timed out after {t}s")
-        self._fail(en, e)
+        self._fail(en, e, written=True)
         self._teardown(e)
 
     def _watchdog_fire(self):
