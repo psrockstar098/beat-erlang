@@ -2335,9 +2335,17 @@ pub const EpollServer = struct {
             // before the first drain, dropping/disconnecting even
             // fast subscribers. Also bounds reply-slab growth on
             // long rounds. Barrier first: no reply sends early.
+            // Reply flush quantum: pure request/reply rounds
+            // previously sent nothing until all 32k commands
+            // executed, so first-served connections waited the
+            // whole round (p99 seconds under saturation). Flush
+            // every 2048 commands when replies are dirty; cost
+            // is extra WAL barriers/send sweeps, measured in CI.
             if (self.inbox_bytes.load(.monotonic) >= push_flush_bytes or
                 (commands - commands_at_flush >= 1024 and
-                    self.inbox_bytes.load(.monotonic) > 0))
+                    self.inbox_bytes.load(.monotonic) > 0) or
+                (commands - commands_at_flush >= 2048 and
+                    self.dirty.items.len > 0))
             {
                 try self.flushBarrier();
                 self.drainInbox();
