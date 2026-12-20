@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "beat-litestar"
+version = "0.1.0"
+description = "BEAT (Zig realtime library, protocol v2.2.1) adapter for Litestar: Store + ChannelsBackend"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+dependencies = ["litestar>=2.0"]
+# The BEAT Python SDK (beat_protocol) is not on PyPI yet, so it is not
+# declared as a dependency: install it from the BEAT repo first
+# (pip install ../../sdk/python), then install this package.
+
+[tool.setuptools]
+packages = ["beat_litestar"]
