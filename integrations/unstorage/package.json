@@ -1,0 +1,33 @@
+{
+  "dependencies": {
+    "beat-js": "file:../../sdk/js"
+  },
+  "description": "unstorage driver on BEAT instead of Redis: KV with TTL, MGET/MSET batches, SCAN keys, and cross-instance watch over BEAT pub/sub.",
+  "devDependencies": {
+    "unstorage": "^1.17.6",
+    "unstorage-next": "npm:unstorage@2.0.0-beta.0"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "exports": {
+    ".": {
+      "default": "./src/index.js",
+      "types": "./src/index.d.ts"
+    }
+  },
+  "license": "MIT",
+  "main": "./src/index.js",
+  "name": "beat-unstorage",
+  "peerDependencies": {
+    "unstorage": "^1.17.6 || >=2.0.0-beta.0 <3"
+  },
+  "scripts": {
+    "bench": "node bench/bench.mjs",
+    "example": "node example/usage.mjs",
+    "test": "node --test test/driver.test.mjs"
+  },
+  "type": "module",
+  "types": "./src/index.d.ts",
+  "version": "0.1.0"
+}

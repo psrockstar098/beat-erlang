@@ -1,0 +1,35 @@
+{
+  "name": "beat-keyv",
+  "version": "0.1.0",
+  "description": "Keyv storage adapter on BEAT: KV + native TTL + namespace clear/iterator via SCAN, instead of Redis.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./src/index.js",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.js"
+    }
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "bench": "node bench/bench.mjs",
+    "example": "node example/example.mjs"
+  },
+  "dependencies": {
+    "beat-js": "file:../../sdk/js",
+    "hookified": "^3.2.0"
+  },
+  "peerDependencies": {
+    "keyv": "^6.2.0"
+  },
+  "devDependencies": {
+    "@keyv/test-suite": "^6.2.0",
+    "keyv": "^6.2.0",
+    "vitest": "^5.1.2"
+  }
+}
