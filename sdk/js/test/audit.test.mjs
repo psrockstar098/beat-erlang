@@ -347,3 +347,30 @@ test("wave1219: pool mGet/mSet direct lane + collection parse errors", async () 
   })();
   assert.deepEqual([...parseMapBody(mapBody, true)], [["k", "v"]]);
 });
+
+test("helium: maxPendingBytes bounds admitted frame bytes", async () => {
+  const mock = await startMockV2({ delayMs: 60 });
+  // One GET frame is 9 bytes; cap 18 admits exactly two.
+  const c = await ClientV2.connect({ port: mock.port, decode: "utf8",
+    maxPendingBytes: 18 });
+  await c.set("k", "v"); // 10-byte frame, settles before the burst
+  assert.equal(c.pendingBytes, 0);
+  const inflight = [c.get("k"), c.get("k")];
+  assert.equal(c.pendingCount, 2);
+  assert.equal(c.pendingBytes, 18);
+  await assert.rejects(c.get("k"),
+    (e) => e.kind === "overloaded" && e.code === 11 &&
+      e.executionState === "NOT_EXECUTED" && /maxPendingBytes/.test(e.message));
+  assert.deepEqual(await Promise.all(inflight), ["v", "v"]);
+  assert.equal(c.pendingCount, 0);
+  assert.equal(c.pendingBytes, 0);
+  // Pipeline payload counts whole against the byte cap.
+  await assert.rejects(
+    c.pipeline(new BatchV2().get("k").get("k").get("k")),
+    (e) => e.kind === "overloaded");
+  assert.equal(c.pendingBytes, 0);
+  await assert.rejects(
+    ClientV2.connect({ port: mock.port, maxPendingBytes: -1 }),
+    (e) => e.kind === "invalid");
+  await c.close(); await mock.close();
+});

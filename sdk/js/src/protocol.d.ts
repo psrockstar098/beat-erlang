@@ -11,8 +11,9 @@ import type { TLSSocketOptions } from "node:tls";
  * Ownership and bounds: caller-owned descriptors/BatchV2 may be
  * mutated between calls, Buffer contents included (cached plans
  * are snapshot-compared). Returned Buffers are caller-owned
- * copies. In-flight work is bounded by maxPending slots and
- * subscription iterator queues by maxQueue; excess work rejects
+ * copies. In-flight work is bounded by maxPending slots,
+ * maxPendingBytes of admitted frame bytes, and subscription
+ * iterator queues by maxQueue; excess work rejects
  * OVERLOADED / NOT_EXECUTED / retryable, nothing sent.
  */
 /** Wire constants. Values are spec-frozen; do not renumber. */
@@ -188,6 +189,11 @@ export interface ConnectV2Options {
    * kind "overloaded", code OVERLOADED, NOT_EXECUTED, retryable.
    * Default 16384; 0 = unlimited (explicit opt-out). */
   maxPending?: number;
+  /** Max admitted in-flight frame bytes (pipeline/batch payload
+   * counts whole; auto-batch sub-op frames each count). Excess
+   * calls reject kind "overloaded", NOT_EXECUTED, retryable.
+   * Default 64MiB; 0 = unlimited (explicit opt-out). */
+  maxPendingBytes?: number;
   /** Default subscription iterator queue cap (per-subscribe
    * opts.maxQueue overrides). Overflow closes the subscription
    * and rejects the iterator OVERLOADED. Default 1024; 0 =
@@ -220,6 +226,8 @@ export class ClientV2 {
   readonly addr: string;
   /** In-flight op slots admitted against maxPending (0 when idle). */
   readonly pendingCount: number;
+  /** Admitted in-flight frame bytes vs maxPendingBytes (0 idle). */
+  readonly pendingBytes: number;
   hello: HelloInfo | null;
   protocolVersion: 2;
   lastMeta: Record<string, unknown> | null;

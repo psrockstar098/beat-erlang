@@ -71,7 +71,12 @@ as replies arrive. A handler-only subscription does not queue
 messages; an async iterator receives messages from its creation
 onward (create it before publishing if you need every message),
 bounded by `maxQueue`; breaking out of `for await` closes the
-subscription.
+subscription. In-flight work is bounded by `maxPending` slots
+(default 16384; pipeline/batch/auto-batch sub-ops each count one)
+and `maxPendingBytes` of admitted frame bytes (default 64MiB);
+excess calls reject OVERLOADED / NOT_EXECUTED / retryable with
+nothing sent. Pass `0` to either cap for the explicit unbounded
+opt-out. `pendingCount` / `pendingBytes` expose current admission.
 
 Numbers vs both raw baselines (per-op and competent same-shape
 batched), Node + Bun, with memory/CPU/scale and the losses kept

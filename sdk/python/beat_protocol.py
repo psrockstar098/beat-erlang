@@ -1955,7 +1955,7 @@ class _Base:
                  auto_reconnect=False, on_push=None, on_gap=None,
                  tls_ca=None, tls_cert=None, tls_key=None,
                  tls_servername=None, tls_insecure=False, use_tls=False,
-                 max_pending=None, max_write_buffer=None):
+                 max_pending=16384, max_write_buffer=64 * 1024 * 1024):
         if addr:
             a = str(addr)
             if a.startswith("["):  # [ipv6]:port
@@ -1986,9 +1986,11 @@ class _Base:
                                     or not isinstance(cap, int)
                                     or cap < 1):
                 raise _local(f"{what} must be None or an int >= 1")
-        # Async backpressure caps (None = unbounded, the historical
-        # behavior): max_pending bounds queued+inflight async ops,
-        # max_write_buffer bounds unsent bytes under a stalled peer.
+        # Async backpressure caps, bounded by default like the JS
+        # SDK (None = explicit unbounded opt-out): max_pending
+        # bounds queued+inflight async op slots (pipeline/batch
+        # sub-ops each count one), max_write_buffer bounds unsent
+        # bytes under a stalled peer.
         self.max_pending = max_pending
         self.max_write_buffer = max_write_buffer
         if decode not in ("bytes", "utf8"):
@@ -4068,13 +4070,13 @@ class ClientV2(_Base):
             self._send_tx(OP["PUBLISH"], cb, mb)
 
     def subscribe(self, channel, on_message=None, pattern=False,
-                  max_queue=None):
+                  max_queue=1024):
         """Subscribe; returns a Subscription (poll/poll_many/iterate).
 
         on_message, when given, is also called synchronously per push
         during poll/pump. Messages queue in arrival order either way.
         max_queue bounds the queue (oldest dropped, counted on
-        sub.dropped); None (default) is unbounded. Channel may be
+        sub.dropped); default 1024, None is unbounded. Channel may be
         str or UTF-8 bytes. A handler exception propagates to the
         poll/op caller; the stream stays aligned.
         """
@@ -4113,7 +4115,7 @@ class ClientV2(_Base):
         sub_ref.append(sub)
         return sub
 
-    def psubscribe(self, pattern, on_message=None, max_queue=None):
+    def psubscribe(self, pattern, on_message=None, max_queue=1024):
         return self.subscribe(pattern, on_message, pattern=True,
                               max_queue=max_queue)
 
@@ -4358,7 +4360,7 @@ for _m in ("ping", "get_string", "incrby",
 class _Entry:
     __slots__ = ("frame", "fut", "expect", "mutation", "quiet", "lazy",
                  "slots", "next", "batch", "meta", "timer", "written",
-                 "deadline", "barrier")
+                 "deadline", "barrier", "held")
 
     def __init__(self, frame, fut, expect, mutation, quiet=False, lazy=None,
                  slots=None, batch=False, meta=False):
@@ -4369,6 +4371,7 @@ class _Entry:
         self.timer, self.written = None, False
         self.deadline = None
         self.barrier = 0  # 1=barrier after slots, 2=barrier is next
+        self.held = 0  # max_pending slots admitted (0 until admitted)
 
 
 async def _await_then(fut, value):
@@ -4502,7 +4505,8 @@ class AsyncClientV2(_Base):
                  "_flush_queued", "_closed", "_ever", "_read_task",
                  "_buf", "_watchdog", "_sock", "_loop", "_wbuf",
                  "_wbuf_off", "_rx", "_rx_mv", "_rx_start", "_rx_end",
-                 "_entry_free", "_dial_lock", "_outbox_quiet")
+                 "_entry_free", "_dial_lock", "_outbox_quiet",
+                 "_pending_slots")
 
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
@@ -4512,6 +4516,7 @@ class AsyncClientV2(_Base):
         self._head = 0
         self._outbox = []
         self._outbox_quiet = 0  # quiet entries in _outbox (flush lane)
+        self._pending_slots = 0  # admitted slots vs max_pending
         self._flush_queued = False
         self._closed = True
         self._ever = False
@@ -4545,7 +4550,9 @@ class AsyncClientV2(_Base):
 
     @property
     def pending_count(self):
-        return len(self._pending) - self._head + len(self._outbox)
+        # Admitted op slots: pipeline/batch sub-ops each count one
+        # (JS pendingCount parity), 0 when idle.
+        return self._pending_slots
 
     @classmethod
     async def connect(cls, *a, **kw):
@@ -4595,6 +4602,7 @@ class AsyncClientV2(_Base):
         self._flush_queued = False
         self._pending, self._head, self._outbox = [], 0, []
         self._outbox_quiet = 0
+        self._pending_slots = 0
         try:
             await self._hello_async()
             self._closed = False
@@ -4792,7 +4800,12 @@ class AsyncClientV2(_Base):
             return
         self._wbuf_off += sent
         if self._wbuf_off >= len(self._wbuf):
-            del self._wbuf[:]
+            # Release a huge stalled-peer buffer instead of pinning
+            # its capacity on the idle connection (del keeps it).
+            if len(self._wbuf) > 262144:
+                self._wbuf = bytearray()
+            else:
+                del self._wbuf[:]
             self._wbuf_off = 0
             self._loop.remove_writer(self._sock.fileno())
         elif self._wbuf_off > 65536:
@@ -4880,6 +4893,7 @@ class AsyncClientV2(_Base):
             self._fail(en, err, written=False)
         self._pending, self._head, self._outbox = [], 0, []
         self._outbox_quiet = 0
+        self._pending_slots = 0
         if self._read_task and self._read_task is not asyncio.current_task():
             self._read_task.cancel()
         if self._sock is not None:
@@ -4898,6 +4912,9 @@ class AsyncClientV2(_Base):
             self._writer.close()
 
     def _fail(self, en, err, written=None):
+        if en.held:
+            self._pending_slots -= en.held
+            en.held = 0
         if en.timer:
             en.timer.cancel()
         if en.fut.done():
@@ -5195,8 +5212,31 @@ class AsyncClientV2(_Base):
                         en.fut.set_exception(e)
                         raise
         finally:
+            # Pending cleanup: consumed entries drop their frame/
+            # future refs now (not at compaction) and release
+            # their admitted slots exactly once (held zeroed, so
+            # a teardown _fail over the same entry cannot
+            # double-release and silently raise the cap).
+            start = self._head
+            if head > start:
+                slots = 0
+                for i in range(start, head):
+                    en = pending[i]
+                    if en is not None:
+                        slots += en.held
+                        en.held = 0
+                        pending[i] = None
+                self._pending_slots -= slots
             self._head = head
-        if head >= 512 and head * 2 >= len(pending):
+        if head >= len(pending):
+            # Drained: release burst capacity instead of pinning a
+            # 16k-slot list per idle connection.
+            if len(pending) > 1024:
+                self._pending = []
+            elif head:
+                del pending[:head]
+            self._head = 0
+        elif head >= 512 and head * 2 >= len(pending):
             self._pending = pending[head:]
             self._head = 0
         if self._watchdog is not None and \
@@ -5205,10 +5245,13 @@ class AsyncClientV2(_Base):
             self._watchdog = None
         return off, detached
 
-    def _push_out(self, en):
+    def _push_out(self, en, n=1):
+        # Admission is the backpressure gate: reserve n slots
+        # (pipeline/batch sub-ops each count one) or reject before
+        # anything is queued or written. A rejected entry holds
+        # 0 slots, so _fail releases nothing for it.
         if self.max_pending is not None and not self._closed \
-                and len(self._pending) - self._head \
-                + len(self._outbox) >= self.max_pending:
+                and self._pending_slots + n > self.max_pending:
             self._fail(en, BeatV2Error(
                 "overloaded", "beat v2: max_pending reached", 11),
                 written=False)
@@ -5217,6 +5260,8 @@ class AsyncClientV2(_Base):
             self._fail(en, BeatV2Error("closed", "beat v2: client is closed"),
                        written=False)
             return
+        en.held = n
+        self._pending_slots += n
         idle = not self._outbox and self._head == len(self._pending)
         self._outbox.append(en)
         if en.quiet:
@@ -5235,6 +5280,52 @@ class AsyncClientV2(_Base):
         self._flush_queued = False
         self._flush()
 
+    def _write_frames(self, frames):
+        # Bounded batching: one joined write up to 1MiB, then
+        # 256KiB chunks -- a 16k-op burst of large values must not
+        # allocate one giant join copy (or one giant write-buffer
+        # append under a stalled peer). Tuple (parts) frames keep
+        # the gather-write path.
+        if self._sock is None:
+            for i in range(0, len(frames), 1024):
+                self._writer.write(b"".join(
+                    b"".join(f) if type(f) is tuple else f
+                    for f in frames[i:i + 1024]))
+            return
+        if len(frames) == 1:
+            f = frames[0]
+            if type(f) is tuple:
+                self._write_raw(f)
+            else:
+                self._write_bytes(f)
+            return
+        total = 0
+        for f in frames:
+            if type(f) is tuple:
+                parts = []
+                for g in frames:
+                    if type(g) is tuple:
+                        parts.extend(g)
+                    else:
+                        parts.append(g)
+                self._write_raw(parts)
+                return
+            total += len(f)
+        if total <= 1048576:
+            self._write_bytes(b"".join(frames))
+            return
+        chunk, size = [], 0
+        for f in frames:
+            chunk.append(f)
+            size += len(f)
+            if size >= 262144:
+                self._write_bytes(b"".join(chunk))
+                chunk, size = [], 0
+                if self._closed:
+                    return
+        if chunk:
+            self._write_bytes(b"".join(chunk))
+
     def _flush(self):
         if not self._outbox or self._closed:
             return
@@ -5250,56 +5341,26 @@ class AsyncClientV2(_Base):
             # per-entry written flag needs setting here.
             pending.extend(entries)
             frames = [e.frame for e in entries]
-            if self._sock is not None:
-                try:
-                    # Joined frames: b"".join is one C memcpy; sendmsg
-                    # with hundreds of iovecs measured ~3.4x slower at
-                    # 256 frames and dies past IOV_MAX.
-                    if len(frames) == 1 and type(frames[0]) is tuple:
-                        raise TypeError("parts frame")
-                    self._write_bytes(frames[0] if len(frames) == 1
-                                      else b"".join(frames))
-                except TypeError:
-                    # A tuple (parts) frame is in the mix: gather-write.
-                    parts = []
-                    for f in frames:
-                        if type(f) is tuple:
-                            parts.extend(f)
-                        else:
-                            parts.append(f)
-                    self._write_raw(parts)
-            else:
-                self._writer.write(b"".join(
-                    b"".join(f) if type(f) is tuple else f
-                    for f in frames))
+            # Joined frames: b"".join is one C memcpy; sendmsg
+            # with hundreds of iovecs measured ~3.4x slower at
+            # 256 frames and dies past IOV_MAX. _write_frames
+            # chunks the join past 1MiB (bounded batching).
+            self._write_frames(frames)
             return
         frames = []
-        has_parts = False
         for e in entries:
             if not e.quiet:
                 pending.append(e)
-            f = e.frame
-            frames.append(f)
-            if type(f) is tuple:
-                has_parts = True
-        if self._sock is not None:
-            if not has_parts:
-                self._write_bytes(frames[0] if len(frames) == 1
-                                  else b"".join(frames))
-            elif len(frames) == 1:
-                self._write_raw(frames[0])
-            else:
-                parts = []
-                for f in frames:
-                    if type(f) is tuple:
-                        parts.extend(f)
-                    else:
-                        parts.append(f)
-                self._write_raw(parts)
-        else:
-            self._writer.write(b"".join(
-                b"".join(f) if type(f) is tuple else f for f in frames))
+            frames.append(e.frame)
+        self._write_frames(frames)
         for e in entries:
+            if e.quiet:
+                if e.held:
+                    # Teardown during the write already zeroed the
+                    # counter; releasing again would go negative.
+                    if not self._closed:
+                        self._pending_slots -= e.held
+                    e.held = 0
             if e.quiet and not e.fut.done():
                 if self._closed:
                     # The write failed and tore the connection down:
@@ -5349,6 +5410,8 @@ class AsyncClientV2(_Base):
                                                  self._watchdog_fire)
         if not self._closed and not self._outbox \
                 and self._head == len(self._pending):
+            en.held = 1
+            self._pending_slots += 1
             self._pending.append(en)
             if self._sock is not None:
                 if type(frame) is tuple:
@@ -5359,10 +5422,13 @@ class AsyncClientV2(_Base):
                 self._writer.write(b"".join(frame)
                                    if type(frame) is tuple else frame)
             return fut
-        if not self._closed and self.max_pending is None:
+        if not self._closed and (self.max_pending is None
+                                 or self._pending_slots < self.max_pending):
             # _push_out inlined: fast ops are never quiet, and the
-            # idle case already returned above, so this is append +
-            # one coalesced flush next tick.
+            # idle case already returned above, so this is admit +
+            # append + one coalesced flush next tick.
+            en.held = 1
+            self._pending_slots += 1
             self._outbox.append(en)
             if not self._flush_queued:
                 self._flush_queued = True
@@ -5428,7 +5494,7 @@ class AsyncClientV2(_Base):
             en.barrier = 2 if not slots else 1
         elif not slots:
             en = _Entry(payload, fut, 1, True, quiet=True)
-            self._push_out(en)
+            self._push_out(en, n)
             return _await_then(fut, results)
         else:
             en = _Entry(payload, fut, 0, mutation, lazy=results,
@@ -5437,7 +5503,7 @@ class AsyncClientV2(_Base):
         if t:
             en.timer = asyncio.get_running_loop().call_later(
                 t, self._on_timeout, en, t)
-        self._push_out(en)
+        self._push_out(en, n)
         return fut
 
     async def _pipeline_slow(self, ops, timeout, barrier=False):
@@ -5471,7 +5537,7 @@ class AsyncClientV2(_Base):
         if t:
             en.timer = asyncio.get_running_loop().call_later(
                 t, self._on_timeout, en, t)
-        self._push_out(en)
+        self._push_out(en, n)
         return fut
 
     async def _batch_slow(self, ops, opts):
@@ -5717,12 +5783,13 @@ class AsyncClientV2(_Base):
         return fut
 
     async def subscribe(self, channel, on_message=None, pattern=False,
-                        max_queue=None):
+                        max_queue=1024):
         """Subscribe; returns an async-iterable subscription with
         recv_many() bulk drain. on_message, when given, is also
         called synchronously per push on the event loop; a handler
         exception tears the connection down (named in the error).
-        max_queue bounds the queue (oldest dropped, sub.dropped)."""
+        max_queue bounds the queue (oldest dropped, sub.dropped);
+        default 1024, None is unbounded."""
         if self._closed:
             await self._ensure()
         _check_max_queue(max_queue)
@@ -5819,7 +5886,7 @@ class AsyncPoolV2:
             self._rr = 0
         best, best_n = None, 0
         for c in self._clients:
-            n = len(c._pending) - c._head + len(c._outbox)
+            n = c._pending_slots
             if best is None or n < best_n:
                 best, best_n = c, n
         if best is None or (best_n > 0 and len(self._clients) < self.size):

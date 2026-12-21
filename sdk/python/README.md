@@ -80,11 +80,14 @@ pub/sub); sequential single-op at parity (RTT-bound physics);
 `BEAT_ADDR=127.0.0.1:5555 python3 bench/bench_protocol.py`.
 Connection scale proof lives in the lab repo CI server ramp.
 
-Backpressure is opt-in: `AsyncClientV2(max_pending=, max_write_buffer=)`
-bounds queued ops / unsent bytes (overload raises
-`BeatV2Error(kind="overloaded")`), and
-`subscribe(..., max_queue=)` bounds a subscription queue (oldest
-dropped, counted on `sub.dropped`); defaults are unbounded.
+Backpressure is bounded by default (JS parity):
+`AsyncClientV2(max_pending=16384, max_write_buffer=64MiB)` bounds
+queued+in-flight op slots (pipeline/batch sub-ops each count one)
+and unsent bytes; overload raises
+`BeatV2Error(kind="overloaded")` before anything is sent.
+`subscribe(..., max_queue=1024)` bounds a subscription queue
+(oldest dropped, counted on `sub.dropped`). Pass `None` to any
+cap for the explicit unbounded opt-out.
 Channels may be `str` or UTF-8 `bytes`. A sync push-handler
 exception propagates to the poll/op caller with the stream kept
 aligned; an async handler exception tears the connection down and
@@ -94,7 +97,8 @@ Repeated identical `get_many`/`set_many` key/pair sets reuse a
 snapshot-validated prepared frame (cleared on HELLO renegotiation).
 
 Tests: `python3 -m unittest test_beat_protocol test_audit_regressions
-test_audit2_regressions test_wave1219_regressions`.
+test_audit2_regressions test_wave1219_regressions
+test_helium_regressions`.
 Real server: `BEAT_ADDR=127.0.0.1:5555 python3 test_real_protocol.py`.
 Full-SDK audit (2026-12-14) with both raw baselines and memory
 numbers: `bench/RESULTS-audit2-2026-12-14.md`.
@@ -103,6 +107,7 @@ numbers: `bench/RESULTS-audit2-2026-12-14.md`.
 
 ```sh
 python3 -m unittest test_beat_protocol test_audit_regressions test_audit2_regressions test_wave1219_regressions
+test_helium_regressions
 BEAT_ADDR=127.0.0.1:5555 python3 bench/bench_protocol.py  # bench vs raw
 python3 bench/bench_both.py  # sdk vs per-op raw AND batched raw (mock if no BEAT_ADDR)
 ```

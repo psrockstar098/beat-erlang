@@ -17,7 +17,8 @@
 // or version, so a mutation is always seen. Returned Buffers are
 // caller-owned copies (never views into a receive chunk). In-flight
 // work is bounded by maxPending slots (default 16384; pipeline,
-// batch, and auto-batch sub-ops each count one slot): excess calls
+// batch, and auto-batch sub-ops each count one slot) and by
+// maxPendingBytes of admitted frame bytes (default 64MiB): excess calls
 // reject immediately, kind "overloaded", code OVERLOADED,
 // executionState NOT_EXECUTED, retryable — nothing is queued or
 // sent. maxPending: 0 opts out explicitly. Subscription iterator
@@ -729,7 +730,14 @@ class Ring {
     this.count--;
     return x;
   }
-  clear() { this.buf.fill(undefined); this.head = this.tail = this.count = 0; }
+  clear() {
+    // Same burst-capacity release as pop(): teardown after a
+    // burst must not pin a multi-thousand-slot array per client.
+    if (this.buf.length > 256) this.buf = new Array(64);
+    else this.buf.fill(undefined);
+    this.mask = this.buf.length - 1;
+    this.head = this.tail = this.count = 0;
+  }
 }
 
 // One entry shape for every pending thing (single op, pipeline,
@@ -740,10 +748,13 @@ function makeEntry(frame, resolve, reject, expect, name, mutation) {
     written: false, settled: false, timer: null, meta: false,
     batch: false, batchExt: null, results: null, slots: null,
     expectCodes: null, next: 0, id: null, fast: false, auto: null,
-    cleanup: null, deadline: 0, held: 0 };
+    cleanup: null, deadline: 0, held: 0, heldBytes: 0 };
 }
 const overloadedErr = (max) => new BeatV2Error("overloaded",
   `beat v2: maxPending ${max} reached; call rejected, nothing sent (retry after in-flight work settles, or raise maxPending)`,
+  { code: 11, executionState: "NOT_EXECUTED", retryable: true });
+const overloadedBytesErr = (max) => new BeatV2Error("overloaded",
+  `beat v2: maxPendingBytes ${max} reached; call rejected, nothing sent (retry after in-flight work settles, or raise maxPendingBytes)`,
   { code: 11, executionState: "NOT_EXECUTED", retryable: true });
 // Slim sub-entry for hot ops (auto-batch/burst members): no
 // timer/meta/id/results state exists to preserve. Readers treat
@@ -751,7 +762,8 @@ const overloadedErr = (max) => new BeatV2Error("overloaded",
 // flush marking it causes no hidden-class transition.
 function slimEntry(frame, resolve, reject, expect, mutation) {
   return { frame, resolve, reject, expect, mutation,
-    written: false, settled: false, fast: true, cleanup: null, deadline: 0, held: 0 };
+    written: false, settled: false, fast: true, cleanup: null, deadline: 0,
+    held: 0, heldBytes: 0 };
 }
 // Convert a plain reply body at buf[off..off+len) per expect code.
 // Throws protoErr on type mismatch. Caller guarantees flags==0.
@@ -995,13 +1007,16 @@ function normalizeOpts(o = {}) {
   const maxQueue = o.maxQueue ?? 1024;
   if (!Number.isInteger(maxQueue) || maxQueue < 0)
     throw localErr("maxQueue must be an integer >= 0 (0 = unlimited)");
+  const maxPendingBytes = o.maxPendingBytes ?? 64 * 1024 * 1024;
+  if (!Number.isInteger(maxPendingBytes) || maxPendingBytes < 0)
+    throw localErr("maxPendingBytes must be an integer >= 0 (0 = unlimited)");
   return { host, port, timeoutMs, helloTimeoutMs,
     tls: o.tls ?? null, localAddress: o.localAddress, decode: o.decode ?? "buffer",
     featuresRequired: o.featuresRequired ?? 0, clientId: o.clientId ?? null,
     clientName: o.clientName ?? null, authToken: o.authToken ?? null,
     allowInsecureAuth: !!o.allowInsecureAuth, authAlways: !!o.authAlways,
     autoReconnect: !!o.autoReconnect, autoBatch: o.autoBatch !== false,
-    maxPending, maxQueue,
+    maxPending, maxQueue, maxPendingBytes,
     signal: o.signal ?? null,
     onPush: o.onPush ?? null, onGap: o.onGap ?? null,
     onPushError: o.onPushError ?? null,
@@ -1093,6 +1108,8 @@ export class ClientV2 {
   #dialing = null; #closePromise = null; // concurrent dial/close share one flight
   #quietPending = null; // Set of flushed quiet entries awaiting write callback
   #pendingSlots = 0; // admitted in-flight slots vs opts.maxPending
+  #pendingBytes = 0; // admitted frame bytes vs opts.maxPendingBytes
+  #sBytes = 0; // single-flight frame bytes
   #seqSeen = null; #nextId = 1;
   hello = null; protocolVersion = 2; lastMeta = null;
 
@@ -1102,22 +1119,38 @@ export class ClientV2 {
   /** In-flight op slots admitted against maxPending: pipeline,
    * batch, and auto-batch sub-ops each count one (0 when idle). */
   get pendingCount() { return this.#pendingSlots; }
+  /** Admitted in-flight frame bytes vs maxPendingBytes (0 idle). */
+  get pendingBytes() { return this.#pendingBytes; }
   // Admission is the backpressure gate: reserve n slots or reject
   // before anything is queued or written. Release is idempotent
   // per holder (held zeroed) so settle/teardown races cannot
   // double-release and silently raise the effective cap.
-  #admit(n) {
+  #admit(n, bytes = 0) {
     const max = this.#opts.maxPending;
     if (max > 0 && this.#pendingSlots + n > max) return false;
+    const maxB = this.#opts.maxPendingBytes;
+    if (maxB > 0 && this.#pendingBytes + bytes > maxB) return false;
     this.#pendingSlots += n;
+    this.#pendingBytes += bytes;
     return true;
   }
-  #wouldExceed(n) {
+  #admitErr(n, bytes = 0) {
+    // Which cap rejected, for an honest error message.
     const max = this.#opts.maxPending;
-    return max > 0 && this.#pendingSlots + n > max;
+    return max > 0 && this.#pendingSlots + n > max
+      ? overloadedErr(max) : overloadedBytesErr(this.#opts.maxPendingBytes);
+  }
+  #wouldExceed(n, bytes = 0) {
+    const max = this.#opts.maxPending;
+    if (max > 0 && this.#pendingSlots + n > max) return true;
+    const maxB = this.#opts.maxPendingBytes;
+    return maxB > 0 && this.#pendingBytes + bytes > maxB;
   }
   #release(en) {
-    if (en?.held) { this.#pendingSlots -= en.held; en.held = 0; }
+    if (en?.held) {
+      this.#pendingSlots -= en.held; en.held = 0;
+      this.#pendingBytes -= en.heldBytes; en.heldBytes = 0;
+    }
   }
   get #idle() { return !this.#sResolve && !this.#outbox?.length && !this.#pending?.count; }
   #ring() { return this.#pending ??= new Ring(); }
@@ -1314,7 +1347,7 @@ export class ClientV2 {
     }
     this.#buf = null; this.#parts = null; this.#partsLen = 0;
     this.#pushCache = null;
-    this.#pendingSlots = 0; // every holder above was settled here
+    this.#pendingSlots = 0; this.#pendingBytes = 0; this.#sBytes = 0; // every holder above was settled here
   }
   #onDead(e) {
     if (this.#closed) return;
@@ -1444,7 +1477,7 @@ export class ClientV2 {
   #burstEntry(frame, expect, mutation) {
     return new Promise((resolve, reject) => {
       const en = slimEntry(frame, resolve, reject, expect, mutation);
-      en.held = 1;
+      en.held = 1; en.heldBytes = frame.length;
       if (this.#opts.timeoutMs) {
         en.deadline = Date.now() + this.#opts.timeoutMs;
         this.#armShared(en.deadline);
@@ -1472,8 +1505,8 @@ export class ClientV2 {
   // Busy: entry, direct write at low concurrency, coalescing
   // outbox under real concurrency. Caller checked !closed && !opts.
   #fastOp(frame, expect, mutation, name) {
-    if (!this.#admit(1))
-      return Promise.reject(overloadedErr(this.#opts.maxPending));
+    if (!this.#admit(1, frame.length))
+      return Promise.reject(this.#admitErr(1, frame.length));
     if (this.#peak >= 8) {
       // Learned-concurrency lane: coalescing is on, so go straight
       // to slim entry + outbox. A sequential caller after a burst
@@ -1500,6 +1533,7 @@ export class ClientV2 {
       return new Promise((resolve, reject) => {
         this.#sResolve = resolve; this.#sReject = reject;
         this.#sExpect = expect; this.#sMutation = mutation; this.#sName = name;
+        this.#sBytes = frame.length;
         const t = this.#opts.timeoutMs;
         if (t) {
           this.#sTimer = setTimeout(() => {
@@ -1507,7 +1541,7 @@ export class ClientV2 {
             const e = new BeatV2Error("timeout", `beat v2: ${name} timed out after ${t}ms`);
             const rej = this.#sReject, mut = this.#sMutation;
             this.#sResolve = this.#sReject = null; this.#sTimer = null;
-            this.#pendingSlots--;
+            this.#pendingSlots--; this.#pendingBytes -= this.#sBytes; this.#sBytes = 0;
             rej(new BeatV2Error("timeout", e.message,
               { executionState: mut ? "MAYBE_COMMITTED" : "NOT_EXECUTED" }));
             this.#onDead(e);
@@ -1519,7 +1553,7 @@ export class ClientV2 {
     }
     return new Promise((resolve, reject) => {
       const en = slimEntry(frame, resolve, reject, expect, mutation);
-      en.held = 1;
+      en.held = 1; en.heldBytes = frame.length;
       if (this.#opts.timeoutMs) {
         en.deadline = Date.now() + this.#opts.timeoutMs;
         this.#armShared(en.deadline);
@@ -1568,11 +1602,12 @@ export class ClientV2 {
     if (opts.quiet) { // no reply slot; resolve once flushed to the socket
       if (opts.signal?.aborted)
         return Promise.reject(new BeatV2Error("canceled", "beat v2: aborted before send"));
-      if (!control && !this.#admit(1))
-        return Promise.reject(overloadedErr(this.#opts.maxPending));
+      if (!control && !this.#admit(1, frame.length))
+        return Promise.reject(this.#admitErr(1, frame.length));
       return new Promise((resolve, reject) => {
         const en = makeEntry(frame, resolve, reject, EXP.ok, d.name, true);
         en.quiet = true; en.held = control ? 0 : 1;
+        en.heldBytes = control ? 0 : frame.length;
         this.#wireTimer(en, opts.timeoutMs ?? this.#opts.timeoutMs, d.name);
         this.#wireSignal(en, opts.signal);
         this.#pushOut(en);
@@ -1580,12 +1615,13 @@ export class ClientV2 {
     }
     if (opts.signal?.aborted)
       return Promise.reject(new BeatV2Error("canceled", "beat v2: aborted before send"));
-    if (!control && !this.#admit(1))
-      return Promise.reject(overloadedErr(this.#opts.maxPending));
+    if (!control && !this.#admit(1, frame.length))
+      return Promise.reject(this.#admitErr(1, frame.length));
     return new Promise((resolve, reject) => {
       const en = makeEntry(frame, resolve, reject, EXP[EXPECT[d.name] ?? "any"],
         d.name, WRITE_OPS.has(d.name) || d.name === "publish");
       en.meta = !!opts.meta; en.id = opts.id ?? null; en.held = control ? 0 : 1;
+      en.heldBytes = control ? 0 : frame.length;
       this.#wireTimer(en, opts.timeoutMs ?? this.#opts.timeoutMs, d.name);
       this.#wireSignal(en, opts.signal);
       this.#pushOut(en);
@@ -1638,14 +1674,17 @@ export class ClientV2 {
   #collector(entries, batch, from, to, mutation) {
     // Slot ownership transfers from sub-entries to the collector:
     // one release settles the whole envelope's admission.
-    let held = 0;
-    for (let i = from; i < to; i++) { held += entries[i].held; entries[i].held = 0; }
+    let held = 0, heldBytes = 0;
+    for (let i = from; i < to; i++) {
+      held += entries[i].held; entries[i].held = 0;
+      heldBytes += entries[i].heldBytes; entries[i].heldBytes = 0;
+    }
     return { frame: null, resolve: null, reject: null, quiet: false,
       mutation, expect: 0, name: batch ? "auto-batch" : "burst",
       written: false, settled: false, timer: null, meta: false,
       batch, batchExt: null, results: null, id: null, fast: false,
       auto: entries, autoFrom: from, autoTo: to, next: from,
-      cleanup: null, deadline: 0, held };
+      cleanup: null, deadline: 0, held, heldBytes };
   }
   // TX slab ring: reusable envelope buffers, recycled ONLY from
   // the socket.write callback (the point Node/Bun guarantee the
@@ -1791,7 +1830,12 @@ export class ClientV2 {
     }
     const canBatch = this.#canBatch();
     const maxOps = Math.min(AUTO_BATCH_MAX, this.hello?.maxBatchOps || AUTO_BATCH_MAX);
-    const maxBody = (this.hello?.maxFrameBodyToServer ?? MAX_FRAME) - 8;
+    // Bounded batching: cap one envelope body at 256KiB even when
+    // the negotiated frame cap is larger, so a burst of large
+    // values splits into fair envelopes instead of one giant
+    // server quantum. A single frame over the cap sends alone.
+    const maxBody = Math.min(
+      (this.hello?.maxFrameBodyToServer ?? MAX_FRAME) - 8, 262144);
     const sock = this.#sock;
     // Fast path: every entry eligible (the concurrent-burst shape).
     // One scan computes mutation + eligibility; collectors take
@@ -1912,19 +1956,29 @@ export class ClientV2 {
       } catch (e) { flat[i + 5](e); } // invalid op rejects alone; rest proceed
     }
     if (!entries.length) return;
-    // Backpressure per sub-op: admit what fits, reject the excess
-    // alone with OVERLOADED (nothing sent for those), rest proceed.
-    let admitted = entries.length;
+    // Backpressure per sub-op: admit what fits (slots and frame
+    // bytes), reject the excess alone with OVERLOADED (nothing
+    // sent for those), rest proceed.
     const max = this.#opts.maxPending;
-    if (max > 0) admitted = Math.max(0, Math.min(entries.length, max - this.#pendingSlots));
+    const maxB = this.#opts.maxPendingBytes;
+    let admitted = 0, admittedBytes = 0;
+    while (admitted < entries.length &&
+           (max <= 0 || this.#pendingSlots + admitted < max) &&
+           (maxB <= 0 || this.#pendingBytes + admittedBytes +
+             entries[admitted].frame.length <= maxB)) {
+      admittedBytes += entries[admitted].frame.length;
+      admitted++;
+    }
     for (let i = admitted; i < entries.length; i++) {
       entries[i].settled = true;
-      entries[i].reject(overloadedErr(max));
+      entries[i].reject(max > 0 && this.#pendingSlots + admitted >= max
+        ? overloadedErr(max) : overloadedBytesErr(maxB));
     }
     entries.length = admitted;
     if (!entries.length) return;
     this.#pendingSlots += admitted;
-    for (const en of entries) en.held = 1;
+    this.#pendingBytes += admittedBytes;
+    for (const en of entries) { en.held = 1; en.heldBytes = en.frame.length; }
     if (this.#opts.timeoutMs) {
       const at = Date.now() + this.#opts.timeoutMs;
       for (const en of entries) en.deadline = at;
@@ -2088,7 +2142,7 @@ export class ClientV2 {
             const resolve = this.#sResolve, reject = this.#sReject;
             const expect = this.#sExpect;
             this.#sResolve = this.#sReject = null;
-            this.#pendingSlots--;
+            this.#pendingSlots--; this.#pendingBytes -= this.#sBytes; this.#sBytes = 0;
             if (this.#sTimer) { clearTimeout(this.#sTimer); this.#sTimer = null; }
             this.lastMeta = null;
             try { resolve(convertFast(expect, type, buf, bodyOff, bodyLen, decode)); }
@@ -2149,7 +2203,7 @@ export class ClientV2 {
           const resolve = this.#sResolve, reject = this.#sReject;
           const expect = this.#sExpect;
           this.#sResolve = this.#sReject = null;
-          this.#pendingSlots--;
+          this.#pendingSlots--; this.#pendingBytes -= this.#sBytes; this.#sBytes = 0;
           if (this.#sTimer) { clearTimeout(this.#sTimer); this.#sTimer = null; }
           this.lastMeta = frame.ext;
           if (frame.type === REPLY.ERROR)
@@ -2653,13 +2707,13 @@ export class ClientV2 {
     let plan;
     try { plan = this.#plan(ops, null); } catch (e) { return Promise.reject(e); }
     if (plan.n === 0) return Promise.resolve([]); // nothing to send
-    if (!this.#admit(plan.n))
-      return Promise.reject(overloadedErr(this.#opts.maxPending));
+    if (!this.#admit(plan.n, plan.payload.length))
+      return Promise.reject(this.#admitErr(plan.n, plan.payload.length));
     const results = makeResults(plan);
     if (!plan.replyCount) { // all quiet: flush and resolve
       return new Promise((resolve, reject) => {
         const en = makeEntry(plan.payload, () => resolve(results), reject, EXP.ok, "pipeline", true);
-        en.quiet = true; en.held = plan.n;
+        en.quiet = true; en.held = plan.n; en.heldBytes = plan.payload.length;
         this.#wireTimer(en, opts?.timeoutMs ?? this.#opts.timeoutMs, "pipeline");
         this.#wireSignal(en, opts?.signal);
         this.#pushOut(en);
@@ -2667,7 +2721,7 @@ export class ClientV2 {
     }
     return new Promise((resolve, reject) => {
       const en = makeEntry(plan.payload, resolve, reject, 0, "pipeline", plan.mutation);
-      en.held = plan.n;
+      en.held = plan.n; en.heldBytes = plan.payload.length;
       en.results = results; en.slots = plan.slots; en.expectCodes = plan.expectCodes;
       this.#wireTimer(en, opts?.timeoutMs ?? this.#opts.timeoutMs, "pipeline");
       this.#wireSignal(en, opts?.signal);
@@ -2698,12 +2752,12 @@ export class ClientV2 {
       return Promise.reject(overloadedErr(this.#opts.maxPending));
     let plan;
     try { plan = this.#plan(ops, opts); } catch (e) { return Promise.reject(e); }
-    if (!this.#admit(plan.n))
-      return Promise.reject(overloadedErr(this.#opts.maxPending));
+    if (!this.#admit(plan.n, plan.payload.length))
+      return Promise.reject(this.#admitErr(plan.n, plan.payload.length));
     const results = makeResults(plan);
     return new Promise((resolve, reject) => {
       const en = makeEntry(plan.payload, resolve, reject, 0, "batch", plan.mutation);
-      en.held = plan.n;
+      en.held = plan.n; en.heldBytes = plan.payload.length;
       en.meta = !!opts.meta; en.batch = true;
       en.results = results; en.slots = plan.slots; en.expectCodes = plan.expectCodes;
       this.#wireTimer(en, opts.timeoutMs ?? this.#opts.timeoutMs, "batch");
